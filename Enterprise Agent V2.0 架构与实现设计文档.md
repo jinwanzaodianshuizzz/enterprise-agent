@@ -752,6 +752,39 @@ MCP 只是工具通信协议，不代表调用者具有业务权限。
 
 不能将 RabbitMQ 的消息 ACK 或 LangGraph Checkpoint 当作业务 Exactly Once 的保证。
 
+### 5.7 工具错误契约
+
+REST、MCP、内置工具统一使用 **ToolResult / ToolError** 契约，**不得各工具自定错误格式**（见 ADR-0010）。
+
+**ToolResult** 至少包含：
+
+| 字段 | 说明 |
+|---|---|
+| `success` | 是否执行成功 |
+| `data` | 成功时的业务数据 |
+| `error` | 失败时的 ToolError 对象；成功时为空 |
+| `metadata` | 附加信息（耗时、调用 ID、外部系统响应标识等） |
+
+**ToolError** 至少包含：
+
+| 字段 | 说明 |
+|---|---|
+| `code` | 错误码 |
+| `category` | 错误分类，取值见下表 |
+| `message` | **面向 Agent 的**安全错误信息 |
+| `retryable` | 是否可重试 |
+| `details` | 内部诊断信息（**不返回给 LLM**） |
+
+**统一错误分类（枚举）**：
+
+`VALIDATION_ERROR` / `AUTHENTICATION_ERROR` / `PERMISSION_DENIED` / `APPROVAL_REQUIRED` / `RESOURCE_NOT_FOUND` / `RATE_LIMITED` / `TIMEOUT` / `UPSTREAM_ERROR` / `INTERNAL_ERROR`
+
+约束：
+
+- 工具错误需**区分面向 Agent 的安全错误信息与内部诊断信息**。
+- **不得将密钥、敏感请求头和内部堆栈直接返回给 LLM。**
+- 重试策略**必须考虑工具的幂等性**。
+
 ---
 
 ## 六、Approval Manager 审批体系
@@ -809,7 +842,7 @@ Approval Required?
 
 - 审批请求必须关联 Task、Run 和 Tool Call。
 - 审批人身份由服务端认证。
-- 审批请求有有效期。
+- 审批请求有有效期：**默认 24 小时，且必须可配置**（见 ADR-0008）。超时判定有确定时刻，不允许"暂定"式约定。
 - 参数变更后必须重新审批。
 - 审批后重新校验业务权限。
 - 审批通过不代表业务系统一定允许执行。
@@ -1427,6 +1460,21 @@ LangGraph Checkpointer 使用独立管理的 Schema 或独立数据库连接配�
 | app.knowledge_base | 知识库 |
 | app.knowledge_permission | 知识库授权 |
 
+`app.prompt_template` 字段级说明（见 ADR-0009）：
+
+| 字段 | 说明 |
+|---|---|
+| `template_key` | Prompt 模板标识，同一模板的各语言版本共享 |
+| `language` | 语言标识；为空表示该模板的**默认语言**版本 |
+| `content` | Prompt 模板正文 |
+
+**默认语言回退规则**（顺序不可调换）：
+
+1. 请求指定语言存在匹配模板时，直接使用该模板。
+2. 无匹配时，回退到同一 `template_key` 的默认语言模板（`language` 为空的那一条）。
+3. 默认语言模板缺失时，使用租户级默认语言的模板。
+4. 仍无匹配时，按**配置缺失**处理并记录错误 —— **不得静默使用任意模板**。
+
 ### 13.4 RUNTIME Schema
 
 | 表名 | 职责 |
@@ -1692,6 +1740,7 @@ MCP Server 返回的工具描述和结果均属于不可信外部数据，需要
 - Tool Worker。
 - RAG Worker。
 - Scheduler。
+- Maintenance Worker（对应 §9.3 Maintenance Worker Pool）。
 - PostgreSQL。
 - Redis。
 - RabbitMQ。
@@ -1747,70 +1796,83 @@ MCP Server 返回的工具描述和结果均属于不可信外部数据，需要
 ```text
 enterprise-agent/
 │
-├── apps/
-│   ├── api/
-│   ├── agent_worker/
-│   ├── tool_worker/
-│   ├── rag_worker/
-│   └── scheduler/
-│
-├── src/
-│   └── enterprise_agent/
-│       │
-│       ├── application/
-│       │   ├── api/
-│       │   ├── services/
-│       │   └── dto/
-│       │
-│       ├── harness/
-│       │   ├── engine/
-│       │   ├── graph/
-│       │   ├── state/
-│       │   ├── context/
-│       │   ├── middleware/
-│       │   ├── models/
-│       │   ├── tools/
-│       │   │   ├── registry/
-│       │   │   ├── executor/
-│       │   │   ├── definitions/
-│       │   │   └── adapters/
-│       │   ├── knowledge/
-│       │   ├── approval/
-│       │   ├── skills/
-│       │   └── memory/
-│       │
-│       ├── runtime/
-│       │   ├── session/
-│       │   ├── task/
-│       │   ├── run/
-│       │   ├── worker/
-│       │   ├── scheduler/
-│       │   ├── lease/
-│       │   ├── recovery/
-│       │   ├── checkpoint/
-│       │   └── event/
-│       │
-│       ├── integration/
-│       │   ├── llm/
-│       │   ├── embedding/
-│       │   ├── rest/
-│       │   ├── mcp/
-│       │   ├── milvus/
-│       │   ├── storage/
-│       │   └── credential/
-│       │
-│       ├── infrastructure/
-│       │   ├── database/
-│       │   ├── redis/
-│       │   ├── rabbitmq/
-│       │   ├── logging/
-│       │   └── observability/
-│       │
-│       └── shared/
-│           ├── enums/
-│           ├── exceptions/
-│           ├── schemas/
-│           └── utils/
+├── backend/                        后端工程（Python）
+│   │
+│   ├── apps/
+│   │   ├── api/
+│   │   ├── agent_worker/
+│   │   ├── tool_worker/
+│   │   ├── rag_worker/
+│   │   ├── scheduler/
+│   │   └── maintenance_worker/     对应 §9.3 Maintenance Worker Pool
+│   │
+│   ├── src/
+│   │   └── enterprise_agent/
+│   │       │
+│   │       ├── application/
+│   │       │   ├── api/
+│   │       │   ├── services/
+│   │       │   └── dto/
+│   │       │
+│   │       ├── harness/
+│   │       │   ├── engine/
+│   │       │   ├── graph/
+│   │       │   ├── state/
+│   │       │   ├── context/
+│   │       │   ├── middleware/
+│   │       │   ├── models/
+│   │       │   ├── tools/
+│   │       │   │   ├── registry/
+│   │       │   │   ├── executor/
+│   │       │   │   ├── definitions/
+│   │       │   │   └── adapters/
+│   │       │   ├── knowledge/
+│   │       │   ├── approval/
+│   │       │   ├── skills/
+│   │       │   └── memory/
+│   │       │
+│   │       ├── runtime/
+│   │       │   ├── ports/          Harness 与 Runtime 之间的唯一依赖通道
+│   │       │   ├── session/
+│   │       │   ├── task/
+│   │       │   ├── run/
+│   │       │   ├── worker/
+│   │       │   ├── scheduler/
+│   │       │   ├── lease/
+│   │       │   ├── recovery/
+│   │       │   ├── checkpoint/
+│   │       │   └── event/
+│   │       │
+│   │       ├── integration/
+│   │       │   ├── llm/
+│   │       │   ├── embedding/
+│   │       │   ├── rest/
+│   │       │   ├── mcp/
+│   │       │   ├── milvus/
+│   │       │   ├── storage/
+│   │       │   └── credential/
+│   │       │
+│   │       ├── infrastructure/
+│   │       │   ├── database/
+│   │       │   ├── redis/
+│   │       │   ├── rabbitmq/
+│   │       │   ├── logging/
+│   │       │   └── observability/
+│   │       │
+│   │       └── shared/
+│   │           ├── enums/
+│   │           ├── exceptions/
+│   │           ├── schemas/
+│   │           └── utils/
+│   │
+│   ├── tests/
+│   │   ├── unit/
+│   │   ├── integration/
+│   │   ├── e2e/
+│   │   └── load/
+│   │
+│   ├── pyproject.toml
+│   └── .env.example
 │
 ├── frontend/
 │   └── Vue 3 + TypeScript + Element Plus
@@ -1819,12 +1881,6 @@ enterprise-agent/
 │   ├── init_db.sql
 │   ├── seed_data.py
 │   └── startup/
-│
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   ├── e2e/
-│   └── load/
 │
 ├── deploy/
 │   ├── docker/
@@ -1836,15 +1892,20 @@ enterprise-agent/
 │   ├── database/
 │   ├── api/
 │   ├── development/
-│   └── decisions/
+│   ├── adr/
+│   └── agents/
 │
-├── pyproject.toml
-├── .env.example
 ├── CLAUDE.md
 └── README.md
 ```
 
 说明：
+
+后端工程整体位于 `backend/` 之下，包根为 `backend/src/enterprise_agent/`，**导入路径仍为 `enterprise_agent.*`**。该布局不改变模块归属与分层依赖方向（见 ADR-0013）。
+
+`runtime/ports/` 是 Harness 与 Runtime 之间的唯一依赖通道，与 §2.2 的架构约束对应（见 ADR-0011）。
+
+`apps/maintenance_worker/` 对应 §9.3 的 Maintenance Worker Pool 与 `maintenance.queue`，负责任务恢复、超时检测与数据清理，在 Phase 2 创建（见 ADR-0012）。
 
 Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实现全部功能。
 
@@ -1871,6 +1932,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - Agent Engine。
 - 基础 Graph。
 - 基础配置管理。
+- **最小可用聊天前端**（Vue 3 + TypeScript + Element Plus，见 ADR-0003）：登录、会话列表、新建会话、消息发送、SSE 流式接收、Markdown 消息渲染、中断生成、基础错误展示。
 
 验收：
 
@@ -1878,6 +1940,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - 可以提交用户问题。
 - LangGraph 可以完成一次完整执行。
 - 可以返回模型响应。
+- 可以在聊天前端完成上述端到端链路，观察到 SSE 流式输出与生成中断。
 
 ### Phase 2：Runtime 与异步执行
 
@@ -1947,6 +2010,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - Tool Audit。
 - Approval Manager。
 - Tool Worker Pool。
+- **最小审批待办页面**（见 ADR-0004）：待办列表、审批 / 拒绝操作、参数查看。不含审批策略配置 —— 策略配置归 Phase 6。
 
 验收：
 
@@ -1955,6 +2019,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - 未授权工具无法调用。
 - 高风险操作可以暂停、审批和恢复。
 - 工具执行具有超时、幂等和审计机制。
+- 能在最小审批待办页面查看待审批请求并完成审批 / 拒绝操作。
 
 ### Phase 5：企业知识库与 RAG
 
@@ -2065,8 +2130,8 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 | 技能扩展 | 自研 Skills Manager | 渐进式业务能力加载 |
 | 可观测性 | Langfuse | Agent Trace 和评估 |
 | 监控 | Prometheus + Grafana | 生产指标监控 |
-| 前端 | Vue 3 + TypeScript | 用户和管理端 |
-| UI | Element Plus | 管理端组件 |
+| 前端 | Vue 3 + TypeScript | 用户端和管理端 |
+| UI | Element Plus | 聊天前端与管理端共用组件 |
 | 部署 | Docker Compose | 第一阶段容器部署 |
 | 代理 | Nginx | API 和 SSE 反向代理 |
 
