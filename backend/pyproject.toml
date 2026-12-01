@@ -2,7 +2,6 @@
 name = "enterprise-agent-backend"
 version = "0.1.0"
 description = "Enterprise Agent V2.0 后端核心工程（固定单 Agent，企业级通用智能助手）"
-readme = "../README.md"
 requires-python = ">=3.11,<3.12"
 
 # 本阶段（Phase 0.2A）刻意不声明任何依赖。
