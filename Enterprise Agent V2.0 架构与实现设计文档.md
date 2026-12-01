@@ -139,7 +139,8 @@ flowchart TB
         TASK["Task Manager"]
         RUN["Run Manager"]
         EVENT["Event Manager"]
-        CHECK["Checkpoint Manager"]
+        CHECK["Checkpoint Coordinator"]
+        PORTS["Runtime Ports"]
         SCHED["Scheduler"]
         LEASE["Lease / Heartbeat / Recovery"]
         POOL["Worker Pool Manager"]
@@ -202,8 +203,9 @@ flowchart TB
     KNOW --> MILVUS
     KNOW --> EMB
 
-    ENGINE --> CHECK
-    ENGINE --> EVENT
+    ENGINE --> PORTS
+    PORTS --> CHECK
+    PORTS --> EVENT
 
     SESSION --> PG
     TASK --> PG
@@ -238,6 +240,9 @@ flowchart TB
 - Worker 只负责承载 Runtime 分配的执行任务。
 - Agent Harness 不负责 HTTP 接入、用户登录和任务调度。
 - Integration Layer 屏蔽外部协议和 SDK 差异。
+- **Agent Worker 是跨层边界上的宿主进程**：在 Worker 内部完成 Runtime 与 Harness 的依赖注入（组合），再调用 Agent Engine。图中 `AW --> ENGINE` 表示宿主进程的装配调用，**不表示 Runtime 层反向依赖 Harness 层**。
+- **Runtime Ports 是 Harness 与 Runtime 之间的唯一依赖通道**：窄接口统一定义在 `src/enterprise_agent/runtime/ports/`，由 Runtime 提供实现；Harness 只依赖接口，不依赖 Runtime 内部实现。图中 `ENGINE --> PORTS --> CHECK / EVENT` 表示该方向。
+- Runtime 内部模块之间、Runtime 与 Harness 之间的直接跨层 `import` 均不允许。
 
 ### 2.3 Application Layer
 
@@ -297,7 +302,7 @@ Web 前端、Python SDK 和外部业务系统均通过 Application Service 访�
 - Lease Manager。
 - Heartbeat Manager。
 - Recovery Manager。
-- Checkpoint Manager。
+- Checkpoint Coordinator。
 - Event Manager。
 - Concurrency Limiter。
 
@@ -331,6 +336,14 @@ Agent Engine 是固定 Enterprise Agent 的统一执行入口。
 
 它负责将配置、上下文、模型、工具、知识检索和安全治理能力装配起来，驱动 LangGraph 完成一次 Agent 执行。
 
+Agent Engine 依赖三类上下文对象，三者职责不同，不得混用：
+
+| 对象 | 含义 | 第一阶段字段 |
+|---|---|---|
+| `ExecutionContext` | 可信业务执行上下文 | `tenant_id`、`user_id`、`session_id`、`task_id`、`run_id`、`roles`、`permissions`、`request_id`、`conversation_metadata` |
+| `ConfigSnapshot` | 不可变配置快照 | 本次执行所需的模型、Prompt、Tool 等配置引用及配置内容 |
+| `RuntimeExecutionContext` | 运行时标识 | `task_id`、`run_id`、`attempt`、`fencing_token` |
+
 建议接口：
 
 ```python
@@ -338,36 +351,47 @@ class AgentEngine:
 
     async def initialize(
         self,
-        config_snapshot,
-        runtime_context
-    ):
-        pass
+        config_snapshot: ConfigSnapshot,
+        runtime_context: RuntimeExecutionContext
+    ) -> None:
+        """绑定本次执行的不可变配置快照与运行时标识。"""
 
     async def execute(
         self,
-        execution_context
-    ):
-        pass
+        execution_context: ExecutionContext,
+        runtime_context: RuntimeExecutionContext
+    ) -> None:
+        """执行一次 Agent 运行。"""
 
     async def resume(
         self,
-        execution_context,
-        resume_command
-    ):
-        pass
+        execution_context: ExecutionContext,
+        runtime_context: RuntimeExecutionContext,
+        resume_command: ResumeCommand
+    ) -> None:
+        """从审批通过、人工干预等恢复点继续执行。"""
 
     async def cancel(
         self,
-        execution_context
-    ):
-        pass
+        execution_context: ExecutionContext,
+        runtime_context: RuntimeExecutionContext
+    ) -> None:
+        """响应取消请求，停止当前执行。"""
 ```
+
+上下文对象约束：
+
+- `ExecutionContext` 中的身份信息由服务端认证与授权流程注入，**不信任前端或 LLM 自行提供的身份信息**。
+- `ExecutionContext` **不传递 ORM 对象、数据库 Session 或完整用户实体**，只传递执行所需的标量与轻量结构。
+- Tenant 配额、并发限制、速率限制由 Runtime 负责，**不放入 `ExecutionContext`**。
+- `ConfigSnapshot` 在执行期间**不得因后台配置更新而自动切换**。
+- `RuntimeExecutionContext` 中的 `fencing_token` 由 Harness **携带并传递**，Harness 不管理 Lease 与 Heartbeat，也不自行校验 Fencing Token。
 
 Agent Engine 不直接负责 Task 状态更新和 RabbitMQ ACK。
 
 这些工作属于 Runtime Worker 的职责。
 
-### 3.2 Graph Executor
+### 3.2 LangGraph Executor
 
 第一版采用固定 LangGraph Graph。
 
@@ -399,11 +423,11 @@ flowchart TD
     SAFETY --> END([End])
 ```
 
-Graph 允许多轮工具调用和条件路由。
+LangGraph Executor 允许多轮工具调用和条件路由。
 
 必须设置：
 
-- 最大 Graph 迭代次数。
+- 最大 LangGraph Executor 迭代次数。
 - 最大工具调用次数。
 - 单次模型调用超时。
 - 总任务执行超时。
@@ -1000,13 +1024,17 @@ RabbitMQ Consumer
        |
 初始化 Agent Engine
        |
-执行 LangGraph
+执行 LangGraph Executor
        |
 Heartbeat
        |
-保存 Checkpoint
+保存 Graph State
+       |  （LangGraph Postgres Checkpointer）
+维护 Checkpoint 引用
+       |  （Runtime Checkpoint Coordinator）
        |
 持久化 Agent Event
+       |  （Runtime Event Manager）
        |
 更新 Run / Task 状态
        |
@@ -1014,6 +1042,15 @@ Heartbeat
        |
 RabbitMQ ACK
 ```
+
+责任归属说明：
+
+- **Graph State 的实际持久化**由 LangGraph Postgres Checkpointer 负责。
+- **Checkpoint 引用关系**（Run 与 Checkpoint 的关联与执行元数据）由 Runtime Checkpoint Coordinator 负责维护、查询与恢复协调。
+- `execution_checkpoint_ref` **只记录引用与关联元数据，不重复保存 Graph State**。
+- **Worker 不直接操作 `execution_checkpoint_ref`**，只通过 Runtime 提供的受控接口间接生效。
+- Checkpointer 已写入但引用记录缺失时，由 **Runtime 恢复流程修复引用**；引用存在但 Checkpointer 实际状态不存在时，由 **Runtime 恢复流程识别并处理**。
+- **Checkpoint 实际状态一律以 Checkpointer 为准**。
 
 ### 9.5 Lease、Heartbeat 和 Fencing Token
 

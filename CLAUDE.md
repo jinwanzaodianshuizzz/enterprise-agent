@@ -1,0 +1,387 @@
+# Enterprise Agent V2.0
+
+## 1. 项目定位
+
+Enterprise Agent 是面向**企业内部员工及外部企业客户**的通用智能助手应用。
+
+通过统一的自然语言入口，连接企业 OA、ERP、CRM、财务、资金管理、工单系统及企业知识库。
+
+**这不是多 Agent 开发平台。** 系统只有一个固定的 Enterprise Agent，由配置驱动其运行行为，不提供 Agent 创建、注册、编排、管理能力。
+
+核心能力：企业制度与知识问答、业务数据查询、多系统信息汇总、业务流程辅助办理、操作指令生成执行、多步骤任务规划、企业文档检索分析、基于企业权限体系的安全操作。
+
+设计基线文档：`Enterprise Agent V2.0 架构与实现设计文档.md`（仓库根目录）。该文档继续作为正式架构基线，**不得移动、删除或重命名**；本文件是其工程规范的补充细化，二者冲突时以架构基线文档为准并显式提出。
+
+## 2. 核心技术栈
+
+| 模块 | 技术 |
+|---|---|
+| 语言 | Python 3.11+ |
+| API | FastAPI |
+| Agent 编排 | LangGraph |
+| LLM 集成 | LangChain |
+| 数据校验 | Pydantic |
+| ORM | SQLAlchemy Async |
+| 主数据库 | PostgreSQL |
+| Checkpointer | LangGraph Postgres Checkpointer |
+| 消息队列 | RabbitMQ |
+| 缓存 | Redis |
+| 向量数据库 | Milvus |
+| Embedding | Ollama + Qwen3-Embedding |
+| Sparse 检索 | Milvus BM25 Function |
+| 排序融合 | RRF |
+| 文档解析 | MinerU |
+| 对象存储 | MinIO / S3 |
+| 工具协议 | REST + MCP |
+| 可观测性 | Langfuse（+ 生产化阶段 Prometheus / Grafana） |
+| 前端 | Vue 3 + TypeScript + Element Plus |
+| 部署 | Docker Compose |
+
+第一阶段不引入：独立 Reranker、Elasticsearch、额外消息队列/缓存系统、Kubernetes、多 Agent 平台、任意 Python 代码执行、浏览器自动化、复杂知识图谱、大规模微服务拆分。
+
+## 3. 分层架构
+
+五层架构，依赖方向自上而下，禁止跨层访问内部实现。
+
+```
+Application Layer      API Gateway / Authentication / Tenant Context / SSE Gateway / Admin API
+      ↓
+Agent Harness Layer    Agent Engine / LangGraph Executor / Context / Middleware / Tool Registry+Executor / Knowledge / Approval
+      ↓
+Agent Runtime Layer    Session / Task / Run / Event / Checkpoint Coordinator / Scheduler / Lease / Worker Pool
+      ↓
+Integration Layer      REST / MCP / LLM / Embedding / Milvus / Storage / Credential
+      ↓
+Infrastructure Layer   PostgreSQL / Redis / RabbitMQ / Milvus / MinIO / Langfuse
+```
+
+各层边界：
+
+- **Application Layer**：所有外部请求接入。Web 前端、Python SDK、外部业务系统统一经 Application Service 访问核心能力。不允许不同入口重复实现 Session、Task、权限规则。
+- **Agent Harness Layer**：智能执行层。负责 LangGraph Executor 图执行、上下文构建与压缩、模型调用与路由、工具发现与执行、知识检索、审批控制、Middleware 横切治理。**不负责** HTTP 接入、登录认证、Session 持久化、Task 调度、Worker 生命周期、RabbitMQ 消费管理。
+- **Agent Runtime Layer**：可靠运行层。负责任务生命周期、并发调度、状态持久化、Worker 管理、执行恢复。**不参与 LLM 推理逻辑，不实现业务工具。** Harness 与 Runtime 之间通过 `runtime/ports/` 的窄接口交互，详见 §5.9。
+- **Integration Layer**：屏蔽外部协议和 SDK 差异。禁止在业务 Node 中直接创建不同供应商的 SDK 客户端。
+- **Infrastructure Layer**：基础设施访问。
+
+**Agent Worker 是跨层边界上的宿主进程**，不属于任何单一层：它承担 Runtime 相关职责（任务领取、Lease、Heartbeat、状态更新、ACK），并在内部装配并调用 Harness 的 Agent Engine。Agent Engine 的执行逻辑属于 Harness。**不得把 Worker 与 Harness 的组合关系描述成 Runtime 反向依赖 Harness。** 详见 §5.9。
+
+## 4. 核心架构约束
+
+以下为不可违反的红线。
+
+1. **Agent Engine 与 Runtime 分离**：Agent 负责智能执行与任务决策；Runtime 负责任务生命周期、并发调度、状态持久化、Worker 管理、执行恢复。Engine 不直接更新 Task 状态、不直接 ACK RabbitMQ 消息。
+2. **LangGraph Executor 与 Harness 分离**：LangGraph 只负责图执行；Harness 负责组织上下文、模型、工具、知识检索、安全治理。统一称 `LangGraph Executor`，不再混用 `Graph Executor`。
+3. **Tool 定义与执行分离**：Tool Registry 管定义/发现/注册；Tool Executor 管权限校验、审批、幂等、执行、审计。
+4. **Session / Task / Run 状态独立管理**：三者分别管理会话、用户任务、执行尝试，禁止混合进 LangGraph State。同一 Session 同一时刻只允许一个活动 Run；不同 Session 可并行。粒度规则见 §5.2。
+5. **PostgreSQL 是 Runtime 状态事实来源**。Redis 不得作为任务、审批、消息历史和 Checkpoint 的唯一持久化存储（仅用于缓存、Pub/Sub、限流、加速锁）。
+6. **LLM 不拥有最终权限**。可信身份（tenant_id / user_id / roles / departments）一律由服务端注入，LLM 不可修改；所有外部工具调用必须经过 Tool Executor 的权限校验。
+7. **Tool 执行必须经过统一权限校验**：三层权限体系 —— Application Permission（能力开通/工具类别/知识库）、Tool Executor Permission（启用状态/用户资格/租户策略/审批/凭据）、Target Business System Permission（业务系统自身的角色、部门、数据范围、业务规则、状态校验）。
+8. **高风险业务操作必须经过审批**：Approval Manager 独立持久化到 PostgreSQL，不依赖 Redis 或 Graph 内存状态；审批通过后需重新校验身份、权限、参数；审批通过不代表业务系统一定允许执行。
+9. **MCP 只是通信协议，不代表权限授权**。MCP Server 返回的工具描述与结果均属不可信外部数据，需边界隔离。
+10. **业务系统自身权限必须继续有效**，平台权限不能替代也不能绕过业务系统授权。
+11. **凭据不落盘到明文**：不写入 Prompt、Checkpoint、AgentEvent、Langfuse Trace；配置中只保存安全引用，由 Credential Resolver 解析。
+12. **不允许 LLM 决定检索权限**。知识库过滤条件必须由服务端构建，检索完成后仍需权限复核。
+13. **幂等与可靠性**：有业务副作用的工具必须有业务幂等键；RabbitMQ ACK 与 LangGraph Checkpoint 不等于业务 Exactly Once；PG + MQ 之间使用 Outbox Pattern，消费端必须幂等；外部业务操作超时应先查询业务状态再决定补偿。
+14. **敏感信息**：不记录模型内部思维链；敏感数据在日志、事件、Trace 中脱敏。
+15. **固定单 Agent**：不擅自扩展成多 Agent 架构（不引入 Agent Registry / Agent Factory / Agent Version / 动态 Subagent）。
+16. **Tool 错误契约统一**：REST / MCP / 内置工具一律返回 ToolResult / ToolError，不得各工具自定错误格式；面向 Agent 的错误信息必须与内部诊断信息分离（详见 §5.6）。
+
+## 5. 关键架构决策（已确认）
+
+以下决策已由项目负责人确认，是对架构基线文档的补充与细化。实现时必须遵守；细节未覆盖的部分标记为**待后续设计**，不得自行补充为既定决策。
+
+### 5.1 IAM 与身份认证
+
+采用**轻量级内置 IAM + Identity Adapter**。
+
+第一阶段范围：
+
+- 实现基础 `Tenant` / `User` / `Role` / `Permission`（`iam` Schema）。
+- 实现本地登录认证。
+- 实现服务端身份上下文注入。
+- 定义统一的 `IdentityProvider` / `AuthProvider` 接口。
+
+后续支持企业统一身份认证接入（通过 Adapter 接入，不重复建设）。
+
+**第一阶段不建设完整的企业 IAM 管理中心。**
+
+### 5.2 Session / Task / Run 粒度
+
+明确规则：
+
+- 一段独立持续的对话对应一个 **Session**。
+- **每次用户提交消息创建一个 Task**。
+- 一个 Task 可以执行多个 Graph Node 和 Tool Call。
+- 一个 Task 可以有多个 Run。
+- Task 重试时 **Task ID 不变，创建新的 Run，`attempt` 递增**。
+- 同一个 Session 同一时间最多只能有一个活动 Run。
+- 不同 Session 可以并行执行。
+
+示例：
+
+```
+Session A
+├── Task 001：查询付款记录
+│   └── Run 001
+├── Task 002：筛选失败记录
+│   └── Run 001
+└── Task 003：统计失败金额
+    ├── Run 001
+    └── Run 002（重试）
+```
+
+### 5.3 Checkpoint 管理
+
+**保留 `runtime.execution_checkpoint_ref` 表。** 职责边界：
+
+- LangGraph Postgres Checkpointer 负责实际 Graph State 的持久化。
+- `execution_checkpoint_ref` 负责记录 **Run 与 Checkpoint 的关联信息及执行元数据**。
+- **不重复保存 Graph State。**
+- **不直接修改 LangGraph Checkpointer 内部表结构。**
+- 由 Runtime 的 **Checkpoint Coordinator** 负责引用维护、查询与恢复协调。
+- **Worker 不直接操作 `execution_checkpoint_ref`**，只通过 Runtime 受控接口间接生效。
+- Checkpointer 已写入但引用缺失时，由 Runtime 恢复流程**修复引用**；引用存在但 Checkpointer 实际状态不存在时，由 Runtime 恢复流程**识别并处理**。
+- 恢复时**以 Checkpointer 中实际可用的状态为准**，允许修复引用元数据。
+
+### 5.4 配置管理
+
+运行时配置以 **PostgreSQL 为事实来源**，采用以下表：
+
+`app.agent_config`、`app.config_revision`、`app.config_snapshot`、`app.model_config`、`app.prompt_template`、`app.tool_definition`
+
+规则：
+
+- 配置发布后生成**不可变 Config Snapshot**。
+- 运行中的 Task **不因后台配置修改而自动切换配置**。
+- **YAML 仅用于初始化默认配置**，不作为运行时配置的唯一来源。
+- Prompt 模板支持 `language` 字段和默认语言回退。
+- 凭据只保存安全引用，不保存明文 API Key。
+
+### 5.5 审批体系
+
+- 审批人**复用 IAM 用户和角色体系**，不独立建设审批身份系统。
+- 审批策略支持：租户维度、风险等级、审批角色、指定审批用户、审批超时时间。
+- 默认审批有效期**暂定 24 小时**，但必须可配置。
+- 审批后必须**重新校验身份、权限和业务参数**。
+
+前端节奏：
+
+- Phase 1 **不开发审批 UI**。
+- Phase 4 实现**最小审批待办页面**。
+- Phase 6 整合到管理后台。
+
+### 5.6 Tool 错误标准化
+
+REST、MCP、内置工具统一使用 **ToolResult / ToolError** 契约。
+
+`ToolResult` 至少包含：`success`、`data`、`error`、`metadata`。
+
+`ToolError` 至少包含：`code`、`category`、`message`、`retryable`、`details`。
+
+统一错误分类（枚举）：
+
+`VALIDATION_ERROR` / `AUTHENTICATION_ERROR` / `PERMISSION_DENIED` / `APPROVAL_REQUIRED` / `RESOURCE_NOT_FOUND` / `RATE_LIMITED` / `TIMEOUT` / `UPSTREAM_ERROR` / `INTERNAL_ERROR`
+
+约束：
+
+- 工具错误需**区分面向 Agent 的安全错误信息与内部诊断信息**。
+- **不得将密钥、敏感请求头和内部堆栈直接返回给 LLM。**
+- 重试策略**必须考虑工具的幂等性**。
+
+### 5.7 前端开发范围
+
+Phase 1 **增加最小可用聊天前端**（Vue 3 + TypeScript + Element Plus），第一阶段只实现：
+
+- 登录
+- 会话列表
+- 新建会话
+- 消息发送
+- SSE 流式接收
+- Markdown 消息渲染
+- 中断生成
+- 基础错误展示
+
+Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
+
+### 5.8 文档管理原则
+
+- 现有《Enterprise Agent V2.0 架构与实现设计文档》（`Enterprise Agent V2.0 架构与实现设计文档.md`，仓库根目录）继续作为正式架构基线，**暂不移动、删除或重命名**。
+- 后续文档分工：
+
+| 目录 | 职责 |
+|---|---|
+| `docs/architecture` | 整体架构及模块设计 |
+| `docs/adr` | 架构决策记录 |
+| `docs/development` | 开发计划和验收标准 |
+
+- 本次**不要求补齐全部 ADR**，只需遵循上述分工原则。
+
+### 5.9 AgentEngine 执行契约与 Engine → Runtime 边界
+
+**Runtime Ports**
+
+- Runtime 窄接口统一定义在 `src/enterprise_agent/runtime/ports/`，由 **Runtime 提供实现**。
+- **Harness 依赖 Runtime Ports**，不允许 Runtime 反向依赖 Harness。
+- `shared/` 只放真正跨层通用的基础类型，**不作为所有 Protocol 的默认存放位置**。
+- **Worker 在组合层完成 Runtime 与 Harness 的依赖注入**。
+
+**AgentEngine 执行契约**
+
+统一区分三个对象，不得混用：
+
+| 对象 | 含义 | 第一阶段字段 |
+|---|---|---|
+| `ExecutionContext` | 可信业务执行上下文 | `tenant_id`、`user_id`、`session_id`、`task_id`、`run_id`、`roles`、`permissions`、`request_id`、`conversation_metadata` |
+| `ConfigSnapshot` | 本次执行使用的不可变配置快照 | 本次执行所需的模型、Prompt、Tool 等配置引用及配置内容 |
+| `RuntimeExecutionContext` | 运行时标识 | `task_id`、`run_id`、`attempt`、`fencing_token` |
+
+约束：
+
+- 身份信息由服务端认证和授权流程注入，**不信任前端或 LLM 自行提供的身份信息**。
+- **不传递 ORM 对象、数据库 Session 或完整用户实体**。
+- Tenant 配额、并发限制、速率限制由 Runtime 负责，**不放入 `ExecutionContext`**。
+- 执行期间**不得因后台配置更新而自动切换快照**。
+
+**Fencing Token**
+
+- Runtime 负责 `fencing_token` 的**生成、管理、续租和校验**。
+- Harness 只**携带并传递** `fencing_token`，不管理 Lease 和 Heartbeat。
+- Runtime 提供的事件发布、Checkpoint 等受控接口在必要时**校验 `fencing_token`**。
+- **过期 Worker 不得继续写入 Runtime 状态或产生有效的执行副作用。**
+
+**Checkpoint**
+
+职责划分详见 §5.3。
+
+**Agent Worker 定位**
+
+- Agent Worker 是**跨层边界上的宿主进程**：承担 Runtime 相关职责（任务领取、Lease、Heartbeat、状态更新、ACK），并在内部装配并调用 Harness 的 Agent Engine。
+- Agent Engine 和 LangGraph Executor 的业务执行逻辑属于 Harness。
+- **不得把 Worker 与 Harness 的组合关系描述成 Runtime 反向依赖 Harness。**
+
+---
+
+## 6. 工程开发规范
+
+### 6.1 通用
+
+- 遵循 SOLID 与清晰的模块边界；不为了抽象而抽象，不为预留扩展提前实现不需要的复杂功能。
+- 优先采用成熟、开源、可维护的技术；不随意更换已确定的核心技术栈；不随意增加第三方依赖（新增依赖需说明理由与替代方案）。
+- 跨层只通过明确接口交互，不跨层直接访问其他模块内部实现。
+- **不允许在 API 层直接编写 Agent 业务逻辑**；API 层只做校验、鉴权、编排调用与响应转换。
+- **不允许 Worker 绕过 Runtime 直接修改业务状态**；所有状态变化经统一状态转换服务。
+- 禁止在业务代码中硬编码模型厂商 SDK、向量库客户端或 HTTP 客户端，统一走 Integration Layer Adapter。
+- 代码注释默认中文，跟随所在模块既有风格。
+- 所有新增模块必须提供明确接口、异常处理和测试。
+
+### 6.2 数据库
+
+- Schema 划分：`iam` / `app` / `runtime` / `approval` / `knowledge`。LangGraph Checkpointer 使用独立 Schema 或独立数据库连接配置，**不直接修改 Checkpointer 内部表结构**。
+- `iam`：轻量内置身份表（`tenant` / `user` / `role` / `permission` / `user_role` / `role_permission` / `user_department`），详见 §5.1。
+- `app`：配置事实来源（`agent_config` / `config_revision` / `config_snapshot` / `model_config` / `prompt_template` / `tool_definition` 等），详见 §5.4。
+- `runtime.execution_checkpoint_ref`：只存 Run 与 Checkpoint 的关联及执行元数据，**不存 Graph State**，详见 §5.3。
+- 变更通过**版本化 SQL 脚本**管理（`scripts/init_db.sql` 及后续版本化脚本）。
+- **不使用 SQLAlchemy `create_all` 修改已有数据库表结构**；生产环境禁止自动建表与未审查的删表/改字段。
+- **不擅自引入 Alembic**（如需引入须先确认）。
+- 关键约束：`(task_id, attempt)` 唯一、`(task_id, seq)` 唯一、Worker Lease 使用 fencing_token、审批请求必须关联 Task/Run/Tool Call、工具执行记录带业务幂等键、Outbox 事件有唯一事件 ID、租户业务数据带 tenant_id。
+- 多租户隔离后续可引入 PostgreSQL RLS 强化。
+
+### 6.3 Agent 开发规范
+
+- LangGraph Executor：只负责图编排与 Graph State 的 Checkpoint 持久化。
+- Agent Harness：负责上下文（Context Builder / Token Estimator / Compressor / Pruner）、Middleware、模型路由、工具调用、知识检索、审批接入。
+- Agent Runtime：负责任务生命周期、调度、Worker Pool、Lease/Heartbeat/Fencing Token、Recovery、Event Manager、Checkpoint 引用管理、Scheduler。
+- LangGraph Executor 必须设置上限：最大迭代次数、最大工具调用次数、单次模型调用超时、总任务执行超时、最大上下文 Token、最大工具结果长度。
+- 工具必须通过统一 **Tool Registry** 注册（元数据、JSON Schema、启用状态、风险等级、授权范围）；**Tool Executor** 统一处理权限、审批、凭证解析、幂等、超时、审计。
+- 不允许执行任意 Python 代码、不允许动态加载不可信代码、不允许 Skill 拥有独立权限。
+- 工具类型仅限：Built-in / REST / MCP / Knowledge / Async（长耗时异步工具进 Tool Worker Pool）。
+- 配置快照不可变：Task 创建时确定本次执行使用的配置版本，Run 执行期间不因后台配置修改而切换；每次 Run 记录实际使用的配置修订。
+
+### 6.4 测试规范
+
+- 核心业务逻辑采用 **TDD**。
+- 优先编写单元测试；数据库、Redis、RabbitMQ 等基础设施需要集成测试。
+- Runtime 必须覆盖并发、幂等、故障恢复场景。
+- 权限与审批必须覆盖安全测试（越权、参数篡改、审批绕过、身份伪造）。
+- 提交前必须执行与本次改动直接相关的最小充分测试集；改动面大、跨模块或发布前才跑全量，且需先说明代价。
+- 报告中未实际执行的测试必须写明"未跑"，不得写成"通过"。
+
+## 7. 项目结构（规划）
+
+```text
+enterprise-agent/
+├── apps/            api / agent_worker / tool_worker / rag_worker / scheduler
+├── src/enterprise_agent/
+│   ├── application/  api / services / dto
+│   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
+│   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
+│   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
+│   ├── infrastructure/ database / redis / rabbitmq / logging / observability
+│   └── shared/       enums / exceptions / schemas / utils
+├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端）
+├── scripts/         init_db.sql / seed_data.py / startup/
+├── tests/           unit / integration / e2e / load
+├── deploy/          docker / compose / nginx
+└── docs/            architecture / adr / development / agents
+```
+
+`skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
+
+核心链路优先级：
+用户认证 → Session → Task → Outbox → RabbitMQ → Worker → Agent Engine → LangGraph → Checkpoint → AgentEvent → SSE。
+
+## 8. 领域文档
+
+- `Enterprise Agent V2.0 架构与实现设计文档.md` —— 正式架构基线，位于仓库根目录，**不移动、不删除、不重命名**。
+- `GLOSSARY.md`（根目录）—— 领域词汇表，命名统一使用其中定义。**尚未创建**，按需由 `/domain-modeling` 流程建立。
+- `docs/architecture/` —— 整体架构与模块设计。已建立 `agent-harness-runtime-boundary.md`（Harness 与 Runtime 边界补充说明，与基线冲突时以基线为准）。
+- `docs/adr/` —— 架构决策记录。**尚未创建**，按需建立。改动若与既有 ADR 冲突，必须显式提出，不得静默覆盖。
+- `docs/development/` —— 开发计划与验收标准。**尚未创建**，按需建立。
+- `docs/agents/` —— Skills 工作流配置（issue tracker、triage labels、domain docs 约定），已存在。
+
+## 9. Skills 使用规范
+
+项目使用 Matt Pocock Skills（已安装在全局 `~/.claude/skills`）。按任务性质选择合适工作流：
+
+| Skill | 适用 |
+|---|---|
+| `/grill-me` | 压力测试一个想法或方案 |
+| `/grill-with-docs` | 结合仓库文档做深入拷问与领域建模 |
+| `/to-spec` | 把讨论产出转成规格 |
+| `/to-tickets` | 规格拆成可执行工单 |
+| `/tdd` | 以测试驱动方式实现功能或修复缺陷 |
+| `/implement` | 实现工单 |
+| `/implement-spec` | 按规格实现 |
+| `/code-review` | 代码审查 |
+| `/diagnosing-bugs` | 系统性定位 Bug 根因 |
+| `/handoff` | 交接上下文 |
+
+**不要为形式给每个简单任务强制跑完整工作流。** 简单修改直接做；只有在需求本身含糊、涉及架构决策、或用户明确要求时才启动对应工作流。
+
+Issue 统一记录在 GitHub Issues（`jinwanzaodianshuizzz/enterprise-agent`，通过 `gh` CLI 操作），标签使用 `needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。详见 `docs/agents/`。
+
+## 10. 开发流程
+
+分阶段纵向闭环推进（详见 `Enterprise Agent V2.0 架构与实现设计文档.md` 第十九章）：
+
+Phase 1 工程基础与核心 Agent（含最小聊天前端）→ Phase 2 Runtime 与异步执行 → Phase 3 Agent Harness 完善 → Phase 4 企业 Tool 系统（含最小审批待办页面）→ Phase 5 企业知识库与 RAG → Phase 6 管理端与配置中心（整合审批）→ Phase 7 生产化与性能优化。
+
+要求：**先打通核心执行闭环，再逐步增加扩展能力。**
+
+## 11. 常用命令
+
+```bash
+# 安装依赖
+pip install -e ".[dev]"
+
+# 本地启动 API
+uvicorn src.enterprise_agent.application.api.main:app --reload
+
+# 运行相关测试
+pytest tests/unit -q
+
+# 初始化数据库
+psql -f scripts/init_db.sql
+```
+
+（以上命令为规划项，实际以仓库落地后的实现为准。）
