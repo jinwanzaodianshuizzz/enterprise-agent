@@ -1,0 +1,44 @@
+[project]
+name = "enterprise-agent-backend"
+version = "0.1.0"
+description = "Enterprise Agent V2.0 后端核心工程（固定单 Agent，企业级通用智能助手）"
+readme = "../README.md"
+requires-python = ">=3.11,<3.12"
+
+# 本阶段（Phase 0.2A）刻意不声明任何依赖。
+# 依赖清单与版本固化属于 Phase 0.2B，结合实际安装结果确定，
+# 避免提前锁定尚未验证的版本组合。
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# src 布局：包根为 src/enterprise_agent，导入路径为 enterprise_agent.*
+packages = ["src/enterprise_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+# 标记体系在 Phase 0.2B 随测试基础设施一并落地。
+markers = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+ignore = []
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["enterprise_agent"]
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+no_implicit_reexport = true
