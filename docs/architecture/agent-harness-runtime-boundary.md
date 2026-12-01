@@ -90,7 +90,7 @@ Context / Model / Tool Registry+Executor / Knowledge / Approval / Middleware
 
 ### 3.1 归属
 
-- 窄接口统一定义在 **`src/enterprise_agent/runtime/ports/`**。
+- 窄接口统一定义在 **`backend/src/enterprise_agent/runtime/ports/`**。
 - **Runtime 负责提供接口实现。**
 - `shared/` 只放真正跨层通用的基础类型（枚举、异常、通用 Schema），**不作为所有 Protocol 的默认存放位置**。
 
@@ -100,7 +100,7 @@ Context / Model / Tool Registry+Executor / Knowledge / Approval / Middleware
 Harness (Agent Engine 等)
         │  仅依赖抽象（Protocol / ABC）
         ▼
-Runtime Ports  (src/enterprise_agent/runtime/ports/)
+Runtime Ports  (backend/src/enterprise_agent/runtime/ports/)
         │  由 Runtime 提供实现
         ▼
 Runtime 内部实现（Checkpoint Coordinator / Event Manager / ...）

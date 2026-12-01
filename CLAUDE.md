@@ -223,7 +223,7 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 
 **Runtime Ports**
 
-- Runtime 窄接口统一定义在 `src/enterprise_agent/runtime/ports/`，由 **Runtime 提供实现**。
+- Runtime 窄接口统一定义在 `backend/src/enterprise_agent/runtime/ports/`，由 **Runtime 提供实现**。
 - **Harness 依赖 Runtime Ports**，不允许 Runtime 反向依赖 Harness。
 - `shared/` 只放真正跨层通用的基础类型，**不作为所有 Protocol 的默认存放位置**。
 - **Worker 在组合层完成 Runtime 与 Harness 的依赖注入**。
@@ -343,8 +343,9 @@ enterprise-agent/
 - `Enterprise Agent V2.0 架构与实现设计文档.md` —— 正式架构基线，位于仓库根目录，**不移动、不删除、不重命名**。
 - `GLOSSARY.md`（根目录）—— 领域词汇表，命名统一使用其中定义。**尚未创建**，按需由 `/domain-modeling` 流程建立。
 - `docs/architecture/` —— 整体架构与模块设计。已建立 `agent-harness-runtime-boundary.md`（Harness 与 Runtime 边界补充说明，与基线冲突时以基线为准）。
-- `docs/adr/` —— 架构决策记录。**尚未创建**，按需建立。改动若与既有 ADR 冲突，必须显式提出，不得静默覆盖。
-- `docs/development/` —— 开发计划与验收标准。**尚未创建**，按需建立。
+- `docs/adr/` —— 架构决策记录。**已创建**，后续 ADR 按需增加。改动若与既有 ADR 冲突，必须显式提出，不得静默覆盖。
+- `docs/development/` —— 开发计划与验收标准。**已创建**，后续开发计划按需增加。
+- `docs/database/`、`docs/api/` —— 数据库设计文档与对外 API 契约文档，按实际文档内容需要时创建。
 - `docs/agents/` —— Skills 工作流配置（issue tracker、triage labels、domain docs 约定），已存在。
 
 ## 9. Skills 使用规范
@@ -379,17 +380,18 @@ Phase 1 工程基础与核心 Agent（含最小聊天前端）→ Phase 2 Runtim
 ## 11. 常用命令
 
 ```bash
-# 安装依赖
-pip install -e ".[dev]"
+# 安装依赖（Phase 0.2B 创建 dev 依赖组后启用，当前暂不可执行）
+cd backend && uv sync --all-groups     # 同步全部依赖组
+cd backend && uv sync --group dev     # 仅同步 dev 依赖组
 
-# 本地启动 API
-uvicorn src.enterprise_agent.application.api.main:app --reload
+# 本地启动 API（Phase 1 实现应用入口后启用）
+cd backend && uvicorn enterprise_agent.application.api.main:app --reload
 
-# 运行相关测试
-pytest tests/unit -q
+# 运行相关测试（Phase 0.2B 落地测试基础设施后启用）
+cd backend && pytest tests/unit -q
 
-# 初始化数据库
+# 初始化数据库（Phase 0.2B 落地 SQL 脚本后启用）
 psql -f scripts/init_db.sql
 ```
 
-（以上命令为规划项，实际以仓库落地后的实现为准。）
+（以上命令为规划项；后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。当前 dev 依赖组、API 入口、测试设施与 SQL 脚本均尚未落地，各命令的实际可执行状态以仓库落地后的实现为准。）
