@@ -1,1 +1,113 @@
-# enterprise-Agent-
+# Enterprise Agent V2.0
+
+面向**企业内部员工及外部企业客户**的通用智能助手平台。
+
+通过统一的自然语言入口，连接企业 OA、ERP、CRM、财务、资金管理、工单系统及企业知识库。
+
+## 这是什么，不是什么
+
+**是** —— 一个**固定单 Agent** 的企业级智能助手应用，由配置驱动其运行行为。
+
+**不是** —— 多 Agent 开发平台。系统只有一个 Enterprise Agent，**不提供** Agent 创建、注册、编排、管理能力。核心能力包括：企业制度与知识问答、业务数据查询、多系统信息汇总、业务流程辅助办理、操作指令生成执行、多步骤任务规划、企业文档检索分析，以及基于企业权限体系的安全操作。
+
+## 架构文档
+
+| 文档 | 位置 | 作用 |
+|---|---|---|
+| **正式架构基线** | [`Enterprise Agent V2.0 架构与实现设计文档.md`](Enterprise%20Agent%20V2.0%20架构与实现设计文档.md) | **最高权威**。五层架构、Runtime 生命周期、工具与审批体系、RAG 架构、数据模型、部署与分阶段计划 |
+| 工程规范 | [`CLAUDE.md`](CLAUDE.md) | 架构基线的补充与细化：16 条核心红线、9 项已确认决策、工程开发规范 |
+| Harness / Runtime 边界 | [`docs/architecture/agent-harness-runtime-boundary.md`](docs/architecture/agent-harness-runtime-boundary.md) | 两层边界补充说明 |
+| 决策记录 | [`docs/adr/`](docs/adr/) | ADR 提案包与编号约定 |
+
+> **冲突裁决顺序**：正式架构基线 → `CLAUDE.md` → `docs/architecture/` → `docs/adr/`。
+> 二者冲突时**以正式架构基线为准并显式提出**，不得静默覆盖。
+> 正式架构基线文档位于仓库根目录，**不移动、不删除、不重命名**。
+
+## 技术栈方向
+
+| 分类 | 技术 |
+|---|---|
+| 语言 / 框架 | Python 3.11+ · FastAPI |
+| Agent 编排 | LangGraph（仅图执行）+ 自研 Agent Harness / Runtime |
+| 数据校验 / ORM | Pydantic · SQLAlchemy Async |
+| 存储 | PostgreSQL（Runtime 状态事实来源）· Redis（缓存/Pub-Sub/限流） |
+| 消息队列 | RabbitMQ（Outbox Pattern，消费端幂等） |
+| 向量检索 | Milvus（Dense + BM25 Sparse，RRF 融合）· Ollama + Qwen3-Embedding |
+| 文档解析 / 对象存储 | MinerU · MinIO / S3 |
+| 工具协议 | REST + MCP（统一 ToolResult / ToolError 契约） |
+| 可观测性 | Langfuse（生产化阶段补 Prometheus / Grafana） |
+| 前端 | Vue 3 + TypeScript + Element Plus |
+| 部署 | Docker Compose |
+
+## 目录结构
+
+```text
+enterprise-agent/
+├── CLAUDE.md              # 工程规范
+├── Enterprise Agent V2.0 架构与实现设计文档.md   # 正式架构基线
+├── backend/               # 后端工程（Python）
+│   ├── pyproject.toml
+│   ├── src/enterprise_agent/
+│   │   ├── application/    # 外部请求接入
+│   │   ├── harness/        # 智能执行
+│   │   ├── runtime/        # 可靠运行（含 ports/ 窄接口）
+│   │   ├── integration/    # 外部协议与 SDK 适配
+│   │   ├── infrastructure/ # 基础设施访问
+│   │   └── shared/         # 跨层通用基础类型
+│   ├── apps/               # api / agent_worker / tool_worker / rag_worker / scheduler
+│   └── tests/              # unit / integration / e2e / load
+├── frontend/              # 前端工程（Vue 3）
+├── deploy/                # 部署配置（compose / nginx）
+├── scripts/               # SQL 与运维脚本
+├── docs/
+│   ├── architecture/       # 架构与模块设计
+│   ├── adr/                # 架构决策记录
+│   ├── development/        # 开发计划与验收标准
+│   └── agents/             # Skills 工作流配置
+└── .claude/skills/         # 项目专属开发规范
+```
+
+> `backend/` 层是本仓库相对正式架构基线的**增量偏离**（基线为根级 `src/` + `apps/` + `tests/`），不改变导入路径（仍为 `enterprise_agent.*`）与模块归属。该偏离记录于 [`docs/adr/0001-baseline-claude-conflicts.md`](docs/adr/0001-baseline-claude-conflicts.md) 条目 12，状态为 Proposed。
+
+## 开发约定
+
+1. **不擅自扩大架构** —— 不引入多 Agent 平台、Agent Registry / Factory / Version、独立 Reranker、Elasticsearch、Kubernetes、任意 Python 代码执行。
+2. **LLM 不拥有最终权限** —— 身份信息由服务端注入，所有外部工具调用必须经 Tool Executor 权限校验。
+3. **高风险操作必须审批** —— Approval 独立持久化到 PostgreSQL；审批通过后需重新校验身份、权限、参数。
+4. **MCP 只是协议，不是授权** —— MCP 返回的工具描述与结果均属不可信外部数据。
+5. **凭据不落盘明文** —— 只保存安全引用，由 Credential Resolver 解析。
+6. **PostgreSQL 是状态事实来源** —— Redis 不作为任务、审批、消息历史、Checkpoint 的唯一持久化存储。
+7. **不修改正式架构基线** —— 架构变更以 ADR 提案提出，经确认后另行修订基线。
+8. **测试分层与最小充分** —— 只跑与本次改动直接相关的测试集；未执行的测试如实写"未跑"，不写成"通过"。
+
+更完整的规范见 [`CLAUDE.md`](CLAUDE.md)；项目专属开发规范见 `.claude/skills/` 下的 5 个 Skill。
+
+## 当前阶段
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| Phase 0.2A | 仓库整理与工程目录初始化 | **进行中** |
+| Phase 0.2B | 依赖清单、SQL 脚本、Compose、前端脚手架、测试基础设施 | 未开始 |
+| Phase 1 | 工程基础与核心 Agent（含最小聊天前端） | 未开始 |
+| Phase 2 – 7 | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
+
+完整阶段划分与验收标准见正式架构基线第十九章。
+
+## 文档索引
+
+- 架构基线与模块设计 —— [`docs/architecture/`](docs/architecture/)
+- 架构决策记录 —— [`docs/adr/`](docs/adr/)
+- 开发计划与验收标准 —— [`docs/development/`](docs/development/)
+- Skills 工作流配置（Issue 跟踪、Triage 标签、领域文档约定）—— [`docs/agents/`](docs/agents/)
+
+## 开发流程
+
+```bash
+# 安装依赖（Phase 0.2B 后可用）
+pip install -e "backend[dev]"
+
+# 运行相关测试
+pytest backend/tests/unit -q
+```
+
+Issue 统一记录在 [GitHub Issues](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues)，标签使用 `needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。
