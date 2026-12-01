@@ -241,7 +241,7 @@ flowchart TB
 - Agent Harness 不负责 HTTP 接入、用户登录和任务调度。
 - Integration Layer 屏蔽外部协议和 SDK 差异。
 - **Agent Worker 是跨层边界上的宿主进程**：在 Worker 内部完成 Runtime 与 Harness 的依赖注入（组合），再调用 Agent Engine。图中 `AW --> ENGINE` 表示宿主进程的装配调用，**不表示 Runtime 层反向依赖 Harness 层**。
-- **Runtime Ports 是 Harness 与 Runtime 之间的唯一依赖通道**：窄接口统一定义在 `src/enterprise_agent/runtime/ports/`，由 Runtime 提供实现；Harness 只依赖接口，不依赖 Runtime 内部实现。图中 `ENGINE --> PORTS --> CHECK / EVENT` 表示该方向。
+- **Runtime Ports 是 Harness 与 Runtime 之间的唯一依赖通道**：窄接口统一定义在 `backend/src/enterprise_agent/runtime/ports/`，由 Runtime 提供实现；Harness 只依赖接口，不依赖 Runtime 内部实现。图中 `ENGINE --> PORTS --> CHECK / EVENT` 表示该方向。
 - Runtime 内部模块之间、Runtime 与 Harness 之间的直接跨层 `import` 均不允许。
 
 ### 2.3 Application Layer

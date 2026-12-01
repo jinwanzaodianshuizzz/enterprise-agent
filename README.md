@@ -56,9 +56,6 @@ enterprise-agent/
 │   │   └── shared/         # 跨层通用基础类型
 │   ├── apps/               # api / agent_worker / tool_worker / rag_worker / scheduler
 │   └── tests/              # unit / integration / e2e / load
-├── frontend/              # 前端工程（Vue 3）
-├── deploy/                # 部署配置（compose / nginx）
-├── scripts/               # SQL 与运维脚本
 ├── docs/
 │   ├── architecture/       # 架构与模块设计
 │   ├── adr/                # 架构决策记录
@@ -67,7 +64,9 @@ enterprise-agent/
 └── .claude/skills/         # 项目专属开发规范
 ```
 
-> `backend/` 层是本仓库相对正式架构基线的**增量偏离**（基线为根级 `src/` + `apps/` + `tests/`），不改变导入路径（仍为 `enterprise_agent.*`）与模块归属。该偏离记录于 [`docs/adr/0001-baseline-claude-conflicts.md`](docs/adr/0001-baseline-claude-conflicts.md) 条目 12，状态为 Proposed。
+> 上图只列当前真实存在的目录。`frontend/`、`deploy/`、`scripts/`、`docs/database/`、`docs/api/` 尚未创建：前三者分别由 Phase 0.2B（`deploy/`、`scripts/`）与 Phase 1（`frontend/`）落地，后两者按实际文档内容需要时创建（见 [`docs/adr/0002-docs-directory-layout.md`](docs/adr/0002-docs-directory-layout.md)）。
+>
+> `backend/` 层由 [`docs/adr/0013-backend-engineering-root.md`](docs/adr/0013-backend-engineering-root.md)（状态：Accepted）追认，并已回写正式架构基线 §十八。不改变导入路径（仍为 `enterprise_agent.*`）与模块归属。
 
 ## 开发约定
 
@@ -86,7 +85,7 @@ enterprise-agent/
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| Phase 0.2A | 仓库整理与工程目录初始化 | **进行中** |
+| Phase 0.2A | 仓库整理与工程目录初始化 | **已完成** |
 | Phase 0.2B | 依赖清单、SQL 脚本、Compose、前端脚手架、测试基础设施 | 未开始 |
 | Phase 1 | 工程基础与核心 Agent（含最小聊天前端） | 未开始 |
 | Phase 2 – 7 | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
@@ -103,11 +102,12 @@ enterprise-agent/
 ## 开发流程
 
 ```bash
-# 安装依赖（Phase 0.2B 后可用）
-pip install -e "backend[dev]"
+# 安装依赖（Phase 0.2B 创建 dev 依赖组后启用，当前暂不可执行）
+cd backend && uv sync --all-groups     # 同步全部依赖组
+cd backend && uv sync --group dev     # 仅同步 dev 依赖组
 
-# 运行相关测试
-pytest backend/tests/unit -q
+# 运行相关测试（Phase 0.2B 落地测试基础设施后启用）
+cd backend && pytest tests/unit -q
 ```
 
 Issue 统一记录在 [GitHub Issues](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues)，标签使用 `needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。
