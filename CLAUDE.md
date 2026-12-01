@@ -145,9 +145,9 @@ Session A
 
 ### 5.4 配置管理
 
-运行时配置以 **PostgreSQL 为事实来源**，采用以下表：
+运行时配置以 **PostgreSQL 为事实来源**，采用以下表（与基线 §13.3 一致，共 12 张，见 ADR-0005）：
 
-`app.agent_config`、`app.config_revision`、`app.config_snapshot`、`app.model_config`、`app.prompt_template`、`app.tool_definition`
+`app.agent_config`、`app.config_revision`、`app.config_snapshot`、`app.model_provider`、`app.model_config`、`app.prompt_template`、`app.tool_definition`、`app.tool_revision`、`app.tool_permission`、`app.skill_definition`、`app.knowledge_base`、`app.knowledge_permission`
 
 规则：
 
@@ -161,7 +161,7 @@ Session A
 
 - 审批人**复用 IAM 用户和角色体系**，不独立建设审批身份系统。
 - 审批策略支持：租户维度、风险等级、审批角色、指定审批用户、审批超时时间。
-- 默认审批有效期**暂定 24 小时**，但必须可配置。
+- 默认审批有效期 **24 小时**，且**必须可配置**（见 ADR-0008）。
 - 审批后必须**重新校验身份、权限和业务参数**。
 
 前端节奏：
@@ -213,6 +213,9 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 | `docs/architecture` | 整体架构及模块设计 |
 | `docs/adr` | 架构决策记录 |
 | `docs/development` | 开发计划和验收标准 |
+| `docs/database` | 数据库设计文档 |
+| `docs/api` | 对外 API 契约文档 |
+| `docs/agents` | Skills 工作流配置 |
 
 - 本次**不要求补齐全部 ADR**，只需遵循上述分工原则。
 
@@ -282,8 +285,8 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 - `runtime.execution_checkpoint_ref`：只存 Run 与 Checkpoint 的关联及执行元数据，**不存 Graph State**，详见 §5.3。
 - 变更通过**版本化 SQL 脚本**管理（`scripts/init_db.sql` 及后续版本化脚本）。
 - **不使用 SQLAlchemy `create_all` 修改已有数据库表结构**；生产环境禁止自动建表与未审查的删表/改字段。
-- **不擅自引入 Alembic**（如需引入须先确认）。
-- 关键约束：`(task_id, attempt)` 唯一、`(task_id, seq)` 唯一、Worker Lease 使用 fencing_token、审批请求必须关联 Task/Run/Tool Call、工具执行记录带业务幂等键、Outbox 事件有唯一事件 ID、租户业务数据带 tenant_id。
+- **开发阶段不使用 Alembic 或其他迁移框架**；Alembic 的引入需单独决策，不作为默认路径（见 ADR-0006）。
+- 关键约束：`(task_id, attempt)` 唯一、`(task_id, seq)` 唯一、`thread_id` 唯一、Worker Lease 使用 fencing_token、审批请求必须关联 Task/Run/Tool Call、工具执行记录带业务幂等键、Outbox 事件有唯一事件 ID、租户业务数据带 tenant_id。
 - 多租户隔离后续可引入 PostgreSQL RLS 强化。
 
 ### 6.3 Agent 开发规范
@@ -310,20 +313,25 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 
 ```text
 enterprise-agent/
-├── apps/            api / agent_worker / tool_worker / rag_worker / scheduler
-├── src/enterprise_agent/
-│   ├── application/  api / services / dto
-│   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
-│   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
-│   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
-│   ├── infrastructure/ database / redis / rabbitmq / logging / observability
-│   └── shared/       enums / exceptions / schemas / utils
+├── backend/                     后端工程（Python，见 ADR-0013）
+│   ├── pyproject.toml
+│   ├── apps/          api / agent_worker / tool_worker / rag_worker / scheduler / maintenance_worker
+│   ├── src/enterprise_agent/
+│   │   ├── application/  api / services / dto
+│   │   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
+│   │   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
+│   │   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
+│   │   ├── infrastructure/ database / redis / rabbitmq / logging / observability
+│   │   └── shared/       enums / exceptions / schemas / utils
+│   └── tests/         unit / integration / e2e / load
 ├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端）
 ├── scripts/         init_db.sql / seed_data.py / startup/
-├── tests/           unit / integration / e2e / load
 ├── deploy/          docker / compose / nginx
-└── docs/            architecture / adr / development / agents
+└── docs/            architecture / adr / development / database / api / agents
 ```
+
+后端工程位于 `backend/`，包根为 `backend/src/enterprise_agent/`，导入路径仍为 `enterprise_agent.*`。
+`maintenance_worker` 入口对应基线 §9.3 的 Maintenance Worker Pool，Phase 2 创建（见 ADR-0012）。
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
