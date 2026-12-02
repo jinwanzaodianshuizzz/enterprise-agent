@@ -3,6 +3,10 @@
 # 与开发库**完全独立**：独立容器、独立数据目录、独立端口（15432），
 # 数据目录挂在 tmpfs 上 —— 容器一停数据即消失，不可能污染开发数据。
 #
+# 项目名独立为 enterprise-agent-test，与开发栈（compose.yaml，项目名
+# enterprise-agent-dev）的网络、卷互不重叠 —— 任何一边的
+# `docker compose down` 都不会影响另一边。
+#
 # 启动：
 #   docker compose -f deploy/compose/compose.test.yaml up -d
 #
@@ -15,10 +19,16 @@
 # 需要换实例时用环境变量覆盖：
 #   EA_TEST_ADMIN_DATABASE_URL=postgresql://user:pass@host:port/postgres
 
+name: enterprise-agent-test
+
 services:
   postgres-test:
     image: postgres:16-alpine
-    container_name: ea_test_pg
+    # 不设 container_name —— 容器名随项目名走
+    #（enterprise-agent-test-postgres-test-1）。
+    # 若写死 container_name，改项目名时旧容器会占着这个名字导致
+    # 新项目无法创建容器（container name conflict）。
+    # 集成测试只按 127.0.0.1:15432 连接，不依赖容器名。
     environment:
       POSTGRES_USER: ea_test
       # 测试专用的一次性口令 —— 该实例只监听 127.0.0.1、数据目录在 tmpfs，

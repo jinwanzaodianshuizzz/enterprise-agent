@@ -1,0 +1,320 @@
+# =====================================================================
+# Enterprise Agent V2.0 —— 本地开发基础设施栈
+# =====================================================================
+#
+# 用途：为本地开发提供 PostgreSQL / Redis / RabbitMQ / MinIO / Milvus
+#       五项基础设施（基线 §17.1 的开发态子集）。
+#
+# 与 compose.test.yaml 的关系 —— **两套完全独立的栈**：
+#   * compose.yaml     —— 开发栈。固定项目名 enterprise-agent-dev，
+#                          网络/卷与应用栈绑定，端口默认 5432/6379/5672/…
+#   * compose.test.yaml —— 测试栈。PostgreSQL 独占 15432，数据在 tmpfs，
+#                          容器销毁即消失，与开发库零共享（见该文件头注释）。
+#   两者项目名不同 → 网络、卷互不重叠，`down` 不会误伤对方。
+#
+# 启动（务必在本文件所在目录或用 -f 指定，.env 从本目录读取）：
+#   docker compose -f deploy/compose/compose.yaml up -d
+#   docker compose -f deploy/compose/compose.yaml ps
+#   docker compose -f deploy/compose/compose.yaml logs -f milvus
+#   docker compose -f deploy/compose/compose.yaml down
+#
+# ⚠ 不要加 `-v`：`-v` 会删除命名卷（PostgreSQL 数据、Milvus 向量、
+#   MinIO 文档原件将不可恢复）。开发期重置请用
+#   scripts/dev_reset_db.sql（仅影响 Schema，不删卷）。
+#
+# 环境变量：全部来自同目录的 .env（已被 .gitignore 忽略）。
+#   模板见 .env.example —— 提交仓库的只有模板，不含真实口令。
+#
+# 地址区分（重要）：
+#   * 宿主机访问（本地 uvicorn / 脚本 / psql）：
+#       127.0.0.1:<端口>，见 .env.example 中的 HOST_PORT 变量
+#   * 容器内访问（容器之间、服务之间）：
+#       服务名:容器内端口 —— postgres:5432 / redis:6379 / rabbitmq:5672
+#       / minio:9000 / milvus:19530 / milvus-etcd:2379 / milvus-minio:9000
+#   容器内**不要**写 127.0.0.1 —— 那指向容器自己。
+#
+# 端口绑定：全部显式绑定 127.0.0.1，不向局域网/公网暴露。
+# =====================================================================
+
+name: enterprise-agent-dev
+
+services:
+  # -------------------------------------------------------------------
+  # PostgreSQL —— Runtime 状态事实来源（基线 §13）
+  #   5 个 Schema（iam/app/runtime/approval/knowledge）由
+  #   scripts/init_db.sql 在**库已存在**的前提下创建，Compose 只负责建库。
+  # -------------------------------------------------------------------
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    container_name: ea-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in deploy/compose/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/compose/.env}
+      # POSTGRES_DB 由镜像在首次初始化时创建，init_db.sql 不会建库。
+      POSTGRES_DB: ${POSTGRES_DB:-enterprise_agent}
+      # 与 compose.test.yaml 保持一致的排序规则（C / 字节序）——
+      # 开发库与测试库的排序行为必须相同，否则同一条查询在两库结果不同。
+      POSTGRES_INITDB_ARGS: ${POSTGRES_INITDB_ARGS:---encoding=UTF8 --locale=C}
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 数据目录 —— 唯一的业务事实来源，绝不能用 tmpfs。
+      - ea-postgres-data:/var/lib/postgresql/data
+      # 版本化 SQL 脚本**只读**挂载 —— 让容器自带的 psql 成为
+      # init_db.sql 的唯一执行入口（见 README「数据库初始化」）。
+      # 为什么必须用容器内的 psql：
+      #   1. init_db.sql 依赖 psql 专有元命令（\set / \ir / \echo），
+      #      非 psql 执行器会**静默跳过**被引入的版本化脚本。
+      #   2. 宿主机 psql 版本不确定（本机是 PG12 的 psql），与服务端
+      #      PG16 不同源；容器内 psql 与服务端同镜像、版本永远一致。
+      # 只读挂载：脚本只被读取，绝不会被容器改写。
+      - ../../scripts:/scripts:ro
+    healthcheck:
+      test:
+        ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - ea-net
+
+  # -------------------------------------------------------------------
+  # Redis —— 缓存 / Pub/Sub / 限流（基线 §13.4）
+  #   基线明确：Redis **不得**作为任务、审批、消息历史、Checkpoint 的
+  #   唯一持久化存储。这里开启 AOF 只是防止调试期数据意外丢失，
+  #   业务正确性不依赖它。
+  # -------------------------------------------------------------------
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    container_name: ea-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      # 口令经命令行传入 —— docker inspect 可见。本地开发栈仅绑定
+      # 127.0.0.1，不对外暴露；生产环境不采用该方式。
+      - --requirepass
+      - ${REDIS_PASSWORD:?set REDIS_PASSWORD in deploy/compose/.env}
+    environment:
+      # 供健康检查使用（redis-cli 需要口令才能 PING）。
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in deploy/compose/.env}
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      # AOF 持久化目录。Redis 不作事实来源，但保留可避免调试数据丢失。
+      - ea-redis-data:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - redis-cli --no-auth-warning -a "$$REDIS_PASSWORD" ping | grep -q PONG
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - ea-net
+
+  # -------------------------------------------------------------------
+  # RabbitMQ —— 任务投递（基线 §14.1）
+  #   只负责投递；业务 Exactly Once 由 Outbox Pattern + 消费端幂等保证。
+  #   每个 Worker Pool 用独立 Queue（基线 §9），队列在 Phase 2 落地。
+  # -------------------------------------------------------------------
+  rabbitmq:
+    image: ${RABBITMQ_IMAGE:-rabbitmq:3.13-management-alpine}
+    container_name: ea-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in deploy/compose/.env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in deploy/compose/.env}
+    ports:
+      # AMQP（应用接入）
+      - "127.0.0.1:${RABBITMQ_HOST_PORT:-5672}:5672"
+      # 管理台（浏览器）—— 仅绑定回环地址
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_HOST_PORT:-15672}:15672"
+    volumes:
+      # RabbitMQ 数据目录（队列、用户、权限）。
+      - ea-rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      # 比「探 5672 端口」可靠：容器端口已监听 ≠ Erlang VM 已就绪。
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+    networks:
+      - ea-net
+
+  # -------------------------------------------------------------------
+  # MinIO —— 应用侧对象存储（知识库文档原件，基线 §10.1）
+  #   与 Milvus 自带的 milvus-minio 是**两套彼此独立的实例**：
+  #   Milvus 的对象存储承载 segment 数据，混用会污染 Milvus 命名空间。
+  #
+  #   镜像说明：默认用 milvusdb/minio（MilIO 团队基于 MinIO 官方源码的构建，
+  #   与 Milvus 侧同源，支持 --console-address 内嵌 Web 控制台，S3 API 兼容）。
+  #   换镜像的唯一原因是：本机网络环境拉取官方 minio/minio 会被 Docker Hub
+  #   拒绝（HTTP 401，上游对该仓库/IP 的限制，非配置问题）。
+  #   若你的环境能正常访问 Docker Hub，把 .env 里 MINIO_IMAGE 改回
+  #     minio/minio:RELEASE.2024-12-18T13-15-44Z
+  #   即可，无需改动本文件。
+  # -------------------------------------------------------------------
+  minio:
+    image: ${MINIO_IMAGE:-milvusdb/minio:RELEASE.2024-12-18T13-15-44Z}
+    container_name: ea-minio
+    restart: unless-stopped
+    # 显式写 minio 前缀：镜像 entrypoint 在首参非 "minio" 时会自行补齐，
+    # 两种写法都能起，但显式写法不依赖 entrypoint 的补齐逻辑。
+    command: minio server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in deploy/compose/.env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in deploy/compose/.env}
+    ports:
+      # S3 API
+      - "127.0.0.1:${MINIO_HOST_PORT:-9000}:9000"
+      # Web 控制台（较新社区版已移除内嵌控制台，故锁定 2024 发行版）
+      - "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"
+    volumes:
+      # 文档原件与知识库文件。
+      - ea-minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - ea-net
+
+  # -------------------------------------------------------------------
+  # Milvus 依赖 1/2：etcd —— 存 Milvus 的元数据与 collection schema
+  #   官方要求 etcd v3.5.x；不向宿主机暴露端口，仅容器内可达。
+  # -------------------------------------------------------------------
+  milvus-etcd:
+    image: ${MILVUS_ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.25}
+    container_name: ea-milvus-etcd
+    restart: unless-stopped
+    environment:
+      # etcd v3.5 的合法模式只有 periodic / revision。
+      # （旧文档里的 "compaction" 是 etcd v3.4 的取值，v3.5 会报
+      #   unknown auto-compaction-mode "compaction" 并拒绝启动。）
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command:
+      - etcd
+      - -advertise-client-urls=http://127.0.0.1:2379
+      - -listen-client-urls=http://0.0.0.0:2379
+      - --data-dir=/etcd
+    volumes:
+      # etcd 数据目录 —— Milvus 的元数据，丢失等于 collection 定义丢失。
+      - ea-milvus-etcd:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - ea-net
+
+  # -------------------------------------------------------------------
+  # Milvus 依赖 2/2：milvus-minio —— Milvus 自身的对象存储
+  #   官方 standalone 编排要求独立 MinIO（不能与应用侧 MinIO 共用）。
+  #   **不映射宿主机端口** —— 只在 ea-net 内可达，从根上避免与应用侧
+  #   MinIO 的 9000/9001 端口冲突，也避免误从宿主机直连破坏 Milvus 布局。
+  # -------------------------------------------------------------------
+  milvus-minio:
+    image: ${MILVUS_MINIO_IMAGE:-milvusdb/minio:RELEASE.2024-12-18T13-15-44Z}
+    container_name: ea-milvus-minio
+    restart: unless-stopped
+    command: minio server /minio_data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MILVUS_MINIO_ROOT_USER:?set MILVUS_MINIO_ROOT_USER in deploy/compose/.env}
+      MINIO_ROOT_PASSWORD: ${MILVUS_MINIO_ROOT_PASSWORD:?set MILVUS_MINIO_ROOT_PASSWORD in deploy/compose/.env}
+      # 兼容以 MINIO_ACCESS_KEY/MINIO_SECRET_KEY 命名的旧版 MinIO 镜像。
+      MINIO_ACCESS_KEY: ${MILVUS_MINIO_ROOT_USER:?set MILVUS_MINIO_ROOT_USER in deploy/compose/.env}
+      MINIO_SECRET_KEY: ${MILVUS_MINIO_ROOT_PASSWORD:?set MILVUS_MINIO_ROOT_PASSWORD in deploy/compose/.env}
+    volumes:
+      # Milvus 的 segment / index 对象文件。
+      - ea-milvus-minio:/minio_data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      - ea-net
+
+  # -------------------------------------------------------------------
+  # Milvus —— 向量数据库（基线 §10.1）
+  #   Dense + Sparse（BM25 Function）+ Hybrid Search + RRF，均在此服务内。
+  #   服务端版本与客户端 pymilvus 2.5.x 保持一致（依赖分析文档 §4.3）。
+  # -------------------------------------------------------------------
+  milvus:
+    image: ${MILVUS_IMAGE:-milvusdb/milvus:v2.5.6}
+    container_name: ea-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: milvus-etcd:2379
+      MINIO_ADDRESS: milvus-minio:9000
+      COMMON_STORAGETYPE: minio
+      MINIO_ACCESS_KEY_ID: ${MILVUS_MINIO_ROOT_USER:?set MILVUS_MINIO_ROOT_USER in deploy/compose/.env}
+      MINIO_SECRET_ACCESS_KEY: ${MILVUS_MINIO_ROOT_PASSWORD:?set MILVUS_MINIO_ROOT_PASSWORD in deploy/compose/.env}
+      MINIO_USE_SSL: "false"
+      MINIO_BUCKET_NAME: ${MILVUS_MINIO_BUCKET:-milvus-bucket}
+      MINIO_TMP_PATH: /tmp/milvus
+    depends_on:
+      milvus-etcd:
+        condition: service_healthy
+      milvus-minio:
+        condition: service_healthy
+    ports:
+      # gRPC（应用接入）
+      - "127.0.0.1:${MILVUS_HOST_PORT:-19530}:19530"
+      # 健康检查 / 指标
+      - "127.0.0.1:${MILVUS_HEALTH_HOST_PORT:-9091}:9091"
+    volumes:
+      # Milvus 本地数据（segment 元数据、临时文件）。
+      - ea-milvus-data:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    networks:
+      - ea-net
+
+# ---------------------------------------------------------------------
+# 命名卷 —— 显式命名（不带项目名前缀），便于跨项目名引用与排查。
+#   重要数据一律落卷，不用容器临时文件系统；不配置任何自动清理策略。
+# ---------------------------------------------------------------------
+volumes:
+  ea-postgres-data:
+    name: ea-postgres-data
+  ea-redis-data:
+    name: ea-redis-data
+  ea-rabbitmq-data:
+    name: ea-rabbitmq-data
+  ea-minio-data:
+    name: ea-minio-data
+  ea-milvus-data:
+    name: ea-milvus-data
+  ea-milvus-etcd:
+    name: ea-milvus-etcd
+  ea-milvus-minio:
+    name: ea-milvus-minio
+
+networks:
+  # 开发栈专用网络。所有服务互通；仅 PostgreSQL / Redis / RabbitMQ /
+  # MinIO / Milvus 对宿主机暴露端口（均绑定 127.0.0.1）。
+  ea-net:
+    name: ea-dev-net
+    driver: bridge

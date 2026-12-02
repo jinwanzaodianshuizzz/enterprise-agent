@@ -11,6 +11,10 @@
 * 只认 ``EA_TEST_*`` 前缀的变量 —— **绝不**读取 ``DATABASE_URL`` /
 * ``POSTGRES_URL`` 之类的通用变量，避免测试被通用配置误导连到生产库；
 * 缺少测试数据库配置时**明确失败**，不猜测连接地址。
+
+应用进程配置（FastAPI 骨架）同样集中在这里构造，见
+:func:`build_app_settings` —— 应用的 ``Settings`` 走 ``EA_*`` 前缀，
+但测试**不读环境变量**，而是显式构造一份确定性配置。
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+
+from enterprise_agent.infrastructure.config.settings import Environment, Settings
 
 #: 仓库根目录（backend/ 的上一级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -76,3 +82,48 @@ def generic_url_env_vars_present() -> tuple[str, ...]:
 #: 置 1 后，未设置 ``EA_TEST_ADMIN_DATABASE_URL`` 的运行会**直接失败** ——
 #: 用于 CI 等「绝不允许依赖本机默认值」的场景。
 REQUIRE_EXPLICIT_ADMIN_URL = os.environ.get("EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL") == "1"
+
+
+# --------------------------------------------------------------------------------------
+# 应用进程配置（FastAPI 骨架）
+# --------------------------------------------------------------------------------------
+
+#: 测试运行环境标识 —— 应用配置的 ``EA_ENVIRONMENT`` 取值。
+TEST_ENVIRONMENT = "testing"
+
+#: **占位**连接串 —— 供「生产环境」场景的测试构造配置用。
+#:
+#: 生产环境强制要求 ``EA_DATABASE_URL``（ADR-0022 D2），因此构造生产配置时
+#: 必须给一个连接串。这里指向测试实例上一个**不存在的库**：
+#: 引擎是惰性的（不主动连库），即便被连上也只会得到「库不存在」，
+#: 不会碰到任何真实数据。
+测试占位连接串 = "postgresql://ea_test:testpass@127.0.0.1:15432/ea_test_placeholder"
+
+
+def build_app_settings(**overrides: object) -> Settings:
+    """构造**确定性**的测试用进程配置。
+
+    所有配置项都**显式给值** —— pydantic-settings 里构造参数优先级高于环境变量，
+    因此开发者本机残留的 ``EA_*`` 变量不会污染测试结果。
+
+    :param overrides: 需要覆盖的配置项。
+    """
+    values: dict[str, object] = {
+        "environment": Environment.TESTING,
+        "app_name": "enterprise-agent-test",
+        "app_version": "0.1.0-test",
+        "host": "127.0.0.1",
+        "port": 0,
+        "api_prefix": "/api/v1",
+        "health_prefix": "/health",
+        "log_level": "WARNING",
+        "log_json": False,
+        "cors_origins": ["http://localhost:5173"],
+        "cors_allow_credentials": True,
+        "enable_openapi_docs": True,
+        "request_id_header": "X-Request-ID",
+        "accept_incoming_request_id": True,
+        "max_request_id_length": 64,
+    }
+    values.update(overrides)
+    return Settings(**values)  # type: ignore[arg-type]

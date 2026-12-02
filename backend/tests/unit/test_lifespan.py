@@ -1,0 +1,153 @@
+"""应用生命周期（lifespan）与资源管理的单元测试。
+
+覆盖：启动 / 关闭正常、启动失败时已建立资源被释放、释放过程有异常保护、
+数据库资源在 lifespan 中的登记与释放。
+
+**注意**：``httpx.ASGITransport`` 不触发 ASGI lifespan 事件，
+因此 lifespan 必须单独测 —— 这里用 ``asgi-lifespan`` 进入 lifespan 上下文
+（ADR-0020 D12 约定的升级路径：lifespan 承载真实资源释放后，
+从 starlette 内部的 ``lifespan_context`` 升格为公开的 ``asgi-lifespan`` 包）。
+"""
+
+from __future__ import annotations
+
+import pytest
+from asgi_lifespan import LifespanManager
+
+from enterprise_agent.application.api.app import create_app
+from enterprise_agent.application.api.lifespan import AppResources, ResourceManager
+from enterprise_agent.infrastructure.database.resource import DatabaseResource
+
+from .. import settings
+
+pytestmark = pytest.mark.unit
+
+
+class _假资源:
+    """记录启动 / 释放调用的假资源。"""
+
+    def __init__(self, 名称: str, *, 启动失败: bool = False, 释放失败: bool = False) -> None:
+        self.名称 = 名称
+        self.启动失败 = 启动失败
+        self.释放失败 = 释放失败
+        self.启动次数 = 0
+        self.释放次数 = 0
+
+    async def start(self) -> None:
+        """模拟建立资源。"""
+        self.启动次数 += 1
+        if self.启动失败:
+            raise RuntimeError(f"{self.名称} 启动失败")
+
+    async def stop(self) -> None:
+        """模拟释放资源。"""
+        self.释放次数 += 1
+        if self.释放失败:
+            raise RuntimeError(f"{self.名称} 释放失败")
+
+
+@pytest.mark.asyncio
+async def test_lifespan正常启动与关闭() -> None:
+    """进入 lifespan 上下文 → 资源建立；退出 → 资源释放。"""
+    app = create_app(settings.build_app_settings())
+
+    async with LifespanManager(app):
+        管理器 = app.state.resources
+        assert len(管理器.started) == 2, "应用资源 + 数据库资源"
+        assert 管理器.started[0].started is True
+
+    assert 管理器.started == ()
+
+
+@pytest.mark.asyncio
+async def test_lifespan登记数据库资源() -> None:
+    """数据库连接池在 lifespan 中登记，退出时释放（ADR-0022）。"""
+    app = create_app(settings.build_app_settings())
+
+    async with LifespanManager(app):
+        数据库资源 = app.state.database
+        assert isinstance(数据库资源, DatabaseResource)
+        # 未配置连接串 → 未启用，但资源本身已登记并随生命周期释放。
+        assert 数据库资源.configured is False
+
+    assert 数据库资源.configured is False
+
+
+@pytest.mark.asyncio
+async def test_配置连接串后数据库资源随生命周期启用与释放() -> None:
+    """配置了连接串 → lifespan 内建立引擎；退出 → 释放。
+
+    连接池是惰性的：这里**不会**真的连库（地址可以是不存在的），
+    验证的只是「建立与释放」的时序（ADR-0022 D3）。
+    """
+    app = create_app(
+        settings.build_app_settings(database_url="postgresql://u:p@127.0.0.1:15432/不存在")
+    )
+
+    async with LifespanManager(app):
+        assert app.state.database.configured is True
+
+    assert app.state.database.configured is False
+
+
+@pytest.mark.asyncio
+async def test_资源管理按建立顺序注册与释放() -> None:
+    """资源按登记顺序建立、按相反顺序释放。"""
+    管理器 = ResourceManager()
+    第一个 = _假资源("第一个")
+    第二个 = _假资源("第二个")
+    管理器.add(第一个)
+    管理器.add(第二个)
+
+    await 管理器.start_all()
+    await 管理器.stop_all()
+
+    assert 第一个.启动次数 == 1
+    assert 第二个.启动次数 == 1
+    assert 第一个.释放次数 == 1
+    assert 第二个.释放次数 == 1
+
+
+@pytest.mark.asyncio
+async def test_启动失败时已建立资源被释放() -> None:
+    """某个资源启动失败 → 已建立的资源被逆序释放，异常继续向上抛出。"""
+    管理器 = ResourceManager()
+    成功资源 = _假资源("成功资源")
+    失败资源 = _假资源("失败资源", 启动失败=True)
+    管理器.add(成功资源)
+    管理器.add(失败资源)
+
+    with pytest.raises(RuntimeError, match="失败资源 启动失败"):
+        await 管理器.start_all()
+
+    assert 成功资源.启动次数 == 1
+    assert 成功资源.释放次数 == 1, "启动失败时，已建立的资源必须被释放"
+    assert 失败资源.释放次数 == 0, "启动失败的资源本身没有被建立，无需释放"
+
+
+@pytest.mark.asyncio
+async def test_释放异常不影响其余资源() -> None:
+    """单个资源释放抛异常时，其余资源仍被释放，且异常不外泄。"""
+    管理器 = ResourceManager()
+    正常资源 = _假资源("正常资源")
+    异常资源 = _假资源("异常资源", 释放失败=True)
+    管理器.add(异常资源)
+    管理器.add(正常资源)
+
+    await 管理器.start_all()
+    await 管理器.stop_all()
+
+    assert 异常资源.释放次数 == 1
+    assert 正常资源.释放次数 == 1
+
+
+@pytest.mark.asyncio
+async def test_应用资源容器不建立外部连接() -> None:
+    """``AppResources`` 不持有任何外部连接（探针与单元层不依赖外部服务）。"""
+    资源 = AppResources(settings.build_app_settings())
+
+    await 资源.start()
+    assert 资源.started is True
+
+    await 资源.stop()
+    assert 资源.started is False

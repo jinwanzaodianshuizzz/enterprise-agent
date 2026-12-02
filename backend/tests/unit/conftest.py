@@ -14,9 +14,26 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 
+import pytest
 import pytest_asyncio
+
+
+@pytest.fixture(autouse=True)
+def _隔离应用环境变量() -> None:
+    """清除进程里的 ``EA_*`` 应用配置变量（``EA_TEST_*`` 除外）。
+
+    应用的进程配置走 ``EA_*`` 前缀（ADR-0020 D5）。若开发者本机残留了
+    这些变量（例如在 shell 里 export 过），单元测试的结果就会依赖本机状态 ——
+    这正是 ``tests/settings.py``「集中读配置、不各自兜底」纪律要防的问题。
+
+    单元层不依赖外部服务，因此**必须**在无外部环境变量的条件下可重复运行。
+    """
+    for 变量 in list(os.environ):
+        if 变量.startswith("EA_") and not 变量.startswith("EA_TEST_"):
+            del os.environ[变量]
 
 
 @pytest_asyncio.fixture

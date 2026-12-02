@@ -242,6 +242,24 @@ time.sleep(lease_ttl + 1)          # → 改为注入时钟
 - 无论最终锁定哪个包，**都不得再额外引入第二个 HTTP 客户端库**。
 - 工程初始化时**必须做一次版本复核**：按锁定的 FastAPI / Starlette / 客户端包版本，核对上表第三列标为"是"的行，并把复核结论写回本节。**未复核前，不得在测试代码或依赖声明中把某个具体包名当作既定事实。**
 
+#### 5.5.1 版本复核结论（Phase 0.4B 落地，已回写）
+
+锁定版本（`backend/uv.lock`）：**fastapi 0.165.0 / starlette 1.10.0 / httpx 0.29.0 / pydantic 2.14.4**。
+
+| 上表待复核项 | 复核结论 |
+|---|---|
+| `fastapi.testclient` 是 `starlette.testclient.TestClient` 的再导出 | ✅ 仍然成立。**本工程不使用它**（ADR-0020 D11），改用 `httpx.AsyncClient` + `httpx.ASGITransport` |
+| `starlette.testclient` 只提供同步 `TestClient`，无框架自带异步客户端 | ✅ 仍然成立 |
+| starlette 1.10 的 httpx 包名分叉 | ✅ **实测确认**：starlette 1.10.0 的 `testclient` 优先 `import httpx2`，找不到时回退 `httpx` 并给出 `StarletteDeprecationWarning: Using 'httpx' with 'starlette.testclient' is deprecated; install 'httpx2' instead.`。**这正是本工程不使用 `TestClient` 的理由之一** —— `httpx2` 与已锁定的 `httpx` 属于不同包 |
+| `httpx.AsyncClient` + `httpx.ASGITransport(app=app)` 组合 | ✅ httpx 0.29.0 中 `ASGITransport(app=..., raise_app_exceptions=True, root_path='', client=...)` 形态与上表一致；`base_url` 仍为必填 |
+| httpx 0.29 已移除 `client(app=...)` 快捷方式 | ✅ 仍然成立，`backend/tests/_support/asgi.py` 显式传 `transport=` |
+
+**补充结论**：
+
+- **包名已落定**：进程内 ASGI 调用使用 **`httpx`**（已锁定 0.29.0），不引入第二个 HTTP 客户端库。
+- **`raise_app_exceptions` 是必须掌握的开关**：httpx 0.29 的 `ASGITransport` 默认 `raise_app_exceptions=True`，此时应用内部异常会**直接抛给客户端**；断言「异常已被统一处理器转成 500 响应」时必须显式置 `False`。`backend/tests/_support/asgi.py` 已暴露该参数（默认 `True`，保持「失败不伪装成通过」的既有纪律）。
+- **fastapi 0.165 的路由结构变化**：`app.routes` 中被 `include_router` 挂载的路由是包装对象（`_IncludedRouter`），**不再有扁平的 `route.path`**。断言路由清单应走 `app.openapi()["paths"]`，不要遍历 `app.routes` 取 `path` —— 否则会把测试绑死在框架实现细节上。
+
 ## 6. 测试数据规范
 
 ### 6.1 隔离策略：每测试独立隔离域 + 会话级回滚

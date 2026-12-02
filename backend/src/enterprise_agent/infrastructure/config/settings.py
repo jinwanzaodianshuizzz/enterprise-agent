@@ -1,0 +1,256 @@
+"""进程级配置入口（``Settings``）。
+
+**定位**：进程启动参数（环境、端口、日志、CORS 白名单等），来源是**环境变量**，
+前缀 ``EA_*``。五个 Worker 进程与 API 进程共用同一份读取路径。
+
+**与 Agent 运行时配置严格分离**（ADR-0020 D4）：
+
+* 本模块的 ``Settings`` —— 进程级，来自环境变量；
+* ``app.agent_config`` / ``app.config_snapshot`` 等表 —— Agent 运行时配置，
+  事实来源是 PostgreSQL，由 Config Snapshot 固化。
+
+两者不是同一套东西，禁止混用命名或互相替代（``CLAUDE.md`` §5.4）。
+
+**为什么放在 ``infrastructure/`` 而不是 ``application/``**：Worker 进程也要读这份配置，
+放进 Application Layer 会让 Worker 反向依赖上层，违反 ``CLAUDE.md`` §3 的依赖方向
+（ADR-0020 D3）。
+"""
+
+from __future__ import annotations
+
+import json
+from enum import StrEnum
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+#: 默认允许的前端来源 —— 开发环境前端地址（Vue dev server）。
+DEFAULT_CORS_ORIGINS: list[str] = ["http://localhost:5173"]
+
+#: ``EA_DATABASE_URL`` 允许的方言前缀。
+#: ``postgres://`` 是历史写法，一并接受（规范化在
+#: :mod:`enterprise_agent.infrastructure.database.engine` 中完成）。
+ALLOWED_DATABASE_DIALECTS = frozenset({"postgresql", "postgres", "postgresql+psycopg"})
+
+
+class Environment(StrEnum):
+    """运行环境。
+
+    三种环境的差异集中在少量开关上（OpenAPI 文档、日志格式、CORS 策略、
+    错误细节暴露），由 :class:`Settings` 的派生属性统一裁决，
+    避免业务代码里到处写 ``if env == "production"``。
+    """
+
+    DEVELOPMENT = "development"
+    TESTING = "testing"
+    PRODUCTION = "production"
+
+
+class Settings(BaseSettings):
+    """应用进程配置。
+
+    **加载规则**：
+
+    * 只读环境变量，前缀 ``EA_``（例如 ``EA_LOG_LEVEL=DEBUG``）；
+    * **不加载 ``.env`` 文件**（ADR-0020 D6）—— 只用环境变量，
+      由 Docker Compose / shell 注入；``backend/.env.example`` 是模板，
+      真实文件不入库；
+    * 构造参数优先级高于环境变量 —— 测试可以显式构造一份确定性配置。
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="EA_",
+        env_file=None,  # 明确关闭 .env 加载（ADR-0020 D6）
+        env_file_encoding=None,
+        extra="ignore",
+        case_sensitive=False,
+        # **空字符串环境变量一律视为「未设置」**。
+        # 运维常写 `EA_LOG_JSON=` / `EA_PORT=` 表示「不指定，交给默认值」；
+        # 若不忽略空串，pydantic 的 bool / int 解析会直接抛 ValidationError，
+        # 进程在启动阶段就起不来（`.env.example` 对这两个开关的说明即为此义）。
+        env_ignore_empty=True,
+    )
+
+    # —— 运行环境 ——
+    environment: Environment = Environment.DEVELOPMENT
+
+    # —— 应用标识 ——
+    app_name: str = "enterprise-agent"
+    app_version: str = "0.1.0"
+
+    # —— 服务监听 ——
+    host: str = "0.0.0.0"  # 容器内需监听全部网卡，由编排层暴露端口
+    port: int = 8000
+
+    # —— 路由前缀 ——
+    #: 业务 API 版本前缀（ADR-0020 D1）。
+    api_prefix: str = "/api/v1"
+    #: 健康探针前缀（不在版本前缀之下 —— 探针不应随业务版本变动而失效）。
+    health_prefix: str = "/health"
+
+    # —— 日志 ——
+    log_level: str = "INFO"
+    #: JSON 结构化日志；``None`` 表示由环境自动决定（生产用 JSON，其余用文本）。
+    log_json: bool | None = None
+
+    # —— CORS ——
+    #: 允许的前端来源白名单。支持逗号分隔或 JSON 数组两种写法。
+    #: 留空（空串环境变量）视为「未设置」，回落到 :data:`DEFAULT_CORS_ORIGINS`。
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(DEFAULT_CORS_ORIGINS)
+    )
+    cors_allow_credentials: bool = True
+
+    # —— OpenAPI 文档 ——
+    #: ``None`` 表示由环境自动决定（生产关闭，其余开启）。
+    enable_openapi_docs: bool | None = None
+
+    # —— 请求上下文 ——
+    #: 客户端可传入的请求 ID 头（用于跨系统串联日志）。
+    request_id_header: str = "X-Request-ID"
+    #: 是否接受客户端传入的请求 ID（仅接受合规字符，长度受限）。
+    accept_incoming_request_id: bool = True
+    max_request_id_length: int = 64
+
+    # —— 数据库（PostgreSQL）——
+    #: 连接串（含口令）。**整体按机密处理** —— 用 ``SecretStr`` 承载，
+    #: 日志、异常栈、配置序列化里只会出现掩码，不会出现明文口令
+    #: （``CLAUDE.md`` §4 红线 11）。
+    #: 留空 = 未配置数据库（开发 / 单元测试环境无需数据库即可启动）。
+    database_url: SecretStr | None = None
+    #: 连接池常驻连接数。
+    database_pool_size: int = 5
+    #: 连接池溢出连接数（常驻连接打满后临时新建的上限）。
+    database_max_overflow: int = 10
+    #: 等待可用连接的最长秒数（超时抛 ``TimeoutError``）。
+    database_pool_timeout: float = 30.0
+    #: 连接最大存活秒数（超过则回收重建，避免命中服务端超时断开）。
+    database_pool_recycle: int = 1800
+    #: 建立 TCP 连接的最长秒数（连接串里的口令错误等场景不会无限期挂起）。
+    database_connect_timeout: int = 10
+
+    # ------------------------------------------------------------------
+    # 校验与派生属性
+    # ------------------------------------------------------------------
+
+    @field_validator("log_json", "enable_openapi_docs", mode="before")
+    @classmethod
+    def _blank_as_unset(cls, value: Any) -> Any:
+        """把「显式留空」的可选开关还原为 ``None``（由环境自动决定）。
+
+        环境变量的空串已由 ``env_ignore_empty=True`` 统一忽略（见
+        :attr:`model_config`）；本校验器覆盖**直接构造** ``Settings`` 时
+        传入空串的场景 —— 语义仍然是「不指定」，而不是让 ``bool`` 解析失败。
+        """
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _parse_origins(cls, value: Any) -> Any:
+        """把 ``EA_CORS_ORIGINS`` 解析成列表。
+
+        环境变量是字符串，运维最自然的写法是逗号分隔；JSON 数组也接受。
+
+        留空视为「未设置」，回落到默认白名单 —— 与其他配置项的空串语义一致
+        （空串环境变量统一由 ``env_ignore_empty`` 忽略）。
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return list(DEFAULT_CORS_ORIGINS)
+        if text.startswith("["):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"EA_CORS_ORIGINS 不是合法的 JSON 数组: {exc}") from exc
+        return [item.strip() for item in text.split(",") if item.strip()]
+
+    @field_validator("database_url")
+    @classmethod
+    def _check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """校验连接串的方言。
+
+        **只校验方言，不校验可达性** —— 连接串写错必须在启动阶段暴露，
+        但数据库此刻是否在线不属于配置层能判断的事（那属于运行期）。
+
+        口令在连接串内部，整体由 ``SecretStr`` 承载；这里读取明文仅用于
+        取协议头，异常信息里**不回显连接串本身**。
+        """
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        try:
+            scheme = urlsplit(raw).scheme.lower()
+        except ValueError as exc:
+            raise ValueError(f"EA_DATABASE_URL 不是合法的连接串: {exc}") from exc
+        if scheme not in ALLOWED_DATABASE_DIALECTS:
+            raise ValueError(
+                f"EA_DATABASE_URL 只支持 PostgreSQL 方言，收到: {scheme or '（空）'}"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_production_cors(self) -> Settings:
+        """生产环境禁止「通配来源 + 携带凭据」组合。
+
+        浏览器规范下二者并存会被拒绝，且等于放弃了来源校验 ——
+        生产环境必须显式白名单（ADR-0020 D7）。
+        """
+        if (
+            self.environment is Environment.PRODUCTION
+            and "*" in self.cors_origins
+            and self.cors_allow_credentials
+        ):
+            raise ValueError("生产环境禁止 CORS 通配来源与携带凭据同时开启（ADR-0020 D7）")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_production_database(self) -> Settings:
+        """生产环境必须配置数据库连接串。
+
+        没有连接串的进程在生产上是「起得来但一查就炸」——
+        不如在启动阶段直接拒绝（ADR-0022 D2）。
+        """
+        if self.is_production and self.database_url is None:
+            raise ValueError("生产环境必须配置 EA_DATABASE_URL（ADR-0022 D2）")
+        return self
+
+    # —— 派生属性：把「按环境不同」的判断收敛到一处 ——
+
+    @property
+    def is_production(self) -> bool:
+        """是否生产环境。"""
+        return self.environment is Environment.PRODUCTION
+
+    @property
+    def use_json_logging(self) -> bool:
+        """是否使用 JSON 结构化日志（默认仅生产环境开启）。"""
+        if self.log_json is not None:
+            return self.log_json
+        return self.is_production
+
+    @property
+    def openapi_docs_enabled(self) -> bool:
+        """是否开放 OpenAPI 文档（默认仅生产环境关闭）。"""
+        if self.enable_openapi_docs is not None:
+            return self.enable_openapi_docs
+        return not self.is_production
+
+    @property
+    def include_error_details(self) -> bool:
+        """错误响应是否附带内部细节。
+
+        生产环境**恒为 False** —— 内部诊断信息只进日志，不进响应
+        （``CLAUDE.md`` §4 红线 14）。
+        """
+        return not self.is_production
+
+
+__all__ = ["ALLOWED_DATABASE_DIALECTS", "DEFAULT_CORS_ORIGINS", "Environment", "Settings"]

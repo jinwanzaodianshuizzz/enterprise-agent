@@ -7,7 +7,11 @@
 --   3. 按序 \i 引入版本化脚本 scripts/sql/VNNNN__*.sql
 --
 -- 执行方式（psql 客户端，元命令 \ir 不被其它执行器识别）：
---   psql -f scripts/init_db.sql
+--   docker compose -f deploy/compose/compose.yaml exec -T postgres \
+--     psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
+-- （scripts/ 已只读挂载到 postgres 容器的 /scripts。推荐用容器内自带的
+--   psql：与服务端 PG16 同镜像同版本，且宿主机 psql 版本不确定 —— 本机
+--   是 Homebrew 的 PG12 psql，不同源。）
 --
 -- 不得把本脚本当作普通 SQL 交给 SQLAlchemy 或其他 SQL 执行器 ——
 --   \ir 是 psql 客户端元命令，非 psql 客户端会静默跳过被引入的版本化脚本。
@@ -65,9 +69,9 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 
 -- \ir 的路径相对于**本脚本所在目录**解析（\i 才是相对于当前工作目录），
 -- 因此本脚本从任意工作目录执行都能正确定位版本化脚本：
---   psql -f scripts/init_db.sql
---   psql -f /abs/path/to/scripts/init_db.sql
--- （设计文档 §9.2 给出的正是前者。）
+--   docker compose -f deploy/compose/compose.yaml exec -T postgres \
+--     psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
+-- （走容器入口时脚本位于 /scripts/，\ir 解析为 /scripts/sql/V0001__*.sql。）
 \ir sql/V0001__initial_schema.sql
 
 -- =====================================================================
