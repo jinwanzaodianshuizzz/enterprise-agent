@@ -5,10 +5,19 @@ description = "Enterprise Agent V2.0 后端核心工程（固定单 Agent，企�
 requires-python = ">=3.11,<3.12"
 
 # 运行时依赖按实际接入进度逐个落地（Minimal 策略）。
-# 当前后端尚无业务代码，仅 UUIDv7 生成有明确依赖选型结论（ADR-0015）：
-# Python 3.11 无原生 uuid.uuid7()，采用第三方库 uuid6。
+# Phase 0.4B 接入 FastAPI 应用骨架（ADR-0020 D9）：fastapi / uvicorn / pydantic /
+# pydantic-settings —— 仅骨架所需。
+# redis / aio-pika / langgraph 等等对应模块真正落地时再引入。
+# uuid6：Python 3.11 无原生 uuid.uuid7()，采用第三方库 uuid6（ADR-0015）。
+#
+# 注：pydantic-settings 会带入 python-dotenv **传递依赖**（ADR-0021 D3）。
+# 本工程不显式声明它，且配置中 env_file=None —— .env 文件不会被读取。
 dependencies = [
+    "fastapi>=0.115,<1.0",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.5,<3",
     "uuid6>=2024.7.10",
+    "uvicorn[standard]>=0.30",
 ]
 
 # PEP 735 依赖分组。dev 通过 include-group 汇总 test / integration，
@@ -19,7 +28,7 @@ test = [
     "pytest>=8.3",
     "pytest-asyncio>=1.0",
     "pytest-cov>=6.0",
-    "httpx>=0.29",     # FastAPI TestClient / ASGI 契约测试依赖
+    "httpx>=0.29",     # 进程内 ASGI 调用（ASGITransport）；**不使用** fastapi.testclient
 ]
 
 # 基础设施集成测试客户端
@@ -98,10 +107,11 @@ select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
-# 测试代码统一使用中文标识符（用例名、参数名、内部辅助类）——
+# 测试代码统一使用中文标识符（用例名、参数名、内部辅助类、内部变量）——
 # 可读性优于英文音译，且与「用例名即断言意图」的写法一致。
-# N801（类名）/ N802（函数名）/ N803（参数名）只在此豁免，生产代码仍受约束。
-"tests/**" = ["N801", "N802", "N803"]
+# N801（类名）/ N802（函数名）/ N803（参数名）/ N806（局部变量名）只在此豁免，
+# 生产代码仍受约束 —— 生产代码的标识符一律用英文。
+"tests/**" = ["N801", "N802", "N803", "N806"]
 
 [tool.coverage.run]
 # 统计范围**只限生产代码**（src/enterprise_agent）——

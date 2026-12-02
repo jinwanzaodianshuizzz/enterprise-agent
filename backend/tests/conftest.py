@@ -11,7 +11,7 @@
 这里**不放** autouse 的环境断言 —— unit 层用例不依赖任何外部服务，
 不应因为数据库实例配置有误而失败。
 
-尚未落地的模块（Redis / RabbitMQ / Milvus / MinIO / FastAPI 应用）
+尚未落地的模块（Redis / RabbitMQ / Milvus / MinIO）
 **不预留**夹具 —— 等对应模块真正开发时再按当时的接口形状补，
 避免写出与最终接口对不上的空壳夹具。
 """
@@ -26,6 +26,9 @@ from urllib.parse import urlparse
 
 import httpx
 import pytest
+from fastapi import FastAPI
+
+from enterprise_agent.application.api.app import create_app
 
 from . import settings
 from ._support.asgi import build_asgi_client
@@ -102,6 +105,20 @@ def test_environment() -> TestEnvironment:
 def repo_root() -> Path:
     """仓库根目录。"""
     return settings.REPO_ROOT
+
+
+@pytest.fixture(scope="session")
+def app() -> FastAPI:
+    """FastAPI 应用实例（会话级，只装配一次）。
+
+    注入的是**测试专用配置**（``tests.settings.build_app_settings``）——
+    不读本机环境变量，避免开发者残留的 ``EA_*`` 变量影响测试结果。
+
+    生命周期（lifespan）**不在本夹具内启动**：``httpx.ASGITransport``
+    不触发 lifespan 事件，需要覆盖 lifespan 的用例请显式进入
+    ``app.router.lifespan_context(app)``（见 ``tests/unit/test_lifespan.py``）。
+    """
+    return create_app(settings.build_app_settings())
 
 
 @pytest.fixture

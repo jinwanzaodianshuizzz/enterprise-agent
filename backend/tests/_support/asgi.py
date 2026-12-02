@@ -11,9 +11,10 @@
 * **后续接入点**：FastAPI 应用落地后，只需在 ``tests/conftest.py`` 里加一个
   ``app`` 夹具，本模块的接口不需要改。
 
-**当前状态**：FastAPI 尚未引入（版本未锁定），因此本模块**不创建任何应用**，
-只提供「给定一个 ASGI 可调用对象 → 返回一个已配置好的客户端」的能力。
-调用方可以传入任意 ASGI 应用（包括测试自建的最小应用）来验证本模块可用。
+**当前状态**：FastAPI 已引入（fastapi 0.165.0 / starlette 1.10.0，锁定于
+``backend/uv.lock``），应用实例由 ``tests/conftest.py`` 的 ``app`` 夹具提供；
+本模块仍然**不创建任何应用**，只提供「给定一个 ASGI 可调用对象 → 返回一个
+已配置好的客户端」的能力。
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ def build_asgi_client(
     *,
     base_url: str = DEFAULT_BASE_URL,
     timeout: float = DEFAULT_TIMEOUT,
+    raise_app_exceptions: bool = True,
     **client_kwargs: Any,
 ) -> httpx.AsyncClient:
     """构造一个直连给定 ASGI 应用的异步客户端。
@@ -53,9 +55,12 @@ def build_asgi_client(
     :param app: ASGI 应用（``app(scope, receive, send)``）。
     :param base_url: base URL，httpx 在 ASGI 模式下必需。
     :param timeout: 请求超时（秒）。
+    :param raise_app_exceptions: 应用内部抛出的异常是否向客户端传播。
+        默认 ``True``（失败不伪装成通过）；需要断言「异常已被统一处理器
+        转成 500 响应」时置为 ``False``，此时由应用自己产出的响应会被返回。
     :param client_kwargs: 透传给 ``httpx.AsyncClient`` 的其余参数。
     """
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions)
     return httpx.AsyncClient(
         transport=transport,
         base_url=base_url,
@@ -70,6 +75,7 @@ async def asgi_client(
     *,
     base_url: str = DEFAULT_BASE_URL,
     timeout: float = DEFAULT_TIMEOUT,
+    raise_app_exceptions: bool = True,
     **client_kwargs: Any,
 ) -> AsyncIterator[httpx.AsyncClient]:
     """ASGI 客户端上下文管理器 —— 退出时**一定**关闭客户端。
@@ -79,7 +85,13 @@ async def asgi_client(
         async with asgi_client(app) as client:
             response = await client.get("/health")
     """
-    client = build_asgi_client(app, base_url=base_url, timeout=timeout, **client_kwargs)
+    client = build_asgi_client(
+        app,
+        base_url=base_url,
+        timeout=timeout,
+        raise_app_exceptions=raise_app_exceptions,
+        **client_kwargs,
+    )
     try:
         yield client
     finally:

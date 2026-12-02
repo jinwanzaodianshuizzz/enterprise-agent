@@ -67,7 +67,7 @@ enterprise-agent/
 └── .claude/skills/         # 项目专属开发规范
 ```
 
-> 上图只列当前真实存在的目录。`frontend/`、`docs/api/` 尚未创建：前者由 Phase 1 落地，后者按实际文档内容需要时创建（见 [`docs/adr/0002-docs-directory-layout.md`](docs/adr/0002-docs-directory-layout.md)）。
+> 上图只列当前真实存在的目录。`frontend/` 尚未创建：由 Phase 1 落地（见 [`docs/adr/0002-docs-directory-layout.md`](docs/adr/0002-docs-directory-layout.md)）。
 >
 > `backend/` 层由 [`docs/adr/0013-backend-engineering-root.md`](docs/adr/0013-backend-engineering-root.md)（状态：Accepted）追认，并已回写正式架构基线 §十八。不改变导入路径（仍为 `enterprise_agent.*`）与模块归属。
 
@@ -91,6 +91,8 @@ enterprise-agent/
 | Phase 0.2A | 仓库整理与工程目录初始化 | **已完成** |
 | Phase 0.2B | 依赖清单、SQL 脚本、前端脚手架、测试基础设施 | **已完成** |
 | Phase 0.3 | 本地基础设施栈（Docker Compose：PostgreSQL / Redis / RabbitMQ / Milvus / MinIO） | **已完成** |
+| Phase 0.4A | FastAPI 应用骨架接入契约裁决（[ADR-0020](docs/adr/0020-fastapi-application-skeleton.md)） | **已完成** |
+| Phase 0.4B | FastAPI 应用骨架实施（应用工厂 / 配置 / 日志 / 错误信封 / 健康探针） | **已完成** |
 | Phase 1 | 工程基础与核心 Agent（含最小聊天前端） | 未开始 |
 | Phase 2 – 7 | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
 
@@ -101,6 +103,7 @@ enterprise-agent/
 - 架构基线与模块设计 —— [`docs/architecture/`](docs/architecture/)
 - 架构决策记录 —— [`docs/adr/`](docs/adr/)
 - 开发计划与验收标准 —— [`docs/development/`](docs/development/)
+- 对外 API 契约 —— [`docs/api/`](docs/api/)（[HTTP 错误信封](docs/api/http-error-envelope.md)）
 - Skills 工作流配置（Issue 跟踪、Triage 标签、领域文档约定）—— [`docs/agents/`](docs/agents/)
 
 ## 开发流程
@@ -112,6 +115,9 @@ cd backend && uv sync --group dev     # 仅同步 dev 依赖组
 
 # 运行相关测试
 cd backend && uv run pytest tests/unit -q
+
+# 启动 API（应用骨架，Phase 0.4B）
+cd backend && uv run uvicorn enterprise_agent.application.api.main:app --reload
 
 # 本地基础设施栈（详见 deploy/compose/README.md）
 cp deploy/compose/.env.example deploy/compose/.env   # 首次使用，填入口令

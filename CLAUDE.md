@@ -315,13 +315,14 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 enterprise-agent/
 ├── backend/                     后端工程（Python，见 ADR-0013）
 │   ├── pyproject.toml
+│   ├── .env.example             应用进程配置模板（EA_* 前缀；不加载 .env 文件）
 │   ├── apps/          api / agent_worker / tool_worker / rag_worker / scheduler / maintenance_worker
 │   ├── src/enterprise_agent/
 │   │   ├── application/  api / services / dto
 │   │   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
 │   │   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
 │   │   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
-│   │   ├── infrastructure/ database / redis / rabbitmq / logging / observability
+│   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability
 │   │   └── shared/       enums / exceptions / schemas / utils
 │   └── tests/         unit / integration / e2e / load
 ├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端）
@@ -332,6 +333,14 @@ enterprise-agent/
 
 后端工程位于 `backend/`，包根为 `backend/src/enterprise_agent/`，导入路径仍为 `enterprise_agent.*`。
 `maintenance_worker` 入口对应基线 §9.3 的 Maintenance Worker Pool，Phase 2 创建（见 ADR-0012）。
+
+**Phase 0.4B 已落地（FastAPI 应用骨架）**：`application/api/`（应用工厂、错误信封、
+中间件、健康探针）、`infrastructure/config/`（进程级 `Settings`）、
+`infrastructure/logging/`（统一日志）、`shared/enums/` 与 `shared/exceptions/`
+（统一错误分类与异常基类）。**lifespan 不建立任何外部连接** —— 外部资源一律按需连接。
+探针规范路径：`/health/live` 与 `/health/ready`（`/healthz`、`/readyz` 为弃用别名，
+见 ADR-0021 D1）。HTTP 错误信封契约见 [`docs/api/http-error-envelope.md`](docs/api/http-error-envelope.md)
+（信封含可选 `details` 字段，ADR-0021 D2）。
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
@@ -391,8 +400,10 @@ cd backend && uv lock                   # 重新解析并更新 uv.lock
 cd backend && uv lock --check           # 校验 uv.lock 与 pyproject.toml 一致
 cd backend && uv tree --group dev       # 查看依赖组树
 
-# 本地启动 API（Phase 1 实现应用入口后启用）
-cd backend && uvicorn enterprise_agent.application.api.main:app --reload
+# 本地启动 API（Phase 0.4B 已落地 FastAPI 应用骨架）
+cd backend && uv run uvicorn enterprise_agent.application.api.main:app --reload
+# 进程入口（组合层，等价于上面的 ASGI 目标）
+cd backend && uv run python -m apps.api.main
 
 # ---- 本地基础设施栈（Phase 0.3B 已落地）----
 # PostgreSQL / Redis / RabbitMQ / MinIO / Milvus（含 etcd 与 Milvus 专属 MinIO）
@@ -424,6 +435,9 @@ cd backend && uv run pytest tests/integration -q
 # 运行数据库集成测试
 cd backend && uv run pytest tests/integration/database -q
 
+# 运行应用骨架契约测试（进程内 ASGI 调用，不依赖外部服务）
+cd backend && uv run pytest tests/integration/api -q
+
 # 运行异步测试（按 marker 筛选异步用例；层标记与类别标记两轴正交）
 cd backend && uv run pytest tests/unit -m unit -q
 cd backend && uv run pytest -m "integration and database" -q
@@ -449,7 +463,7 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
   psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration），生产依赖目前仅 `uuid6`，其余按模块接入逐个落地。当前 **依赖分组、SQL 脚本与数据库测试设施已落地**；**API 入口与业务代码尚未落地**，各命令的实际可执行状态以仓库落地后的实现为准。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地），其余（sqlalchemy / redis / aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施与 FastAPI 应用骨架已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 
@@ -457,5 +471,5 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
 * **配置唯一入口**：`backend/tests/settings.py` —— 只读 `EA_TEST_*` 前缀变量，**不读** `DATABASE_URL` 等通用变量。
 * **PostgreSQL 隔离**：会话级独立临时库 + 逐用例事务回滚；失败用例（含 setup 阶段失败）保留现场并输出脱敏清理命令。护栏判定逻辑在 `backend/tests/integration/database/safety.py`（纯函数，有单元测试覆盖）。
 * **异步支持**：pytest-asyncio `strict` 模式 + function 级 event loop 作用域；异步夹具须用 `pytest_asyncio.fixture`。
-* **ASGI 测试能力**：`backend/tests/_support/asgi.py` 提供 `httpx.AsyncClient` + `ASGITransport` 的进程内调用封装；FastAPI 应用落地后只需补 `app` 夹具。
+* **ASGI 测试能力**：`backend/tests/_support/asgi.py` 提供 `httpx.AsyncClient` + `ASGITransport` 的进程内调用封装；Phase 0.4B 已补 `app` 夹具（session 作用域，注入测试专用配置）。**不使用 `fastapi.testclient.TestClient`** —— starlette 1.10 起 `TestClient` 依赖 `httpx2`，与本仓库锁定的 `httpx` 家族分叉（见 SKILL §5.5 复核结论）。
 * **覆盖率**：统计范围限 `src/enterprise_agent`，当前无业务代码故无数据点；**不设阈值**（待有真实基线后再定）。

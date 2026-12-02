@@ -1,8 +1,8 @@
 # Phase 0.4A — FastAPI 应用骨架
 
-- **状态**：已定案，未实施（2026-12-02 项目负责人确认全部决策，本阶段暂不开发）
+- **状态**：已定案；**已由 Phase 0.4B 实施**（2026-12-03）。实施期暴露的补充裁决见 [ADR-0021](</docs/adr/0021-fastapi-skeleton-supplementary-decisions.md>)
 - **日期**：2026-12-02
-- **关联 ADR**：[ADR-0020](</docs/adr/0020-fastapi-application-skeleton.md>)
+- **关联 ADR**：[ADR-0020](</docs/adr/0020-fastapi-application-skeleton.md>)、[ADR-0021](</docs/adr/0021-fastapi-skeleton-supplementary-decisions.md>)
 - **前序阶段**：Phase 0.2A（工程目录初始化）、Phase 0.2B（依赖分组 / SQL 脚本 / 测试基础设施）、Phase 0.3（本地基础设施栈）
 - **后继阶段**：Phase 1（工程基础与核心 Agent）
 
@@ -83,7 +83,8 @@ backend/
 │   │       ├── __init__.py
 │   │       ├── app.py                              # create_app() + lifespan
 │   │       ├── deps.py                             # Depends 依赖（本阶段最小集）
-│   │       ├── errors.py                           # 异常 → 错误信封
+│   │       ├── errors.py                           # 异常 → 错误信封 + 未预期异常边界
+│   │       ├── exceptions.py                       # HTTP 业务语义异常（状态码在此层）
 │   │       ├── middleware.py                       # request_id / 访问日志
 │   │       └── routers/
 │   │           ├── __init__.py                     # 路由聚合
@@ -110,6 +111,7 @@ backend/
 `application/services/`、`application/dto/` 属基线 §十八 既定结构，但本阶段**不创建空壳** —— 基线 §十九 前言明确「不建议先把所有模块的空壳全部建立」。
 
 `shared/exceptions/` 只放**跨层异常基类**。认证失败、权限拒绝等业务异常属 Application 层语义，应留在 `application/` 内，不上浮到 `shared/`（`CLAUDE.md` §5.9）。
+→ 实现落在 `application/api/exceptions.py`（`HttpBusinessError` 及其子类，状态码只在这一层出现）；`shared/exceptions/` 只保留协议无关的 `EnterpriseAgentError`。
 
 ### 中间件与异常处理顺序
 
@@ -119,8 +121,15 @@ Starlette 中间件为**后进先出**（`add_middleware` 越晚越外层），�
 外层  RequestContextMiddleware（生成 / 透传 request_id）
       AccessLogMiddleware（结构化访问日志 + 耗时）
       CORSMiddleware
+      UnhandledExceptionMiddleware（未预期异常 → 统一 500 信封）
 内层  路由 → 异常处理器
 ```
+
+**未预期异常（500）由错误边界中间件产出，不由 FastAPI 的 `Exception` 处理器产出** ——
+后者挂在整栈最外层的 `ServerErrorMiddleware` 上，其响应不经过 CORS 与请求上下文中间件，
+会丢掉 CORS 头与 `X-Request-ID`（跨域调用方读不到错误信封）。错误边界位于 CORS 内侧，
+自己产出信封并直接发送；异常在发出响应后继续上抛（服务器仍记录它，
+测试客户端的 `raise_app_exceptions=True` 语义不变，见 ADR-0021 D5）。
 
 异常处理器**统一注册在应用层**，产出统一错误信封：
 
@@ -287,3 +296,23 @@ cd backend && uv run ruff check . && uv run mypy   # 静态门禁（mypy 为 str
 5. 测试补齐（`app` 夹具 + 5 个用例文件）
 6. 静态检查与单测
 7. 文档同步（CLAUDE.md §7 §11 / README / SKILL §5.5 / .gitignore）
+
+---
+
+## 实施补记（Phase 0.4B，2026-12-03）
+
+本阶段文档的规格已由 Phase 0.4B 落地，实测结果：单元 + 应用契约测试 **79 passed**，
+ruff / mypy（strict）全绿，应用可正常启动与优雅关闭。
+
+实施期对本文档的两处订正（已由 ADR-0021 正式裁决，不修改本文档正文）：
+
+| 订正项 | 本文档原表述 | 实施后结论 |
+|---|---|---|
+| ASGI 启动目标 | 「`backend/apps/api/main.py` ← ASGI 入口（进程侧）：`uvicorn enterprise_agent.application.api.main:app`」（把文件路径与 import 路径写在一行） | **两个位置各司其职**：ASGI 应用对象在 `src/enterprise_agent/application/api/main.py`（可打包），进程入口在 `backend/apps/api/main.py`（组合层，`python -m apps.api.main`）—— ADR-0021 D6 |
+| 探针路径 | `/healthz` 与 `/readyz` | **规范路径为 `/health/live` 与 `/health/ready`**；`/healthz`、`/readyz` 保留为弃用别名 —— ADR-0021 D1 |
+
+另有两项在本阶段文档中未展开、于实施期定案：
+
+* 错误信封增加**可选** `details` 字段（ADR-0021 D2），契约见 [`docs/api/http-error-envelope.md`](</docs/api/http-error-envelope.md>)；
+* `pydantic-settings` 带入 `python-dotenv` **传递依赖**，但配置中 `env_file=None`，
+  `.env` 文件不会被读取，并有回归测试守住（ADR-0021 D3）。
