@@ -30,6 +30,7 @@
 - `0017` —— 决策型 ADR，`app` Schema 表设计与配置版本化模型。
 - `0018` —— 决策型 ADR，`approval` 与 `knowledge` Schema 表设计。
 - `0019` —— 决策型 ADR，`runtime` Schema 表设计与逐表裁决项。
+- `0020` —— 决策型 ADR，FastAPI 应用骨架的接入契约与配置分层（源自 Phase 0.4A 只读现状分析）。
 
 决策型 ADR 与提案包的条目一一对应时，在决策型 ADR 的「来源」字段引用 `0001` 的条目编号。
 
