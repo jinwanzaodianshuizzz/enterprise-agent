@@ -58,13 +58,57 @@ Infrastructure Layer   PostgreSQL / Redis / RabbitMQ / Milvus / MinIO / Langfuse
 - 这个逻辑要调用外部系统吗？→ 属于 Harness 发起，Integration Layer 适配。
 - 这个逻辑要改任务状态吗？→ 属于 Runtime，且必须经统一状态转换服务。
 
+## 工程目录结构
+
+目标目录结构以基线 §18 为准，`CLAUDE.md` §7 为工程化补充；后端工程位于 `backend/`，**包根 `backend/src/enterprise_agent/`，导入路径仍是 `enterprise_agent.*`**（ADR-0013）。
+
+```text
+backend/
+├── apps/                            进程入口（组合层）
+│   ├── api/                         FastAPI API / SSE Gateway
+│   ├── agent_worker/                Agent Worker（Runtime 职责 + 装配调用 Harness）
+│   ├── tool_worker/                 Tool Worker（长耗时异步工具）
+│   ├── rag_worker/                  RAG Worker（解析 / Embedding / 索引）
+│   ├── scheduler/                   Scheduler
+│   └── maintenance_worker/          Maintenance Worker Pool（Phase 2，ADR-0012）
+├── src/enterprise_agent/
+│   ├── application/                 Application Layer
+│   │   ├── api/  services/  dto/
+│   ├── harness/                     Agent Harness Layer
+│   │   ├── engine/  graph/  state/  context/  middleware/  models/
+│   │   ├── tools/{definitions,registry,executor,adapters}/
+│   │   └── knowledge/  approval/  skills/  memory/
+│   ├── runtime/                     Agent Runtime Layer
+│   │   ├── ports/                   Harness ↔ Runtime 唯一依赖通道（窄接口，Runtime 定义）
+│   │   └── session/ task/ run/ worker/ scheduler/ lease/ recovery/ checkpoint/ event/
+│   ├── integration/                 Integration Layer
+│   │   └── llm/ embedding/ rest/ mcp/ milvus/ storage/ credential/
+│   ├── infrastructure/              Infrastructure Layer
+│   │   └── database/ redis/ rabbitmq/ logging/ observability/
+│   └── shared/                      真正跨层通用的基础类型
+│       └── enums/ exceptions/ schemas/ utils/
+└── tests/{unit,integration,e2e,load}/
+scripts/        init_db.sql / seed_data.py / startup/     # 版本化 SQL，不引入 Alembic（ADR-0006）
+deploy/         docker/ compose/ nginx/
+frontend/       Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端）
+docs/           architecture/ adr/ development/ database/ api/ agents/
+```
+
+目录使用约束：
+
+- **新建模块先定位层，再定位目录**；不得把 Harness 逻辑放进 `runtime/`、不得把 Runtime 逻辑放进 `harness/`。
+- **`runtime/ports/` 是 Harness 与 Runtime 之间的唯一依赖通道**，窄接口由 Runtime 定义、Runtime 提供实现、Harness 只依赖接口。
+- **`shared/` 不是 Protocol 堆放处**，只放真正跨层通用的基础类型。
+- **Skills / Memory 第一阶段只定义接口**，不要求实现全部功能。
+- 目录尚未落地不代表路径写错：目标路径以上述结构为准；**不得**因为目录还没建就把代码写进别的层或别的包。
+
 ## Harness 与 Runtime 边界（已确认决策）
 
 以下五条为**已确认**的架构决策，实现与评审时直接按此执行，不得自行改动。
 
 ### 1. Engine → Runtime 接口归属（Runtime Ports）
 
-- **Runtime 窄接口统一定义在 `src/enterprise_agent/runtime/ports/`。**
+- **Runtime 窄接口统一定义在 `backend/src/enterprise_agent/runtime/ports/`。**
 - **Runtime 负责提供接口实现**；**Harness 依赖 Runtime Ports**，只依赖接口不依赖实现细节。
 - **Runtime 不允许反向依赖 Harness 的具体实现。**
 - **`shared/` 只放真正跨层通用的基础类型，不作为所有 Protocol 的默认存放位置。**
@@ -155,7 +199,7 @@ Fencing Token：
 
 - [ ] **Agent Engine 与 Agent Runtime 分离** —— Engine 负责智能执行与任务决策；Runtime 负责任务生命周期、并发调度、状态持久化、Worker 管理、执行恢复。Engine 不直接更新 Task 状态、不直接 ACK RabbitMQ 消息。
 - [ ] **LangGraph Executor 与 Harness 分离** —— LangGraph 只做图编排与 Graph State 持久化（经 LangGraph Postgres Checkpointer）；上下文、Middleware、模型路由、工具调用、知识检索由 Harness 组织。（统一称 `LangGraph Executor`，禁止简称为 `Graph Executor`。）
-- [ ] **Engine → Runtime 接口由 Runtime 定义** —— 窄接口在 `src/enterprise_agent/runtime/ports/`；Runtime 提供实现；Harness 只依赖接口；Runtime 不反向依赖 Harness；组合发生在 Worker；`shared/` 不作为 Protocol 默认存放位置。
+- [ ] **Engine → Runtime 接口由 Runtime 定义** —— 窄接口在 `backend/src/enterprise_agent/runtime/ports/`；Runtime 提供实现；Harness 只依赖接口；Runtime 不反向依赖 Harness；组合发生在 Worker；`shared/` 不作为 Protocol 默认存放位置。
 - [ ] **Checkpoint 职责不重叠** —— Checkpointer 负责 Graph State 的实际持久化；Runtime Checkpoint Coordinator 负责引用记录的实际持久化、查询和恢复协调；Harness 只经 Runtime Ports 发起引用关联/更新请求，不直接操作 Runtime 数据表，也不直接持久化 Graph State；`execution_checkpoint_ref` 不重复存 Graph State；Worker 不直接操作该表；恢复以 Checkpointer 实际可用状态为准，引用缺失由 Runtime 修复、引用悬空由 Runtime 识别处理。
 - [ ] **执行契约三对象分离** —— `ExecutionContext`（`tenant_id` / `user_id` / `session_id` / `task_id` / `run_id` / `roles` / `permissions` / `request_id` / `conversation_metadata`）/ `ConfigSnapshot`（不可变配置快照）/ `RuntimeExecutionContext`（`task_id` / `run_id` / `attempt` / `fencing_token`）不混用；不传 ORM 对象、DB Session、完整用户实体；配额与限流不进 `ExecutionContext`。
 - [ ] **Fencing Token 校验在 Runtime** —— Runtime 负责生成、管理、续租、校验；Harness 只携带传递；过期 Worker 不得写入 Runtime 状态或产生有效副作用。
@@ -198,11 +242,15 @@ Fencing Token：
 | Sparse 检索 | Milvus BM25 Function |
 | 排序融合 | RRF |
 | 文档解析 | MinerU |
-| 对象存储 | MinIO + Local Storage |
+| 对象存储 | MinIO / S3（可选本地存储 Provider） |
 | 工具协议 | REST + MCP |
-| 可观测性 | Langfuse |
+| Agent 执行 | 自研 Agent Engine（固定单 Agent） |
+| 技能扩展 | 自研 Skills Manager（渐进式业务能力加载） |
+| 可观测性 | Langfuse（生产化阶段 Prometheus + Grafana） |
 | 前端 | Vue 3 + TypeScript + Element Plus |
+| UI | Element Plus（聊天前端与管理端共用组件） |
 | 部署 | Docker Compose |
+| 代理 | Nginx（API 与 SSE 反向代理） |
 
 **不得擅自引入**：Elasticsearch 或其他搜索引擎、Milvus 之外的向量数据库、额外消息队列或缓存系统、Kubernetes、新 Agent 框架、独立 Reranker、多 Agent 平台设施。
 
@@ -276,11 +324,17 @@ Fencing Token：
 
 ## 架构文档维护
 
-架构相关变更发生后，同步检查三处：
+架构相关变更发生后，按变更性质同步检查下列位置（目录分工见 `CLAUDE.md` §5.8）：
 
-- `CLAUDE.md`（工程规范与已确认决策）
-- `docs/architecture/`（整体架构及模块设计）
-- `docs/adr/`（架构决策记录）
+| 目录 | 职责 | 何时同步 |
+|---|---|---|
+| `CLAUDE.md`（仓库根目录） | 工程规范与已确认决策 | 红线、命名、依赖方向变更 |
+| `Enterprise Agent V2.0 架构与实现设计文档.md`（仓库根目录） | 正式架构基线 | **仅在用户确认后**修改；文件不移动、不删除、不重命名 |
+| `docs/architecture/` | 整体架构及模块设计 | 模块划分、边界说明变更 |
+| `docs/adr/` | 架构决策记录 | 任何新的架构决策；与既有 ADR 冲突须显式提出 |
+| `docs/development/` | 开发计划与验收标准 | Phase 划分、验收口径变更 |
+| `docs/database/` | 数据库设计文档 | 表结构与约束变更（按需创建） |
+| `docs/api/` | 对外 API 契约文档 | 接口契约变更（按需创建） |
 
 **没有经过用户确认，不要擅自修改正式架构基线**（`Enterprise Agent V2.0 架构与实现设计文档.md`）。
 

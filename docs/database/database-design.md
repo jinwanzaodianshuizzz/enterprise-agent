@@ -89,11 +89,12 @@
 | 必带 | `runtime.worker` **不带** | Worker 是平台级资源，非租户业务数据 |
 | 必带 | `approval` 全部 4 表 | 审批按租户隔离策略执行（基线 §6.4） |
 | 必带 | `knowledge` 全部 7 表 | 检索过滤依据含 `tenant_id`（基线 §10.5） |
-| 必带 | `app` 中 11 张（除 `model_provider`） | 租户级配置 |
-| 必带 | `iam.role` / `iam.user_role` / `iam.role_permission` | **IAM 角色体系租户化**；`iam.role` 唯一约束作用域为 `(tenant_id, code)` |
+| 必带 | `app` 中 7 张：`agent_config` / `config_snapshot` / `model_config` / `prompt_template` / `tool_permission` / `knowledge_base` / `knowledge_permission` | 租户级配置 |
+| 必带 | `iam.user` / `iam.role` / `iam.user_role` / `iam.role_permission` / `iam.user_department` | **IAM 角色体系租户化**；`iam.role` 唯一约束作用域为 `(tenant_id, code)` |
 | 不带 | `iam.tenant` | 自身即租户 |
 | 不带 | `iam.permission` | 全局权限码目录 |
 | 不带 | `app.model_provider` | **全局共享目录**；租户通过 `app.model_config` 引用 |
+| 不带 | `app.config_revision` / `app.tool_definition` / `app.tool_revision`（以及延期的 `app.skill_definition`） | 目录与版本化实体，租户归属由其宿主表（`agent_config` / `tool_definition`）承载 |
 
 **IAM 角色租户化的代价**：`iam` 表结构复杂度上升，Phase 1 需配套租户管理能力才能完整用起该能力。
 
@@ -191,15 +192,20 @@ runtime.execution_checkpoint_ref.run_id → runtime.agent_run.id
 approval.approval_request.task_id     → runtime.agent_task.id
 approval.approval_request.run_id      → runtime.agent_run.id
 approval.approval_request.tool_call_id → runtime.tool_execution.id
-approval.approval_request.approver_id → iam.user.id
-approval.approval_record.approval_id  → approval.approval_request.id
+approval.approval_request.requested_by → iam.user.id
+approval.approval_request.decided_by  → iam.user.id
+approval.approval_record.approval_request_id → approval.approval_request.id
 approval.approval_policy.tenant_id    → iam.tenant.id
 
 knowledge.document.knowledge_base_id      → app.knowledge_base.id
 knowledge.document_version.document_id    → knowledge.document.id
-knowledge.document_chunk.version_id       → knowledge.document_version.id
+knowledge.document_chunk.document_version_id → knowledge.document_version.id
 knowledge.document_access.document_id     → knowledge.document.id
 ```
+
+> 本速查块只列出**业务关联**列。`created_by` → `iam.user.id`、`requested_by` → `iam.user.id`、
+> `tenant_id` → `iam.tenant.id` 等公共列外键由 §2 的公共列规范统一推导，
+> 各表的完整外键清单见第二部分逐表「**外键**」条目与对应的 `CREATE TABLE` 语句。
 
 **原待确认项的裁决结果（均已由 ADR 落定）**：
 
@@ -293,13 +299,15 @@ enterprise-agent/
 └── CLAUDE.md
 ```
 
-**执行方式**：ADR-0015 默认项 8 定下「入口与 DDL 分离」—— `init_db.sql` 通过 psql 的 `\i` 元命令引入 `scripts/sql/VNNNN__*.sql`，承载完整 DDL。因此脚本必须以 **psql** 执行：
+**执行方式**：ADR-0015 默认项 8 定下「入口与 DDL 分离」—— `init_db.sql` 通过 psql 的 `\ir` 元命令引入 `scripts/sql/VNNNN__*.sql`，承载完整 DDL。因此脚本必须以 **psql** 执行：
 
 ```bash
 psql -f scripts/init_db.sql
 ```
 
-**不得**把 `init_db.sql` 当作普通 SQL 交给 SQLAlchemy 或其他 SQL 执行器 —— `\i` 是 psql 客户端元命令，非 psql 客户端不识别，会静默跳过被引入的版本化脚本。
+**不得**把 `init_db.sql` 当作普通 SQL 交给 SQLAlchemy 或其他 SQL 执行器 —— `\ir` 是 psql 客户端元命令，非 psql 客户端不识别，会静默跳过被引入的版本化脚本。
+
+> `\ir` 的路径相对**脚本自身所在目录**解析（`\i` 才是相对当前工作目录），因此入口脚本从任意工作目录执行都能正确定位版本化脚本。
 
 #### 9.3 UUIDv7 的实现事项（工程层面，非架构决策）
 
@@ -840,7 +848,7 @@ psql -f scripts/init_db.sql
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **主键**：`(user_id, role_id)` —— 复合主键，天然防重复授权
-- **外键**：`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`tenant_id` → `iam.tenant.id`
+- **外键**：`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(role_id)`、`(tenant_id, user_id)`
 
 **已裁决 · ADR-0016 五**：主键用**复合键**（无独立 `id`）—— 本表是纯关联表，无独立业务属性，代理键无收益。
@@ -862,7 +870,7 @@ psql -f scripts/init_db.sql
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **主键**：`(role_id, permission_code)`
-- **外键**：`role_id` → `iam.role.id`；`permission_code` → `iam.permission.code`；`tenant_id` → `iam.tenant.id`
+- **外键**：`role_id` → `iam.role.id`；`permission_code` → `iam.permission.code`；`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(permission_code)`、`(tenant_id, role_id)`
 
 **说明**：本表是唯一以外键引用**文本主键**的表（`iam.permission.code`）—— ADR-0015 一裁定 `iam.permission` 以 `code` 作主键。好处是权限码在授权记录中直接可读，无需 JOIN。
@@ -960,10 +968,10 @@ psql -f scripts/init_db.sql
 - **唯一约束**：**成对部分唯一索引**（见 §2.7 模式一；【已裁决】ADR-0017 二）
   - `UNIQUE (config_type, name) WHERE tenant_id IS NULL`
   - `UNIQUE (tenant_id, config_type, name) WHERE tenant_id IS NOT NULL`
-- **外键**：`tenant_id` → `iam.tenant.id`；`current_revision_id` → `app.config_revision.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`current_revision_id` → `app.config_revision.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, config_type)`、`(status)`
 
-**`config_type` 取值**（对应基线 §12.1 行 1373–1384 的十类配置范围）：
+**`config_type` 取值**（对应基线 §12.1 行 1373–1384 的十类配置范围中的**后 8 类**；基线的 Global Configuration / Tenant Configuration 两类由 `scope` 列表达，见上表 `scope` 行 ——【已裁决】ADR-0017 A6）：
 
 | 取值 | 基线对应 |
 |---|---|
@@ -995,7 +1003,7 @@ psql -f scripts/init_db.sql
 | `published_at` | `timestamptz` | 可空 | — | 发布时刻 | 【基线】§12.2 行 1410 |
 
 - **唯一约束**：`(config_id, revision_no)`
-- **外键**：`config_id` → `app.agent_config.id`
+- **外键**：`config_id` → `app.agent_config.id`；`created_by` → `iam.user.id`
 - **索引**：`(config_id, revision_no DESC)` —— 取最新修订
 
 **与基线 §12.2「配置记录」字段清单的映射**：基线行 1400–1410 列出 `config_id`、`tenant_id`、`config_type`、`config_version`、`config_content`、`status`、`created_by`、`created_at`、`published_at`。该清单是**跨表的联合视图**，不是单表结构：
@@ -1029,7 +1037,7 @@ psql -f scripts/init_db.sql
 | `published_at` | `timestamptz` | 可空 | — | | 【基线】§12.2 行 1410 |
 
 - **唯一约束**：`(config_id, revision_id, tenant_id)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`config_id` → `app.agent_config.id`；`revision_id` → `app.config_revision.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`config_id` → `app.agent_config.id`；`revision_id` → `app.config_revision.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, created_at DESC)` —— 按租户查最近快照
 - **无 `updated_at`** —— 快照不可变（`CLAUDE.md` §6.3「配置快照不可变」）
 
@@ -1083,7 +1091,7 @@ psql -f scripts/init_db.sql
 - **唯一约束**：
   - `(tenant_id, provider_id, model_name)`
   - **部分唯一索引** `UNIQUE (tenant_id) WHERE is_default` —— 每租户至多一个默认模型（【已裁决】ADR-0017 A7）
-- **外键**：`tenant_id` → `iam.tenant.id`；`provider_id` → `app.model_provider.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`provider_id` → `app.model_provider.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, is_default)`
 
 ---
@@ -1108,7 +1116,7 @@ psql -f scripts/init_db.sql
 - **唯一约束**：**成对部分唯一索引**（见 §2.7 模式一；【已裁决】ADR-0017 二）
   - `UNIQUE (template_key, language) WHERE tenant_id IS NULL`
   - `UNIQUE (tenant_id, template_key, language) WHERE tenant_id IS NOT NULL`
-- **外键**：`tenant_id` → `iam.tenant.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(template_key, language)`
 
 **`language` 取值载体 【已裁决 · ADR-0017 三】**：基线 §13.3 行 1470 写「`language` 为空表示该模板的**默认语言**版本」。PostgreSQL 的唯一索引**允许多行 NULL**，若直接用 `NULL` 表示默认语言，`UNIQUE (template_key, language)` 挡不住多条默认语言记录，直接违反基线行 1473–1478 的四步回退规则（回退到「`language` 为空的那一条」—— 该条必须唯一）。
@@ -1186,7 +1194,7 @@ psql -f scripts/init_db.sql
 | `published_at` | `timestamptz` | 可空 | — | | 【推导】 |
 
 - **唯一约束**：`(tool_definition_id, revision_no)`
-- **外键**：`tool_definition_id` → `app.tool_definition.id`
+- **外键**：`tool_definition_id` → `app.tool_definition.id`；`created_by` → `iam.user.id`
 - **索引**：`(tool_definition_id, revision_no DESC)`
 
 ---
@@ -1213,7 +1221,7 @@ psql -f scripts/init_db.sql
 
 - **约束**：`CHECK` —— `user_id` / `role_id` / `department_id` **三选一且恰有一项非空**（见 §2.7 模式二）
 - **唯一约束**：**部分唯一索引**（见 §2.7 模式二）
-- **外键**：`tenant_id` → `iam.tenant.id`；`tool_definition_id` → `app.tool_definition.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`tool_definition_id` → `app.tool_definition.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, tool_definition_id)`、`(user_id)`、`(role_id)`、`(department_id)`
 
 ---
@@ -1238,6 +1246,7 @@ psql -f scripts/init_db.sql
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(tenant_id, code)`
+- **外键**：`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, status)`
 
 **已裁决 · ADR-0017 六**：本表**本轮只定结构，不落 DDL** —— Phase 0.2B 的 `init_db.sql` 不创建该表，待 **Phase 4** 业务 Tool 系统与 Skill 体系一并落地时，再通过版本化 SQL 脚本增量补建（不改 `init_db.sql`）。
@@ -1268,7 +1277,7 @@ psql -f scripts/init_db.sql
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(tenant_id, code)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`embedding_model_config_id` → `app.model_config.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`embedding_model_config_id` → `app.model_config.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, status)`
 
 ---
@@ -1295,7 +1304,7 @@ psql -f scripts/init_db.sql
 
 - **约束**：`CHECK` —— `user_id` / `role_id` / `department_id` 三选一且恰有一项非空（见 §2.7 模式二）
 - **唯一约束**：**部分唯一索引**（见 §2.7 模式二）
-- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, knowledge_base_id)`、`(user_id)`、`(role_id)`、`(department_id)`
 
 **说明**：基线 §10.5 行 1268 的过滤依据还含 `document_access_policy` —— 那是 `knowledge.document_access` 表（`knowledge` Schema）的职责，与本表的**知识库级**授权是两个层级。**文档级**权限复核在检索完成后执行（基线 §10.5 行 1272「检索完成后仍然需要执行权限复核」）。
@@ -1436,7 +1445,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：**无** —— 同一 Tool Call 在参数变更后须**重新审批**（基线 §6.4 行 848），故 `(tool_call_id)` 不能唯一
-- **外键**：`tenant_id` → `iam.tenant.id`；`task_id` → `runtime.agent_task.id`；`run_id` → `runtime.agent_run.id`；`tool_call_id` → `runtime.tool_execution.id`；`tool_definition_id` → `app.tool_definition.id`；`decided_by` → `iam.user.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`task_id` → `runtime.agent_task.id`；`run_id` → `runtime.agent_run.id`；`tool_call_id` → `runtime.tool_execution.id`；`tool_definition_id` → `app.tool_definition.id`；`requested_by` → `iam.user.id`；`decided_by` → `iam.user.id`
 - **索引**：
   - `(status, expires_at)` —— 有效期超时扫描（基线 §6.4 行 847）
   - `(task_id)`、`(run_id)`、`(tool_call_id)` —— 按执行上下文回查
@@ -1493,7 +1502,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(tenant_id, name)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`approval_role_id` → `iam.role.id`；`approval_user_id` → `iam.user.id`；`tool_definition_id` → `app.tool_definition.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`approval_role_id` → `iam.role.id`；`approval_user_id` → `iam.user.id`；`tool_definition_id` → `app.tool_definition.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, enabled, risk_level)` —— 策略匹配是审批判定的热路径
 
 **策略匹配规则【已裁决 · ADR-0018 P3】**：多条策略命中时按 `priority` 降序取第一条。（该规则基线未定义，由 ADR-0018 P3 裁决。）
@@ -1601,7 +1610,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(document_id, version_no)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`；`created_by` → `iam.user.id`
 - **索引**：`(document_id, version_no DESC)`
 
 **已裁决 · ADR-0018 K1**：解析后的正文**不落 PostgreSQL**（可能达数十 MB 量级），改由 `parsed_object_key` 指向对象存储中的解析产物，Pipeline 在切片阶段**流式读取**。本表**无** `parsed_content` 列。
@@ -1678,7 +1687,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
-- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`；`created_by` → `iam.user.id`
 - **索引**：`(knowledge_base_id, created_at DESC)` —— 库内 Pipeline 历史
 
 ---
@@ -1721,7 +1730,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 
 - **约束**：`CHECK` —— `user_id` / `role_id` / `department_id` 三选一且恰有一项非空（§2.7 模式二）
 - **唯一约束**：部分唯一索引，按主体类型分别建立
-- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, document_id)`、`(user_id)`、`(role_id)`、`(department_id)`
 
 **权限复核时机**：基线 §10.5 行 1272 明确「检索完成后仍然需要执行权限复核」—— 本表在**检索后复核**阶段生效，与 `app.knowledge_permission`（库级授权）构成两个层级。

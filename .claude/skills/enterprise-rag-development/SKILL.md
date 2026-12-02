@@ -43,6 +43,8 @@ description: Enterprise Agent V2.0 中企业知识库与 RAG 的专项开发规�
 
 **统一存储抽象的范围**：原始文件、MinerU 解析结果、解析出的图片、会话附件、导出文件**全部**经统一 ObjectStorageProvider 管理，不允许散落本地磁盘写文件。
 
+> **已回写基线**：「MinIO + Local Storage 双 Provider」已回写基线 §10.1（文件存储）、§15（Object Storage Adapter）、§20（技术栈表）与 `CLAUDE.md` §2，与「MinIO / S3（可选本地存储 Provider）」口径一致。
+
 **文件 Key 命名要求**：必须满足租户隔离（Key 中可解析出 `tenant_id`），且不可由用户输入直接拼接（防路径穿越）。
 
 ## RAG 总体架构与模块职责
@@ -51,14 +53,14 @@ description: Enterprise Agent V2.0 中企业知识库与 RAG 的专项开发规�
 
 RAG 相关能力分布在三层，**不得混写**：
 
-| 能力 | 归属层 | 说明 |
-|---|---|---|
-| Knowledge Retriever（检索能力、过滤条件构建、检索后权限复核） | **Harness** | 基线 §2.4 明确 Harness 负责"知识库检索" |
-| 检索结果的上下文选择、Token 预算、上下文组装 | **Harness / Context Manager** | 基线 §4.3 的 Knowledge Context 层 |
-| Embedding Adapter、Milvus Adapter、Object Storage Adapter | **Integration** | 基线 §2.6 |
-| 文档入库、解析、切分、向量化、索引写入的**执行** | **RAG Worker（跨层宿主进程）** | 基线 §9.3 RAG Worker Pool |
-| 文档 / Chunk / 版本 / 索引任务的**持久化** | PostgreSQL `knowledge` Schema | 基线 §13.6 |
-| 知识库检索相关的 Task / Run / 事件状态 | **Runtime** | RAG 不直接改 Runtime 状态 |
+| 能力 | 归属层 | 模块位置（基线 §18，包根 `backend/src/enterprise_agent/`） | 说明 |
+|---|---|---|---|
+| Knowledge Retriever（检索能力、过滤条件构建、检索后权限复核） | **Harness** | `harness/knowledge/` | 基线 §2.4 明确 Harness 负责"知识库检索" |
+| 检索结果的上下文选择、Token 预算、上下文组装 | **Harness / Context Manager** | `harness/context/` | 基线 §4.3 的 Knowledge Context 层 |
+| Embedding Adapter、Milvus Adapter、Object Storage Adapter | **Integration** | `integration/embedding/`、`integration/milvus/`、`integration/storage/` | 基线 §2.6 |
+| 文档入库、解析、切分、向量化、索引写入的**执行** | **RAG Worker（跨层宿主进程）** | 入口 `backend/apps/rag_worker`（队列 `rag.queue`） | 基线 §9.3 RAG Worker Pool |
+| 文档 / Chunk / 版本 / 索引任务的**持久化** | PostgreSQL `knowledge` Schema | `knowledge` Schema | 基线 §13.6 |
+| 知识库检索相关的 Task / Run / 事件状态 | **Runtime** | `runtime/task/`、`runtime/run/`、`runtime/event/` | RAG 不直接改 Runtime 状态 |
 
 ### 2.2 Pipeline 模块与归属（基线 §10.2）
 
@@ -448,7 +450,7 @@ User Query
 
 ### 10.1 RAG Worker 定位
 
-- 基线 §9.3 明确 **RAG Worker Pool** 负责"文档解析、Embedding、索引"，独立 RabbitMQ Queue `rag.queue`。
+- 基线 §9.3 明确 **RAG Worker Pool** 负责"文档解析、Embedding、索引"，独立 RabbitMQ Queue `rag.queue`，进程入口 `backend/apps/rag_worker`（基线 §18）。
 - RAG Worker 是**跨层边界上的宿主进程**：承担 Runtime 职责（领取任务、Lease、Heartbeat、状态更新、ACK），内部装配并调用 Pipeline 处理逻辑。
 - **不得**把 Worker 与 Harness / Pipeline 的组合关系描述成 Runtime 反向依赖 Harness（`CLAUDE.md` §5.9）。
 - **不得**自建一套与 Runtime 重复的任务管理系统：任务状态、Lease、Heartbeat、Fencing Token、Outbox、Scheduler 恢复**全部复用 Runtime**。

@@ -20,19 +20,21 @@ description: Enterprise Agent V2.0 中工具系统与工具安全的开发规范
 
 本 Skill 是**第四层参考**。与上述任一来源冲突时以上述为准，并**显式报告冲突**，不在本 Skill 内自行改写架构决策。
 
-开始工具相关任务前，先读基线 §5（工具系统）、§6（审批）、§5.4（三层权限）、§5.6（工具安全与幂等）、§13.2 / §13.3 / §13.5（Schema）、§14.2（外部业务操作可靠性）、§15.3 / §15.4 / §15.5（REST / MCP / Credential）、§16.1（Langfuse），以及 `CLAUDE.md` §4 红线第 6 / 7 / 9 / 10 / 11 / 12 / 13 / 16 条。
+开始工具相关任务前，先读基线 §5（工具系统）、§6（审批）、§5.4（三层权限）、§5.6（工具安全与幂等）、§5.7（工具错误契约）、§9.3（Worker Pool）、§13.2 / §13.3 / §13.4 / §13.5（Schema）、§14.2（外部业务操作可靠性）、§15.3 / §15.4 / §15.5（REST / MCP / Credential）、§16.1（Langfuse），以及 `CLAUDE.md` §4 红线第 6 / 7 / 9 / 10 / 11 / 12 / 13 / 16 条。
 
 ## 工具系统整体职责划分
 
 基线 §5.1 把工具系统拆成五部分，**不得合并或职责漂移**：
 
-| 组件 | 职责 | 归属层 |
-|---|---|---|
-| **Tool Definition** | 工具是什么（元数据、JSON Schema、风险等级、策略） | Harness |
-| **Tool Registry** | 工具的注册、发现、筛选、启停、版本 | Harness |
-| **Tool Executor** | 工具的**唯一执行入口**：校验、权限、审批、凭据、执行、幂等、审计 | Harness |
-| **Tool Adapter** | 与外部协议的适配（REST / MCP / 内置 / 知识库 / 异步） | Integration |
-| **Tool Audit** | 工具调用记录与安全事件 | 审计的**产生**在 Harness（由 Executor 触发）；**持久化**按表归属走 Runtime 受控接口 |
+| 组件 | 职责 | 归属层 | 模块位置（基线 §18） |
+|---|---|---|---|
+| **Tool Definition** | 工具是什么（元数据、JSON Schema、风险等级、策略） | Harness | `harness/tools/definitions/` |
+| **Tool Registry** | 工具的注册、发现、筛选、启停、版本 | Harness | `harness/tools/registry/` |
+| **Tool Executor** | 工具的**唯一执行入口**：校验、权限、审批、凭据、执行、幂等、审计 | Harness | `harness/tools/executor/` |
+| **Tool Adapter** | 与外部协议的适配（REST / MCP / 内置 / 知识库 / 异步） | Harness | `harness/tools/adapters/`；其中 REST / MCP / Credential 的**实际实现**归 Integration Layer（`integration/rest/`、`integration/mcp/`、`integration/credential/`，基线 §15.3–§15.5） |
+| **Tool Audit** | 工具调用记录与安全事件 | 审计的**产生**在 Harness（由 Executor 触发）；**持久化**按表归属走 Runtime 受控接口 | 产生于 `harness/tools/executor/`；持久化走 Runtime 受控接口（`runtime/ports/`） |
+
+> **分层归属（基线 §5.1 已明确）**：Tool Adapter 分两层落地 —— **适配点**（工具调用形态到协议调用的转换、结果标准化）在 Harness 层 `harness/tools/adapters/`；**协议客户端与凭据解析**（REST / MCP / Credential Resolver）在 Integration Layer（`integration/rest/`、`integration/mcp/`、`integration/credential/`）。内置 / 知识库 / 异步适配点同样落在 `harness/tools/adapters/`。
 
 **执行链路唯一性**：所有工具调用**必须**经 Tool Executor。**不存在旁路**——不允许 MCP 直接调用、不允许模型代码直接发起 HTTP、不允许 Runtime 代替 Executor 执行工具。
 
@@ -40,7 +42,7 @@ description: Enterprise Agent V2.0 中工具系统与工具安全的开发规范
 
 - Tool Executor 属于 **Harness**。**Runtime 不实现工具业务逻辑**，不直接执行工具调用。
 - 工具执行的**副作用留痕**通过 Runtime 侧受控能力实现（执行记录、审计、事件），由 Harness 经 Runtime Ports 提交，**不由 Harness 直接写 Runtime 表**。
-- 长耗时 / 需要独立重试的工具**进入 Tool Worker Pool**（基线 §5.5），但其**发起与权限校验仍在 Tool Executor**，Worker 只负责执行阶段的隔离与重试。
+- 长耗时 / 需要独立重试的工具**进入 Tool Worker Pool**（基线 §5.5）；Tool Worker Pool 属 **Runtime Worker Pool**（基线 §9.3，独立队列 `tool.queue`，进程入口 `backend/apps/tool_worker`）。但其**发起与权限校验仍在 Tool Executor**，Worker 只负责执行阶段的隔离与重试。
 - 工具调用若需要审批并中断恢复，涉及 `Task` / `Run` 状态变更的部分**归 Runtime**，Harness 只经 Ports 提请，不自行改状态。
 
 ## 模块开发规范
@@ -98,7 +100,8 @@ class ToolDefinition:
 
 ```text
 LLM Tool Call
-  → Tool Registry 查询（工具存在？启用？）
+  → Tool Registry 查询（工具存在？）
+  → 工具启用状态检查
   → 固定 Agent 工具绑定校验
   → JSON Schema 参数校验
   → 加载 Trusted UserContext
@@ -129,7 +132,7 @@ LLM Tool Call
 
 #### Tool Worker 执行边界（长耗时异步工具）
 
-基线 §5.5：普通短时工具由 Tool Executor 直接调用；**需要独立执行、长时间等待或独立重试**的工具才进入 Tool Worker Pool。
+基线 §5.5：普通短时工具由 Tool Executor 直接调用；**需要独立执行、长时间等待或独立重试**的工具才进入 Tool Worker Pool。Tool Worker Pool 属 **Runtime Worker Pool**（基线 §9.3，独立队列 `tool.queue`，进程入口 `backend/apps/tool_worker`）。
 
 - **不得绕过 Tool Executor**：Tool Worker **不能**直接接收模型请求或自行发起工具调用；**只执行已经通过统一执行入口完成校验与授权**的工具任务。
 - **任务载荷**：执行任务须关联**原始 Tool Call、Task、Run 与可信执行上下文**，使 Worker 侧的执行结果可回溯到授权依据。
@@ -157,9 +160,9 @@ LLM Tool Call
 
 ### 5. REST / MCP 集成
 
-**REST Adapter**（基线 §15.3）负责：HTTP 请求封装、超时、重试、连接池、认证信息注入、请求签名、错误码标准化、请求响应脱敏。
+**REST Adapter**（基线 §15.3，模块位置 `integration/rest/`）负责：HTTP 请求封装、超时、重试、连接池、认证信息注入、请求签名、错误码标准化、请求响应脱敏。
 
-**MCP Adapter**（基线 §15.4）负责：MCP Client 生命周期、MCP Server 连接、Tool Discovery、Schema 转换、工具调用、超时、错误处理、连接状态管理。
+**MCP Adapter**（基线 §15.4，模块位置 `integration/mcp/`）负责：MCP Client 生命周期、MCP Server 连接、Tool Discovery、Schema 转换、工具调用、超时、错误处理、连接状态管理。
 
 **协议与权限分离（关键红线）**：
 
@@ -172,7 +175,7 @@ LLM Tool Call
 
 ### 6. Credential Resolver（凭据解析）
 
-**职责**：根据**安全凭据引用**获取实际凭据（基线 §15.5）；支持后续接入企业 Vault、云密钥管理或私有化密钥管理系统。
+**职责**：根据**安全凭据引用**获取实际凭据（基线 §15.5，模块位置 `integration/credential/`）；支持后续接入企业 Vault、云密钥管理或私有化密钥管理系统。
 
 - **凭据只存引用**：配置、工具定义、Prompt 中**只保存安全引用**，由 Credential Resolver 解析（`CLAUDE.md` §4 红线 11）。
 - **禁止明文凭据进入**：Prompt、Checkpoint、AgentEvent、Langfuse Trace、**普通日志**（基线 §15.5 + `CLAUDE.md` §4 红线 11）。**日志脱敏**同样属于硬约束。
@@ -187,7 +190,7 @@ LLM Tool Call
 
 ### 7. Approval Manager 协作
 
-**审批位置**：审批判定发生在 **Tool Executor 内**（基线 §5.3 流程 + §6.3），**不在 Runtime、也不在 Tool Registry**。
+**审批位置**：审批判定发生在 **Tool Executor 内**（基线 §5.3 流程 + §6.3），**不在 Runtime、也不在 Tool Registry**。Approval Manager 模块位于 **Harness 层 `harness/approval/`**（基线 §18）。
 
 **基线 §6.3 审批流程**（实现按此序）：
 
@@ -199,11 +202,14 @@ Agent 生成工具调用 → Tool Executor → Risk Policy → 需审批?
           → 重新校验身份、权限、参数 → 执行业务工具 → 记录审计结果
 ```
 
+其中 **Task / Run 状态变更由 Runtime 执行**，Harness 只经 Runtime Ports 提请，不自行改状态（`CLAUDE.md` §4 红线 1、§5.9）。
+
 **硬约束**（基线 §6.4 + `CLAUDE.md` §5.5）：
 
 - 审批请求**必须关联 Task、Run 和 Tool Call**。
 - 审批人身份**由服务端认证**，复用 IAM 用户与角色体系，**不独立建设审批身份系统**。
-- 审批请求**有有效期**（默认暂定 24 小时，可配置）。
+- 审批请求**有有效期**：**默认 24 小时，且必须可配置**（基线 §6.4、`CLAUDE.md` §5.5、ADR-0008）。
+- **审批状态独立持久化到 PostgreSQL**：落 `approval` Schema（基线 §13.5）—— `approval.approval_request`、`approval.approval_record`、`approval.approval_policy`、`approval.approval_event`；**不依赖 Redis 或单次 Graph 内存状态**（`CLAUDE.md` §4 红线 8）。
 - **审批前参数冻结**：提交审批的参数快照必须持久化，审批对象与该快照绑定。
 - **参数变更后必须重新审批**。
 - **恢复执行时重新校验身份、权限和参数**——审批通过**不代表**可以直接执行。
@@ -249,7 +255,7 @@ Agent 生成工具调用 → Tool Executor → Risk Policy → 需审批?
 
 ### 9. ToolResult / ToolError 统一契约
 
-**已确认契约**（`CLAUDE.md` §5.6），不得另起一套：
+**已确认契约**（基线 §5.7、`CLAUDE.md` §5.6、ADR-0010），不得另起一套：
 
 ```python
 class ToolResult:
@@ -266,7 +272,7 @@ class ToolError:
     details: dict       # 内部诊断信息
 ```
 
-**统一错误分类枚举**（`CLAUDE.md` §5.6，已确认）：
+**统一错误分类枚举**（基线 §5.7、`CLAUDE.md` §5.6、ADR-0010，已确认）：
 
 `VALIDATION_ERROR` / `AUTHENTICATION_ERROR` / `PERMISSION_DENIED` / `APPROVAL_REQUIRED` / `RESOURCE_NOT_FOUND` / `RATE_LIMITED` / `TIMEOUT` / `UPSTREAM_ERROR` / `INTERNAL_ERROR`
 
@@ -286,7 +292,7 @@ class ToolError:
 - **Harness 不直接写 Runtime 表**——审计记录经 Runtime 提供的受控接口提交（与 `agent-runtime-development` Skill 中"Harness 不直接写 Runtime 表"的约束一致）。
 - **Runtime 不负责工具业务审计逻辑**——Runtime 只提供受控的持久化通道与 Runtime 侧状态一致性，**不解释工具语义、不做工具风险判定**。
 
-**持久化接口**：`runtime.tool_execution` 的写入接口**必须与已确认的 Runtime Ports 边界一致**（Runtime 定义窄接口、Runtime 提供实现、Harness 只依赖接口）。
+**持久化接口**：`runtime.tool_execution` 的写入接口**必须与已确认的 Runtime Ports 边界一致**（Runtime Ports 目录 `backend/src/enterprise_agent/runtime/ports/`；Runtime 定义窄接口、Runtime 提供实现、Harness 只依赖接口）。
 
 > **接口归属待确认**：是否需要**独立的 Tool Execution Audit Port**，还是复用已有的通用 Runtime 事件 / 记录通道，**尚未确认**。**不得自行新增接口、表或字段**——按待确认处理，实施前由用户决策。
 
@@ -319,7 +325,7 @@ class ToolError:
 
 ## 开发工作流（按序执行）
 
-1. **读基线与 `CLAUDE.md`** —— 定位 §5 / §5.4 / §5.6 / §6 / §13 / §14.2 / §15 / §16.1。
+1. **读基线与 `CLAUDE.md`** —— 定位 §5 / §5.4 / §5.6 / §5.7 / §6 / §9.3 / §13 / §14.2 / §15 / §16.1。
 2. **归类组件** —— 本次改动属于 Definition / Registry / Executor / Adapter / Audit 中的哪几部分。
 3. **检查现有实现** —— 是否已有可复用的 Adapter、Schema 校验、错误映射、脱敏器；确认 Ports 边界。
 4. **梳理调用链路** —— 从 LLM Tool Call 到 Adapter 到下游的完整路径，标出每一处校验点。
@@ -378,13 +384,13 @@ class ToolError:
 - [ ] 工具调用**唯一**经 Tool Executor，无任何旁路（尤其 MCP）。
 - [ ] Registry 不执行工具；Executor 不做发现；Definition 不含策略执行逻辑。
 - [ ] **Registry 的筛选未被当作授权**：Executor 是最终校验入口；每次执行都重新校验可信身份与权限。
-- [ ] 工具类型限于 Built-in / REST / MCP / Knowledge / Async；长耗时工具进 Tool Worker Pool 但**权限校验仍在 Executor**。
+- [ ] 工具类型限于 Built-in / REST / MCP / Knowledge / Async；长耗时工具进 Tool Worker Pool（Runtime Worker Pool，入口 `backend/apps/tool_worker`）但**权限校验仍在 Executor**。
 - [ ] **Tool Worker 未绕过 Tool Executor**：只执行已授权任务；关联原始 Tool Call / Task / Run / 可信上下文；重试沿用原幂等键；结果遵循统一契约。
 - [ ] 权限校验使用**服务端可信身份**；模型输出的身份/租户/角色字段**未被采信**。
 - [ ] 工具参数**只能收窄**范围；关键范围字段有服务端侧校验，未信任模型传入值。
 - [ ] 三层权限齐备；未因平台放行而跳过业务系统自身授权。
 - [ ] 风险等级沿用 `LOW` / `MEDIUM` / `HIGH` / `CRITICAL`；审批判定在 Executor 内。
-- [ ] 审批请求关联 Task / Run / Tool Call；参数已冻结；恢复时重新校验身份、权限、参数；参数变更需重新审批。
+- [ ] 审批请求关联 Task / Run / Tool Call；参数已冻结；恢复时重新校验身份、权限、参数；参数变更需重新审批；审批有效期默认 24 小时且可配置。
 - [ ] 有副作用的工具具备业务幂等键；超时后**查询业务状态**而非直接重发；**未把平台幂等键当作下游 Exactly Once**；下游无幂等且无法查状态时**未自动重试**。
 - [ ] 所有工具返回 `ToolResult` / `ToolError`；错误分类取自已确认枚举；`message` 无敏感信息。
 - [ ] 凭据只存安全引用；**Prompt / Checkpoint / AgentEvent / Langfuse Trace / 普通日志**中无明文凭据。

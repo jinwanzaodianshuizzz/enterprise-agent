@@ -26,20 +26,21 @@ description: Enterprise Agent V2.0 中 Agent Runtime 层（Session/Task/Run/Work
 
 **Runtime = 可靠运行层**，回答"在哪跑、跑多久、失败了怎么办"。**不回答"做什么、怎么做"**——那是 Harness 的事。
 
-核心模块（基线 §2.5）：
+核心模块（基线 §2.5）与模块位置（基线 §18，包根 `backend/src/enterprise_agent/`，导入路径 `enterprise_agent.*`）：
 
-| 模块 | 职责一句话 |
-|---|---|
-| Session Manager | 会话生命周期与会话级约束 |
-| Task Manager | 用户任务的生命周期 |
-| Run Manager | 执行尝试的生命周期 |
-| Worker Pool Manager | Worker 注册、池容量与分发 |
-| Scheduler | 周期扫描、超时检测、恢复触发 |
-| Lease Manager / Heartbeat Manager | 执行权的授予与续约 |
-| Recovery Manager | 故障判定与恢复编排 |
-| Checkpoint Coordinator | Checkpoint **引用**的维护与恢复协调 |
-| Event Manager | AgentEvent 持久化与通知 |
-| Concurrency Limiter | 并发与配额（租户 / Session / 全局） |
+| 模块 | 职责一句话 | 模块位置 |
+|---|---|---|
+| Session Manager | 会话生命周期与会话级约束 | `runtime/session/` |
+| Task Manager | 用户任务的生命周期 | `runtime/task/` |
+| Run Manager | 执行尝试的生命周期 | `runtime/run/` |
+| Worker Pool Manager | Worker 注册、池容量与分发 | `runtime/worker/` |
+| Scheduler | 周期扫描、超时检测、恢复触发 | `runtime/scheduler/`（进程入口 `backend/apps/scheduler`） |
+| Lease Manager / Heartbeat Manager | 执行权的授予与续约 | `runtime/lease/` |
+| Recovery Manager | 故障判定与恢复编排 | `runtime/recovery/` |
+| Checkpoint Coordinator | Checkpoint **引用**的维护与恢复协调 | `runtime/checkpoint/` |
+| Event Manager | AgentEvent 持久化与通知 | `runtime/event/` |
+| Concurrency Limiter | 并发与配额（租户 / Session / 全局） | `runtime/`（具体子目录**待确认**，见末尾待确认清单） |
+| Runtime Ports | Harness 与 Runtime 之间的窄接口 | `runtime/ports/` |
 
 **Runtime 层的"不负责"清单（硬边界）**：
 
@@ -49,7 +50,7 @@ description: Enterprise Agent V2.0 中 Agent Runtime 层（Session/Task/Run/Work
 - Runtime 层模块**不得 import Harness 实现类**。Runtime ↔ Harness 交互一律经 Runtime Ports；**Runtime Ports 由 Runtime 定义、Runtime 提供实现、Harness 依赖端口**。
 - Engine / Executor 不得直接改 Task / Run 状态、直接 ACK MQ、直接获取 Lease——这些归 Worker / Runtime。
 
-### Ports 分层约定（只定职责，不定目录）
+### Ports 分层约定（Runtime Ports 目录已确认，Infrastructure Ports 目录待确认）
 
 Ports 按**能力提供方**分类，**不要把所有接口统一塞进 `runtime/ports/`**：
 
@@ -60,7 +61,7 @@ Ports 按**能力提供方**分类，**不要把所有接口统一塞进 `runtim
 
 - **Infrastructure Adapters** 实现基础设施访问，对上只暴露 Infrastructure Ports；业务模块（含 Runtime）**不得直接依赖 PostgreSQL / Redis / RabbitMQ 等底层 SDK**。
 - Runtime Ports 与 Infrastructure Ports 是**两套并列的窄接口**，不得互相嵌套或互相实现。
-- Runtime Ports 的归属已确认（`src/enterprise_agent/runtime/ports/`）；**Infrastructure Ports 的具体目录结构尚未确认**，实施前按架构基线与 `enterprise-architecture` 的结论落定，**不要自行拍板**。
+- Runtime Ports 的归属已确认（`backend/src/enterprise_agent/runtime/ports/`）；**Infrastructure Ports 的具体目录结构尚未确认**，实施前按架构基线与 `enterprise-architecture` 的结论落定，**不要自行拍板**。
 
 > Agent Worker 是**跨层边界上的宿主进程**：承担 Runtime 职责（领取、Lease、Heartbeat、状态更新、ACK），并在内部装配调用 Harness 的 `AgentEngine.execute()`。**这不是 Runtime 反向依赖 Harness**，组合发生在 Worker 进程内。Runtime 层的其他模块仍然不得 import Harness。
 
@@ -117,6 +118,13 @@ Ports 按**能力提供方**分类，**不要把所有接口统一塞进 `runtim
 ### 4. Worker Pool
 
 **覆盖四类 Pool**（基线 §9.3）：Agent Worker Pool / Tool Worker Pool / RAG Worker Pool / Maintenance Worker Pool（任务恢复、超时检测、数据清理）。每个 Pool 独立 RabbitMQ Queue、独立配置（Worker 数量、最大并发、Prefetch、超时、重试次数、死信策略）。
+
+| Pool | 队列 | 进程入口（基线 §18） |
+|---|---|---|
+| Agent Worker Pool | `agent.queue` | `backend/apps/agent_worker` |
+| Tool Worker Pool | `tool.queue` | `backend/apps/tool_worker` |
+| RAG Worker Pool | `rag.queue` | `backend/apps/rag_worker` |
+| Maintenance Worker Pool | `maintenance.queue` | `backend/apps/maintenance_worker`（**Phase 2 创建**，ADR-0012） |
 
 **职责**：Worker 启动与关闭、RabbitMQ 消费、消息 ACK / NACK、Pool 容量管理、Worker 注册与状态（`runtime.worker`）、横向扩展。
 
@@ -268,7 +276,7 @@ Ports 按**能力提供方**分类，**不要把所有接口统一塞进 `runtim
 8. **执行测试** —— 先跑**与本次改动直接相关的最小充分测试集**；改动面大 / 跨模块 / 发布前才跑全量，且跑前说明代价。**未跑的必须写"未跑"。**
 9. **检查并发、幂等与故障恢复** —— 对照上文"故障窗口"清单逐条过。
 10. **执行代码审查** —— 用 `/code-review`，并对照本 Skill 末尾自查清单。
-11. **更新开发文档** —— 架构相关变更同步 `CLAUDE.md` / `docs/architecture/` / `docs/adr/`（ADR 目录尚未建立时按需创建）。
+11. **更新开发文档** —— 架构相关变更同步 `CLAUDE.md` / `docs/architecture/` / `docs/adr/`；涉及 Phase 验收口径同步 `docs/development/`。`docs/adr/` 已建立，后续 ADR 按需增加；**改动若与既有 ADR 冲突，必须显式提出，不得静默覆盖**。
 
 ## 测试规范
 
@@ -292,8 +300,8 @@ Ports 按**能力提供方**分类，**不要把所有接口统一塞进 `runtim
 **要求**：
 
 - 优先单元测试；数据库 / Redis / RabbitMQ 需要集成测试。
-- Runtime **必须**覆盖并发、幂等、故障恢复场景（基线 §6.4）。
-- 用**项目已有** Python 测试技术栈（pytest + pytest-asyncio 等）；**不为本 Skill 引入新依赖**。
+- Runtime **必须**覆盖并发、幂等、故障恢复场景（`CLAUDE.md` §6.4）。
+- 用**项目已有** Python 测试技术栈（pytest + pytest-asyncio 等，以仓库实际落地的依赖为准；dev 依赖组已落地，见 `CLAUDE.md` §11）；**不为本 Skill 引入新依赖**。
 - 核心业务逻辑 TDD。
 - 不为"看起来完整"跑全量回归；跑之前先说明代价并征询。
 
@@ -353,3 +361,4 @@ Ports 按**能力提供方**分类，**不要把所有接口统一塞进 `runtim
 11. **Tool Worker / RAG Worker 与 Agent Runtime 的共享范围** —— 是否复用同一套 Session/Task/Run 状态，还是独立任务模型。
 12. **Recovery 与 Scheduler 的职责重叠** —— 基线同时列出 Recovery Manager 与 Scheduler 扫描项，需明确谁主导。
 13. **Task 业务幂等键的生成规则与来源** —— 前端提供还是服务端基于内容派生。
+14. **Concurrency Limiter 的模块位置** —— 基线 §2.5 列出该模块，基线 §18 的 `runtime/` 目录树未为其单列子目录；放在 `runtime/` 下哪个位置（独立子目录或并入现有 Manager）**尚未确认**，不得自行拍板。

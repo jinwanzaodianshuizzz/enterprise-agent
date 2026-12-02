@@ -33,7 +33,7 @@
 | 存储 | PostgreSQL（Runtime 状态事实来源）· Redis（缓存/Pub-Sub/限流） |
 | 消息队列 | RabbitMQ（Outbox Pattern，消费端幂等） |
 | 向量检索 | Milvus（Dense + BM25 Sparse，RRF 融合）· Ollama + Qwen3-Embedding |
-| 文档解析 / 对象存储 | MinerU · MinIO / S3 |
+| 文档解析 / 对象存储 | MinerU · MinIO / S3（可选本地存储 Provider） |
 | 工具协议 | REST + MCP（统一 ToolResult / ToolError 契约） |
 | 可观测性 | Langfuse（生产化阶段补 Prometheus / Grafana） |
 | 前端 | Vue 3 + TypeScript + Element Plus |
@@ -60,11 +60,14 @@ enterprise-agent/
 │   ├── architecture/       # 架构与模块设计
 │   ├── adr/                # 架构决策记录
 │   ├── development/        # 开发计划与验收标准
+│   ├── database/           # 数据库设计文档
 │   └── agents/             # Skills 工作流配置
+├── scripts/                # 数据库初始化与重置脚本（init_db.sql / sql/V*.sql）
+├── deploy/compose/         # Docker Compose 编排（当前仅有测试专用实例）
 └── .claude/skills/         # 项目专属开发规范
 ```
 
-> 上图只列当前真实存在的目录。`frontend/`、`deploy/`、`scripts/`、`docs/database/`、`docs/api/` 尚未创建：前三者分别由 Phase 0.2B（`deploy/`、`scripts/`）与 Phase 1（`frontend/`）落地，后两者按实际文档内容需要时创建（见 [`docs/adr/0002-docs-directory-layout.md`](docs/adr/0002-docs-directory-layout.md)）。
+> 上图只列当前真实存在的目录。`frontend/`、`docs/api/` 尚未创建：前者由 Phase 1 落地，后者按实际文档内容需要时创建（见 [`docs/adr/0002-docs-directory-layout.md`](docs/adr/0002-docs-directory-layout.md)）。
 >
 > `backend/` 层由 [`docs/adr/0013-backend-engineering-root.md`](docs/adr/0013-backend-engineering-root.md)（状态：Accepted）追认，并已回写正式架构基线 §十八。不改变导入路径（仍为 `enterprise_agent.*`）与模块归属。
 

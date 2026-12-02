@@ -31,7 +31,7 @@ Enterprise Agent 是面向**企业内部员工及外部企业客户**的通用�
 | Sparse 检索 | Milvus BM25 Function |
 | 排序融合 | RRF |
 | 文档解析 | MinerU |
-| 对象存储 | MinIO / S3 |
+| 对象存储 | MinIO / S3（可选本地存储 Provider） |
 | 工具协议 | REST + MCP |
 | 可观测性 | Langfuse（+ 生产化阶段 Prometheus / Grafana） |
 | 前端 | Vue 3 + TypeScript + Element Plus |
@@ -380,18 +380,22 @@ Phase 1 工程基础与核心 Agent（含最小聊天前端）→ Phase 2 Runtim
 ## 11. 常用命令
 
 ```bash
-# 安装依赖（Phase 0.2B 创建 dev 依赖组后启用，当前暂不可执行）
-cd backend && uv sync --all-groups     # 同步全部依赖组
-cd backend && uv sync --group dev     # 仅同步 dev 依赖组
+# 安装依赖（Phase 0.2B-07B 已落地 PEP 735 依赖分组）
+cd backend && uv sync --group dev       # 完整开发环境（ruff + mypy + test + integration 组）
+cd backend && uv sync --all-groups      # 同步全部依赖组
+cd backend && uv sync --only-group test # 仅测试组（不含生产依赖）
+cd backend && uv sync --no-dev          # 仅生产依赖（无开发依赖组）
+
+# 依赖锁文件维护
+cd backend && uv lock                   # 重新解析并更新 uv.lock
+cd backend && uv lock --check           # 校验 uv.lock 与 pyproject.toml 一致
+cd backend && uv tree --group dev       # 查看依赖组树
 
 # 本地启动 API（Phase 1 实现应用入口后启用）
 cd backend && uvicorn enterprise_agent.application.api.main:app --reload
 
-# 运行相关测试（Phase 0.2B 落地测试基础设施后启用）
-cd backend && pytest tests/unit -q
-
-# 初始化数据库（Phase 0.2B 落地 SQL 脚本后启用）
+# 初始化数据库（Phase 0.2B 已落地 SQL 脚本）
 psql -f scripts/init_db.sql
 ```
 
-（以上命令为规划项；后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。当前 dev 依赖组、API 入口、测试设施与 SQL 脚本均尚未落地，各命令的实际可执行状态以仓库落地后的实现为准。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration），生产依赖目前仅 `uuid6`，其余按模块接入逐个落地。当前 **依赖分组、SQL 脚本与数据库测试设施已落地**；**API 入口与业务代码尚未落地**，各命令的实际可执行状态以仓库落地后的实现为准。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
