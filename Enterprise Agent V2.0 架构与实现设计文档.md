@@ -1425,9 +1425,9 @@ Schema 划分：
 - approval
 - knowledge
 
-LangGraph Checkpointer 使用独立管理的 Schema 或独立数据库连接配置。
+LangGraph Checkpointer 使用独立管理的 Schema（由 LangGraph Checkpointer 自行创建），或独立数据库连接配置。
 
-不直接修改 Checkpointer 内部表结构。
+不直接修改 Checkpointer 内部表结构。本仓库的 `scripts/init_db.sql` 不创建、不修改 Checkpointer 的任何表。
 
 ### 13.2 IAM Schema
 
@@ -1465,7 +1465,7 @@ LangGraph Checkpointer 使用独立管理的 Schema 或独立数据库连接配�
 | 字段 | 说明 |
 |---|---|
 | `template_key` | Prompt 模板标识，同一模板的各语言版本共享 |
-| `language` | 语言标识；为空表示该模板的**默认语言**版本 |
+| `language` | 语言标识；为空表示该模板的**默认语言**版本。取值载体为空串（`NOT NULL DEFAULT ''`），不使用 NULL —— 以保证「默认语言版本唯一」可由唯一索引直接保证（见 ADR-0017） |
 | `content` | Prompt 模板正文 |
 
 **默认语言回退规则**（顺序不可调换）：
@@ -1517,16 +1517,24 @@ LangGraph Checkpointer 使用独立管理的 Schema 或独立数据库连接配�
 
 ### 13.7 关键数据库约束
 
-建议：
+以下约束为**正式约束**，不再是建议：
 
-- (task_id, attempt) 唯一。
-- (task_id, seq) 唯一。
-- thread_id 按设计建立唯一约束。
-- 租户业务数据尽可能带 tenant_id。
-- Worker Lease 使用 fencing_token。
-- 审批请求必须关联 Task、Run、Tool Call。
-- 工具执行记录需要业务幂等键。
+- `(task_id, attempt)` 唯一 —— 落 `runtime.agent_run`（§9.1 Task 重试时 Task ID 不变、attempt 递增）。
+- `(task_id, seq)` 唯一 —— 落 `runtime.agent_event`（§11.2 已就此作出硬性规定，本节与之统一）。
+- `thread_id` 唯一 —— 落 `runtime.agent_session.thread_id`，独立列，与 `session_id` 一一对应（见 ADR-0015）。
+- 租户业务数据带 `tenant_id` —— 除全局共享目录（`iam.tenant`、`iam.permission`、`app.model_provider`、`app.tool_definition`）与平台级资源（`runtime.worker`）外，**全部业务表**携带 `tenant_id`。
+- Worker Lease 使用 `fencing_token` —— 由 PostgreSQL 全局序列分配，全局单调递增（见 ADR-0015）。
+- 审批请求必须关联 Task、Run、Tool Call —— 三者均为 NOT NULL 外键。
+- 工具执行记录需要业务幂等键 —— `(tenant_id, idempotency_key)` 唯一。
 - Outbox 事件需要唯一事件 ID。
+
+补充约束：
+
+- 所有外键列建索引 —— PostgreSQL 不会自动为外键建索引。
+- 外键级联删除统一为 `ON DELETE RESTRICT`，级联删除需求由应用层显式执行；审计类数据不随主体删除而消失。
+- 「NULL 表示特殊值」的列（全局配置、全局模板、默认语言版本）采用成对的**部分唯一索引**约束，见 `docs/database/database-design.md` §2.7。
+
+关键查询路径所需的业务索引见 `docs/database/database-design.md` 逐表设计。
 
 ### 13.8 数据库迁移策略
 
