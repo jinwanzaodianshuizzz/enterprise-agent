@@ -1,0 +1,89 @@
+-- =====================================================================
+-- init_db.sql —— Enterprise Agent 数据库初始化入口
+--
+-- 职责（ADR-0015 默认项 8）：
+--   1. 建库检查（当前库必须已存在，且不得是模板库）
+--   2. 建 5 个 Schema
+--   3. 按序 \i 引入版本化脚本 scripts/sql/VNNNN__*.sql
+--
+-- 执行方式（psql 客户端，元命令 \ir 不被其它执行器识别）：
+--   psql -f scripts/init_db.sql
+--
+-- 不得把本脚本当作普通 SQL 交给 SQLAlchemy 或其他 SQL 执行器 ——
+--   \ir 是 psql 客户端元命令，非 psql 客户端会静默跳过被引入的版本化脚本。
+--
+-- 幂等：可重复执行。Schema / 表 / 索引均 IF NOT EXISTS，
+--       版本化脚本内的循环 FK 回填用 DO 块做存在性判断。
+--
+-- 依赖：PostgreSQL 12+（\echo / \set / \ir / DO 块 / num_nonnulls 均可用；
+--       DDL 本身未使用 PG 15+ 的 NULLS NOT DISTINCT 等特性）。
+-- =====================================================================
+
+\set ON_ERROR_STOP on
+
+-- ---------------------------------------------------------------------
+-- 步骤 1 · 建库检查
+-- 库本身不由本脚本创建（避免误删既有数据）；本脚本只在既有库内建对象。
+-- ---------------------------------------------------------------------
+\echo '>>> [1/3] 建库检查'
+
+SELECT current_database() AS current_database,
+       current_user    AS current_user,
+       version()      AS server_version;
+
+-- 拒绝在 template0 / template1 上建对象（模板库不是可用目标库）
+DO $$
+BEGIN
+  IF current_database() IN ('template0', 'template1') THEN
+    RAISE EXCEPTION '不能在模板库 % 上初始化', current_database();
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------
+-- 步骤 2 · 建 Schema
+-- 5 个 Schema 与基线 §13.2 ~ §13.6 的划分一致。
+-- ---------------------------------------------------------------------
+\echo '>>> [2/3] 创建 Schema'
+
+CREATE SCHEMA IF NOT EXISTS iam;
+CREATE SCHEMA IF NOT EXISTS app;
+CREATE SCHEMA IF NOT EXISTS runtime;
+CREATE SCHEMA IF NOT EXISTS approval;
+CREATE SCHEMA IF NOT EXISTS knowledge;
+
+COMMENT ON SCHEMA iam        IS '身份与访问管理：租户、用户、角色、权限（基线 §13.2）';
+COMMENT ON SCHEMA app        IS '配置事实来源：Agent / 模型 / Prompt / 工具 / 知识库配置（基线 §13.3）';
+COMMENT ON SCHEMA runtime    IS '执行运行时：Session / Task / Run / Event / Worker / Outbox（基线 §13.4）';
+COMMENT ON SCHEMA approval   IS '审批域：审批请求 / 记录 / 策略 / 事件（基线 §13.5）';
+COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引任务 / 访问权限（基线 §13.6）';
+
+-- ---------------------------------------------------------------------
+-- 步骤 3 · 引入版本化脚本
+-- 按版本号升序引入。新增迁移时追加 V0002__*.sql 并在此处追加一行 \ir。
+-- ---------------------------------------------------------------------
+\echo '>>> [3/3] 引入版本化脚本'
+
+-- \ir 的路径相对于**本脚本所在目录**解析（\i 才是相对于当前工作目录），
+-- 因此本脚本从任意工作目录执行都能正确定位版本化脚本：
+--   psql -f scripts/init_db.sql
+--   psql -f /abs/path/to/scripts/init_db.sql
+-- （设计文档 §9.2 给出的正是前者。）
+\ir sql/V0001__initial_schema.sql
+
+-- =====================================================================
+-- 说明：
+--
+-- 1. LangGraph Checkpointer 的表 **不在本脚本范围内**。
+--    Checkpointer 使用独立 Schema，由 LangGraph 自行创建和维护；
+--    本仓库不建、不改其内部表结构（ADR-0015 默认项 9；基线 §13.1、§13.8）。
+--
+-- 2. app.skill_definition **有意缺省** —— 该表按 ADR-0017 六 延后至
+--    Phase 4 随业务 Tool 系统与 Skill 体系一并落地，届时通过新的版本化
+--    脚本增量补建，不修改本脚本。
+--
+-- 3. 本脚本不含任何种子数据。iam.permission 的权限码目录在设计与 ADR 中
+--    未给出具体清单，故不在此臆造 —— 后续由业务侧种子脚本按实际能力开通
+--    清单写入。
+--
+-- 4. 开发期破坏性重置见 scripts/dev_reset_db.sql（与本脚本分离）。
+-- =====================================================================

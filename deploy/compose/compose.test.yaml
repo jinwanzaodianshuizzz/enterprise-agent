@@ -1,0 +1,53 @@
+# Phase 0.2B-05 数据库自动化测试用的 PostgreSQL 实例。
+#
+# 与开发库**完全独立**：独立容器、独立数据目录、独立端口（15432），
+# 数据目录挂在 tmpfs 上 —— 容器一停数据即消失，不可能污染开发数据。
+#
+# 启动：
+#   docker compose -f deploy/compose/compose.test.yaml up -d
+#
+# 停止并清理：
+#   docker compose -f deploy/compose/compose.test.yaml down -v
+#
+# 连接串（与 backend/tests/integration/database/conftest.py 的默认值一致）：
+#   postgresql://ea_test:testpass@127.0.0.1:15432/postgres
+#
+# 需要换实例时用环境变量覆盖：
+#   EA_TEST_ADMIN_DATABASE_URL=postgresql://user:pass@host:port/postgres
+
+services:
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: ea_test_pg
+    environment:
+      POSTGRES_USER: ea_test
+      # 测试专用的一次性口令 —— 该实例只监听 127.0.0.1、数据目录在 tmpfs，
+      # 容器销毁即消失。请勿用于任何真实环境，也不要复用到开发/生产库。
+      POSTGRES_PASSWORD: testpass
+      POSTGRES_DB: postgres
+      # 排序规则用 C（字节序）：结果确定、与语言环境无关，且不依赖宿主 locale。
+      # 注意 —— 这**不是**中文排序规则。若日后要让测试库与开发库的排序行为
+      # 完全一致，需同时核对开发库的 datcollate，并同步更新此处与
+      # conftest.py 的相关说明。
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      # 15432 避开开发库的 5432
+      - "127.0.0.1:15432:5432"
+    tmpfs:
+      # 数据目录不落盘，容器销毁即彻底清除
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ea_test -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    command:
+      - postgres
+      - -c
+      - fsync=off          # 测试数据不需要持久性
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - max_connections=200
