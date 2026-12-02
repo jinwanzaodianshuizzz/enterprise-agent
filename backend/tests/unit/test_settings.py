@@ -1,6 +1,7 @@
 """进程级配置（``Settings``）的单元测试。
 
-覆盖：默认值、环境变量加载、来源列表解析、按环境的派生策略、生产环境约束。
+覆盖：默认值、环境变量加载、来源列表解析、按环境的派生策略、生产环境约束、
+数据库连接配置（ADR-0022）。
 """
 
 from __future__ import annotations
@@ -11,6 +12,9 @@ from pydantic import ValidationError
 from enterprise_agent.infrastructure.config.settings import Environment, Settings
 
 pytestmark = pytest.mark.unit
+
+#: 测试用连接串（**不是真实凭据**，仅用于配置解析与脱敏断言）。
+测试连接串 = "postgresql://tester:超长口令@127.0.0.1:15432/test_db"
 
 
 def test_默认值来自内置默认() -> None:
@@ -100,7 +104,7 @@ def test_空字符串来源白名单回落到默认值(monkeypatch: pytest.Monke
 
 def test_生产环境默认关闭文档与错误细节() -> None:
     """生产环境：OpenAPI 关闭、JSON 日志开启、错误细节不外泄。"""
-    配置 = Settings(environment=Environment.PRODUCTION)
+    配置 = Settings(environment=Environment.PRODUCTION, database_url=测试连接串)
 
     assert 配置.openapi_docs_enabled is False
     assert 配置.use_json_logging is True
@@ -131,9 +135,84 @@ def test_生产环境允许通配来源但关闭凭据() -> None:
         environment=Environment.PRODUCTION,
         cors_origins=["*"],
         cors_allow_credentials=False,
+        database_url=测试连接串,
     )
 
     assert 配置.cors_origins == ["*"]
+
+
+# --------------------------------------------------------------------------------------
+# 数据库连接配置（ADR-0022）
+# --------------------------------------------------------------------------------------
+
+
+def test_数据库连接串默认未配置() -> None:
+    """未配置连接串 = 不启用数据库（开发 / 单元测试无需数据库即可启动）。"""
+    配置 = Settings()
+
+    assert 配置.database_url is None
+
+
+def test_数据库连接串可由环境变量提供(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``EA_DATABASE_URL`` 能提供连接串。"""
+    monkeypatch.setenv("EA_DATABASE_URL", 测试连接串)
+
+    配置 = Settings()
+
+    assert 配置.database_url is not None
+    assert 配置.database_url.get_secret_value() == 测试连接串
+
+
+def test_数据库口令不外泄() -> None:
+    """连接串整体按机密承载 —— repr / JSON 序列化里都不出现明文口令。"""
+    配置 = Settings(database_url=测试连接串)
+
+    assert "超长口令" not in repr(配置)
+    assert "超长口令" not in 配置.model_dump_json()
+    # 序列化结果是掩码，不是明文。
+    assert "**********" in 配置.model_dump_json()
+
+
+def test_数据库连接串拒绝非PostgreSQL方言() -> None:
+    """非 PostgreSQL 方言在启动阶段就被拒绝（配置错误不拖到运行期）。"""
+    with pytest.raises(ValidationError):
+        Settings(database_url="mysql://tester:secret@127.0.0.1:3306/test_db")
+
+
+def test_数据库连接串空串视为未配置() -> None:
+    """空串语义与其他配置项一致 —— 视为「未设置」。"""
+    配置 = Settings(database_url="")
+
+    assert 配置.database_url is None
+
+
+def test_生产环境必须配置数据库连接串() -> None:
+    """生产环境缺连接串直接拒绝启动（ADR-0022 D2）。"""
+    with pytest.raises(ValidationError):
+        Settings(environment=Environment.PRODUCTION)
+
+
+def test_连接池参数可配置() -> None:
+    """连接池参数有默认值，也可由环境变量覆盖。"""
+    默认 = Settings()
+    assert 默认.database_pool_size == 5
+    assert 默认.database_max_overflow == 10
+    assert 默认.database_pool_timeout == 30.0
+    assert 默认.database_pool_recycle == 1800
+    assert 默认.database_connect_timeout == 10
+
+    自定义 = Settings(
+        database_pool_size=3,
+        database_max_overflow=1,
+        database_pool_timeout=7.5,
+        database_pool_recycle=60,
+        database_connect_timeout=2,
+    )
+    assert 自定义.database_pool_size == 3
+    assert 自定义.database_max_overflow == 1
+    assert 自定义.database_pool_timeout == 7.5
+    assert 自定义.database_pool_recycle == 60
+    assert 自定义.database_connect_timeout == 2
 
 
 def test_env文件不被加载(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]

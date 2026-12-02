@@ -21,12 +21,18 @@ from __future__ import annotations
 import json
 from enum import StrEnum
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 #: 默认允许的前端来源 —— 开发环境前端地址（Vue dev server）。
 DEFAULT_CORS_ORIGINS: list[str] = ["http://localhost:5173"]
+
+#: ``EA_DATABASE_URL`` 允许的方言前缀。
+#: ``postgres://`` 是历史写法，一并接受（规范化在
+#: :mod:`enterprise_agent.infrastructure.database.engine` 中完成）。
+ALLOWED_DATABASE_DIALECTS = frozenset({"postgresql", "postgres", "postgresql+psycopg"})
 
 
 class Environment(StrEnum):
@@ -108,6 +114,23 @@ class Settings(BaseSettings):
     accept_incoming_request_id: bool = True
     max_request_id_length: int = 64
 
+    # —— 数据库（PostgreSQL）——
+    #: 连接串（含口令）。**整体按机密处理** —— 用 ``SecretStr`` 承载，
+    #: 日志、异常栈、配置序列化里只会出现掩码，不会出现明文口令
+    #: （``CLAUDE.md`` §4 红线 11）。
+    #: 留空 = 未配置数据库（开发 / 单元测试环境无需数据库即可启动）。
+    database_url: SecretStr | None = None
+    #: 连接池常驻连接数。
+    database_pool_size: int = 5
+    #: 连接池溢出连接数（常驻连接打满后临时新建的上限）。
+    database_max_overflow: int = 10
+    #: 等待可用连接的最长秒数（超时抛 ``TimeoutError``）。
+    database_pool_timeout: float = 30.0
+    #: 连接最大存活秒数（超过则回收重建，避免命中服务端超时断开）。
+    database_pool_recycle: int = 1800
+    #: 建立 TCP 连接的最长秒数（连接串里的口令错误等场景不会无限期挂起）。
+    database_connect_timeout: int = 10
+
     # ------------------------------------------------------------------
     # 校验与派生属性
     # ------------------------------------------------------------------
@@ -147,6 +170,32 @@ class Settings(BaseSettings):
                 raise ValueError(f"EA_CORS_ORIGINS 不是合法的 JSON 数组: {exc}") from exc
         return [item.strip() for item in text.split(",") if item.strip()]
 
+    @field_validator("database_url")
+    @classmethod
+    def _check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """校验连接串的方言。
+
+        **只校验方言，不校验可达性** —— 连接串写错必须在启动阶段暴露，
+        但数据库此刻是否在线不属于配置层能判断的事（那属于运行期）。
+
+        口令在连接串内部，整体由 ``SecretStr`` 承载；这里读取明文仅用于
+        取协议头，异常信息里**不回显连接串本身**。
+        """
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        try:
+            scheme = urlsplit(raw).scheme.lower()
+        except ValueError as exc:
+            raise ValueError(f"EA_DATABASE_URL 不是合法的连接串: {exc}") from exc
+        if scheme not in ALLOWED_DATABASE_DIALECTS:
+            raise ValueError(
+                f"EA_DATABASE_URL 只支持 PostgreSQL 方言，收到: {scheme or '（空）'}"
+            )
+        return value
+
     @model_validator(mode="after")
     def _validate_production_cors(self) -> Settings:
         """生产环境禁止「通配来源 + 携带凭据」组合。
@@ -160,6 +209,17 @@ class Settings(BaseSettings):
             and self.cors_allow_credentials
         ):
             raise ValueError("生产环境禁止 CORS 通配来源与携带凭据同时开启（ADR-0020 D7）")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_production_database(self) -> Settings:
+        """生产环境必须配置数据库连接串。
+
+        没有连接串的进程在生产上是「起得来但一查就炸」——
+        不如在启动阶段直接拒绝（ADR-0022 D2）。
+        """
+        if self.is_production and self.database_url is None:
+            raise ValueError("生产环境必须配置 EA_DATABASE_URL（ADR-0022 D2）")
         return self
 
     # —— 派生属性：把「按环境不同」的判断收敛到一处 ——
@@ -193,4 +253,4 @@ class Settings(BaseSettings):
         return not self.is_production
 
 
-__all__ = ["DEFAULT_CORS_ORIGINS", "Environment", "Settings"]
+__all__ = ["ALLOWED_DATABASE_DIALECTS", "DEFAULT_CORS_ORIGINS", "Environment", "Settings"]

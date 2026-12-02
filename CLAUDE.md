@@ -342,6 +342,12 @@ enterprise-agent/
 见 ADR-0021 D1）。HTTP 错误信封契约见 [`docs/api/http-error-envelope.md`](docs/api/http-error-envelope.md)
 （信封含可选 `details` 字段，ADR-0021 D2）。
 
+**Phase 0.5B 已落地（数据库访问基础层）**：`infrastructure/database/`（异步引擎、
+会话工厂、显式事务边界、连接池资源）、`shared/utils/`（UUIDv7 唯一入口 `new_uuid7()`）。
+连接池登记在 lifespan 上但**启动期不主动建连**（惰性）；生产环境缺 `EA_DATABASE_URL`
+直接拒绝启动。写路径走 `transaction()`，读路径走 `read_session()`（**绝不隐式提交**）。
+本阶段**不建 ORM 模型集** —— 只映射业务实际触碰的表（见 ADR-0022）。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：
@@ -463,7 +469,7 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
   psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地），其余（sqlalchemy / redis / aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施与 FastAPI 应用骨架已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地），其余（redis / aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架与数据库访问基础层已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 

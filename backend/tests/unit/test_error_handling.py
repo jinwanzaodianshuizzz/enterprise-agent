@@ -218,7 +218,11 @@ async def test_业务异常在非生产环境附带细节() -> None:
 async def test_业务异常在生产环境省略细节() -> None:
     """生产环境：业务诊断明细不外泄（红线 14 / ADR-0021 D2）。"""
     app = create_app(
-        settings.build_app_settings(environment=Environment.PRODUCTION, enable_openapi_docs=None)
+        settings.build_app_settings(
+            environment=Environment.PRODUCTION,
+            enable_openapi_docs=None,
+            database_url=settings.测试占位连接串,
+        )
     )
 
     @app.get("/_测试/业务异常")

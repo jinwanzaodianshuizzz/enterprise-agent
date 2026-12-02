@@ -7,6 +7,8 @@ requires-python = ">=3.11,<3.12"
 # 运行时依赖按实际接入进度逐个落地（Minimal 策略）。
 # Phase 0.4B 接入 FastAPI 应用骨架（ADR-0020 D9）：fastapi / uvicorn / pydantic /
 # pydantic-settings —— 仅骨架所需。
+# Phase 0.5B 接入数据库访问基础层（ADR-0022）：sqlalchemy[asyncio] + psycopg[binary] ——
+# 仅异步引擎 / 会话工厂 / 事务边界所需，ORM 模型集在 Phase 0.5C 按需映射。
 # redis / aio-pika / langgraph 等等对应模块真正落地时再引入。
 # uuid6：Python 3.11 无原生 uuid.uuid7()，采用第三方库 uuid6（ADR-0015）。
 #
@@ -14,8 +16,10 @@ requires-python = ">=3.11,<3.12"
 # 本工程不显式声明它，且配置中 env_file=None —— .env 文件不会被读取。
 dependencies = [
     "fastapi>=0.115,<1.0",
+    "psycopg[binary]>=3.2",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.5,<3",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
     "uuid6>=2024.7.10",
     "uvicorn[standard]>=0.30",
 ]
@@ -29,12 +33,16 @@ test = [
     "pytest-asyncio>=1.0",
     "pytest-cov>=6.0",
     "httpx>=0.29",     # 进程内 ASGI 调用（ASGITransport）；**不使用** fastapi.testclient
+    # lifespan 生命周期测试：Phase 0.5B 起 lifespan 承载真实资源（连接池）释放，
+    # 按 ADR-0020 D12 的既定升级触发条件，从 starlette 内部 lifespan_context
+    # 升格为公开的 asgi-lifespan 包。
+    "asgi-lifespan>=2.1",
 ]
 
 # 基础设施集成测试客户端
-integration = [
-    "psycopg[binary]>=3.2",
-]
+# Phase 0.5B 起 psycopg[binary] 已升为生产依赖（ADR-0022）——
+# 本组保留给**仅测试期需要**的基础设施客户端，生产运行期不需要的才放这里。
+integration = []
 
 # 开发质量工具链 + 全部测试工具链
 dev = [
@@ -146,6 +154,11 @@ output = "coverage.xml"
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
+# pydantic 插件：让 mypy 认识 BaseSettings 的字段与校验器。
+# 插件默认 init_typed=False —— 构造参数不做静态类型限制（pydantic 在运行期
+# 做校验与强转，例如 str → SecretStr）；不开启的话，mypy 会把
+# `Settings(database_url="postgresql://...")` 判成类型错误（字段声明是 SecretStr）。
+plugins = ["pydantic.mypy"]
 # 同时检查生产代码与测试代码 —— 测试基础设施本身就是生产资产的一部分，
 # 它的类型错误同样会让测试「以错误的方式通过」。
 packages = ["enterprise_agent", "tests"]

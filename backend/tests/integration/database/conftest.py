@@ -335,6 +335,27 @@ def test_database(
             _drop_database(admin_connection, name)
 
 
+@pytest.fixture
+def initialized_database(
+    create_database: Callable[[], tuple[str, str]],
+    psql_binary: str,
+) -> dict[str, str]:
+    """用例级「已初始化」的临时库：建库 → 跑 init_db.sql → 用完销毁。
+
+    与会话级 :func:`test_database` 的区别：**每个用例一份**。
+    会写数据的用例必须用它 —— 否则写入会落进会话级共享库，
+    影响其他用例（用例之间必须互不影响）。
+
+    失败时该库被保留（由 :func:`create_database` 的清理逻辑负责）。
+    """
+    name, url = create_database()
+    result = run_psql(url, INIT_SQL, psql=psql_binary)
+    assert result.returncode == 0, (
+        f"init_db.sql 初始化失败：\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    return {"name": name, "url": url}
+
+
 @pytest.fixture(scope="session")
 def database_url(test_database: dict[str, str]) -> str:
     """会话级测试库连接串。"""

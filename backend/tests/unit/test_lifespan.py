@@ -1,18 +1,22 @@
 """应用生命周期（lifespan）与资源管理的单元测试。
 
-覆盖：启动 / 关闭正常、启动失败时已建立资源被释放、释放过程有异常保护。
+覆盖：启动 / 关闭正常、启动失败时已建立资源被释放、释放过程有异常保护、
+数据库资源在 lifespan 中的登记与释放。
 
 **注意**：``httpx.ASGITransport`` 不触发 ASGI lifespan 事件，
-因此 lifespan 必须单独测 —— 这里直接进入 starlette 的 lifespan 上下文
-（ADR-0020 D12，阶段性方案，零新增依赖）。
+因此 lifespan 必须单独测 —— 这里用 ``asgi-lifespan`` 进入 lifespan 上下文
+（ADR-0020 D12 约定的升级路径：lifespan 承载真实资源释放后，
+从 starlette 内部的 ``lifespan_context`` 升格为公开的 ``asgi-lifespan`` 包）。
 """
 
 from __future__ import annotations
 
 import pytest
+from asgi_lifespan import LifespanManager
 
 from enterprise_agent.application.api.app import create_app
 from enterprise_agent.application.api.lifespan import AppResources, ResourceManager
+from enterprise_agent.infrastructure.database.resource import DatabaseResource
 
 from .. import settings
 
@@ -47,12 +51,43 @@ async def test_lifespan正常启动与关闭() -> None:
     """进入 lifespan 上下文 → 资源建立；退出 → 资源释放。"""
     app = create_app(settings.build_app_settings())
 
-    async with app.router.lifespan_context(app):
+    async with LifespanManager(app):
         管理器 = app.state.resources
-        assert len(管理器.started) == 1
+        assert len(管理器.started) == 2, "应用资源 + 数据库资源"
         assert 管理器.started[0].started is True
 
     assert 管理器.started == ()
+
+
+@pytest.mark.asyncio
+async def test_lifespan登记数据库资源() -> None:
+    """数据库连接池在 lifespan 中登记，退出时释放（ADR-0022）。"""
+    app = create_app(settings.build_app_settings())
+
+    async with LifespanManager(app):
+        数据库资源 = app.state.database
+        assert isinstance(数据库资源, DatabaseResource)
+        # 未配置连接串 → 未启用，但资源本身已登记并随生命周期释放。
+        assert 数据库资源.configured is False
+
+    assert 数据库资源.configured is False
+
+
+@pytest.mark.asyncio
+async def test_配置连接串后数据库资源随生命周期启用与释放() -> None:
+    """配置了连接串 → lifespan 内建立引擎；退出 → 释放。
+
+    连接池是惰性的：这里**不会**真的连库（地址可以是不存在的），
+    验证的只是「建立与释放」的时序（ADR-0022 D3）。
+    """
+    app = create_app(
+        settings.build_app_settings(database_url="postgresql://u:p@127.0.0.1:15432/不存在")
+    )
+
+    async with LifespanManager(app):
+        assert app.state.database.configured is True
+
+    assert app.state.database.configured is False
 
 
 @pytest.mark.asyncio

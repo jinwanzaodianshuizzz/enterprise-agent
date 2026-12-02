@@ -88,7 +88,11 @@ async def test_兼容别名路由已注册() -> None:
 def test_生产环境不注册文档路由() -> None:
     """生产环境关闭 OpenAPI 文档端点。"""
     app = create_app(
-        settings.build_app_settings(environment=Environment.PRODUCTION, enable_openapi_docs=None)
+        settings.build_app_settings(
+            environment=Environment.PRODUCTION,
+            enable_openapi_docs=None,
+            database_url=settings.测试占位连接串,
+        )
     )
 
     assert app.openapi_url is None

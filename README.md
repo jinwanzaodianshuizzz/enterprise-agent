@@ -93,6 +93,8 @@ enterprise-agent/
 | Phase 0.3 | 本地基础设施栈（Docker Compose：PostgreSQL / Redis / RabbitMQ / Milvus / MinIO） | **已完成** |
 | Phase 0.4A | FastAPI 应用骨架接入契约裁决（[ADR-0020](docs/adr/0020-fastapi-application-skeleton.md)） | **已完成** |
 | Phase 0.4B | FastAPI 应用骨架实施（应用工厂 / 配置 / 日志 / 错误信封 / 健康探针） | **已完成** |
+| Phase 0.5A | 公共基础能力现状分析与最小建设方案 | **已完成** |
+| Phase 0.5B | 数据库访问基础层（引擎 / 会话工厂 / 显式事务边界 / 连接池生命周期，[ADR-0022](docs/adr/0022-database-access-foundation.md)） | **已完成** |
 | Phase 1 | 工程基础与核心 Agent（含最小聊天前端） | 未开始 |
 | Phase 2 – 7 | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
 

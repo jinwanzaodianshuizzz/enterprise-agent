@@ -4,7 +4,7 @@
 ``backend/apps/api/main.py``（组合层）负责；本模块只负责**构建应用对象**，
 可以被测试直接调用、可以用不同配置多次实例化。
 
-**lifespan 不建立任何外部连接** —— 详见
+**lifespan 登记并释放资源，但不建立任何外部连接** —— 详见
 :mod:`enterprise_agent.application.api.lifespan`。
 """
 
@@ -20,7 +20,11 @@ from enterprise_agent.application.api.errors import (
     UnhandledExceptionMiddleware,
     register_exception_handlers,
 )
-from enterprise_agent.application.api.lifespan import ResourceManager, build_resources
+from enterprise_agent.application.api.lifespan import (
+    ResourceManager,
+    build_resources,
+    find_database_resource,
+)
 from enterprise_agent.application.api.middleware import (
     AccessLogMiddleware,
     RequestContextMiddleware,
@@ -46,9 +50,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         configure_logging(resolved)
 
         manager = ResourceManager()
-        for resource in build_resources(resolved):
+        resources = build_resources(resolved)
+        for resource in resources:
             manager.add(resource)
         app.state.resources = manager
+        # 数据库资源挂在应用状态上，供后续依赖注入取会话工厂
+        # （Phase 1 接入业务路由时使用）。
+        app.state.database = find_database_resource(resources)
 
         # 启动失败时，start_all 内部已逆序释放已建立资源并抛出原异常。
         await manager.start_all()

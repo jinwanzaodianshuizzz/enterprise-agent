@@ -1,23 +1,27 @@
 """应用生命周期的资源管理。
 
-**核心原则：lifespan 不建立任何外部连接**（Phase 0.4A 已定结论）。
+**核心原则：lifespan 不建立任何外部连接**（Phase 0.4A 已定结论，Phase 0.5B 保留）。
 
 * 基础设施故障会被放大成接入层故障 —— 「PG 挂了 → API 也起不来」；
-* 单元层用例会因此被迫依赖外部服务，失去独立可运行性；
-* 本阶段连对应客户端依赖都还没引入。
+* 单元层用例会因此被迫依赖外部服务，失去独立可运行性。
 
-外部资源一律**按需连接**：真正需要时才创建，用完即释放。
+Phase 0.5B 起，数据库资源（连接池）在这里登记：
+**登记的是连接池对象，不是已建立的连接** —— SQLAlchemy 的连接池是惰性的，
+真正的 TCP 连接在第一次执行语句时才发生（ADR-0022 D3）。
+因此「数据库此刻不可用」不会让进程起不来，但进程退出时连接池会被释放。
 
-本模块提供的是**集中管理**机制（建立 → 使用 → 释放），Phase 1 接入
-PostgreSQL 连接池时在这里登记资源即可，不需要改动生命周期骨架。
+本模块提供的是**集中管理**机制（建立 → 使用 → 释放）：
+接入新的基础设施客户端时在这里登记资源即可，不需要改动生命周期骨架。
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.database.resource import DatabaseResource
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +46,9 @@ class ManagedResource(Protocol):
 class AppResources:
     """应用进程级资源容器。
 
-    当前阶段**不持有任何外部连接** —— 这是刻意的：启动期连接会把基础设施故障
-    放大成接入层故障。Phase 1 接入 PostgreSQL 时，在这里持有连接池，
-    由 :class:`ResourceManager` 负责建立与释放。
+    持有进程配置，**不持有任何外部连接** —— 这是刻意的：
+    启动期建立连接会把基础设施故障放大成接入层故障。
+    连接池由独立的 :class:`DatabaseResource` 承载。
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -118,12 +122,31 @@ class ResourceManager:
 def build_resources(settings: Settings) -> list[ManagedResource]:
     """构造应用默认资源集合。
 
-    Phase 1 接入 PostgreSQL 时，在这里追加连接池资源即可 ——
-    生命周期骨架不需要改动。
+    Phase 0.5B 起包含数据库连接池资源（ADR-0022）。
+    未配置 ``EA_DATABASE_URL`` 时，数据库资源保持「未启用」状态，
+    不建立引擎也不报错 —— 开发与单元测试环境无需数据库即可启动。
 
     :param settings: 进程配置。
     """
-    return [AppResources(settings)]
+    return [AppResources(settings), DatabaseResource(settings)]
 
 
-__all__ = ["AppResources", "ManagedResource", "ResourceManager", "build_resources"]
+def find_database_resource(resources: Sequence[ManagedResource]) -> DatabaseResource:
+    """从资源集合中取出数据库资源。
+
+    :param resources: 资源集合（通常来自 :func:`build_resources`）。
+    :raises RuntimeError: 集合中没有数据库资源 —— 装配异常。
+    """
+    for resource in resources:
+        if isinstance(resource, DatabaseResource):
+            return resource
+    raise RuntimeError("资源集合中缺少数据库资源 —— build_resources 装配异常")
+
+
+__all__ = [
+    "AppResources",
+    "ManagedResource",
+    "ResourceManager",
+    "build_resources",
+    "find_database_resource",
+]

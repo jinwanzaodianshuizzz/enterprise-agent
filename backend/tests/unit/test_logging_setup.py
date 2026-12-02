@@ -54,7 +54,10 @@ def test_日志级别按配置生效() -> None:
 def test_生产环境使用JSON格式() -> None:
     """生产环境默认 JSON 结构化日志。"""
     配置 = settings.build_app_settings(
-        environment=Environment.PRODUCTION, log_json=None, enable_openapi_docs=None
+        environment=Environment.PRODUCTION,
+        log_json=None,
+        enable_openapi_docs=None,
+        database_url=settings.测试占位连接串,
     )
 
     assert 配置.use_json_logging is True

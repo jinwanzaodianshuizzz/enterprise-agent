@@ -91,6 +91,14 @@ REQUIRE_EXPLICIT_ADMIN_URL = os.environ.get("EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL"
 #: 测试运行环境标识 —— 应用配置的 ``EA_ENVIRONMENT`` 取值。
 TEST_ENVIRONMENT = "testing"
 
+#: **占位**连接串 —— 供「生产环境」场景的测试构造配置用。
+#:
+#: 生产环境强制要求 ``EA_DATABASE_URL``（ADR-0022 D2），因此构造生产配置时
+#: 必须给一个连接串。这里指向测试实例上一个**不存在的库**：
+#: 引擎是惰性的（不主动连库），即便被连上也只会得到「库不存在」，
+#: 不会碰到任何真实数据。
+测试占位连接串 = "postgresql://ea_test:testpass@127.0.0.1:15432/ea_test_placeholder"
+
 
 def build_app_settings(**overrides: object) -> Settings:
     """构造**确定性**的测试用进程配置。
