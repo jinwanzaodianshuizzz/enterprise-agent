@@ -319,7 +319,7 @@ Runtime 不参与 LLM 的具体推理逻辑，也不直接实现业务工具。
 | LLM Adapter | 统一模型调用接口 |
 | Embedding Adapter | 统一 Embedding 调用接口 |
 | Milvus Adapter | 向量数据库访问 |
-| Object Storage Adapter | MinIO / S3 文件访问 |
+| Object Storage Adapter | MinIO / S3 / 本地存储 文件访问 |
 | Credential Resolver | 安全凭据解析 |
 
 不强制所有业务系统改造成 MCP Server。
@@ -613,6 +613,8 @@ Token Estimator
 3. Tool Executor。
 4. Tool Adapter。
 5. Tool Audit。
+
+**分层归属**：Tool Definition / Tool Registry / Tool Executor 属 **Harness 层**；Tool Audit 的**产生**在 Harness，**持久化**经 Runtime 受控接口。Tool Adapter 分两层落地 —— **适配点**（工具调用形态到协议调用的转换、结果标准化）位于 Harness 层 `harness/tools/adapters/`（§18）；**协议客户端与凭据解析**（REST / MCP / Credential Resolver）位于 Integration Layer（`integration/rest/`、`integration/mcp/`、`integration/credential/`，§2.6 / §15）。
 
 ### 5.2 Tool Registry
 
@@ -1130,7 +1132,7 @@ LangGraph Checkpointer 只负责 Graph 状态持久化，不保证外部业务�
 ### 10.1 技术选型
 
 - 文档解析：MinerU。
-- 文件存储：MinIO / S3。
+- 文件存储：MinIO / S3；统一 ObjectStorageProvider 接口，支持本地存储 Provider（可选，用于无 MinIO 的开发与轻量私有化部署）。
 - 元数据：PostgreSQL。
 - Embedding：Ollama + Qwen3-Embedding。
 - 向量数据库：Milvus。
@@ -2133,7 +2135,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 | Sparse | Milvus BM25 Function | 关键词检索 |
 | 排序融合 | RRF | 混合检索结果融合 |
 | 文档解析 | MinerU | 企业文档解析 |
-| 文件存储 | MinIO / S3 | 原始文档与对象 |
+| 文件存储 | MinIO / S3（可选本地存储 Provider） | 原始文档与对象 |
 | 工具协议 | REST + MCP | 外部业务系统接入 |
 | 技能扩展 | 自研 Skills Manager | 渐进式业务能力加载 |
 | 可观测性 | Langfuse | Agent Trace 和评估 |

@@ -1,6 +1,6 @@
 # 数据库设计文档
 
-- **状态**：**已定稿** —— 42 张表设计完成，全部裁决项已裁决
+- **状态**：**字段级设计定稿** —— 42 张表字段级设计完成，全部裁决项已由 ADR-0015 ~ ADR-0019 收敛；Phase 0.2B 初始 DDL 覆盖 **41 张表**（`app.skill_definition` 延后至 Phase 4，见 §9）
 - **日期**：2026-12-02
 - **裁决依据**：ADR-0015 ~ ADR-0019 共 5 份决策型 ADR
   - [ADR-0015](</docs/adr/0015-database-cross-cutting-conventions.md>) 横切规范与核心 ID 策略
@@ -9,6 +9,7 @@
   - [ADR-0018](</docs/adr/0018-approval-knowledge-schema-design.md>) `approval` 与 `knowledge` Schema
   - [ADR-0019](</docs/adr/0019-runtime-schema-design.md>) `runtime` Schema 与逐表裁决项
 - **适用范围**：PostgreSQL Schema 设计与 `scripts/init_db.sql` 编写准备
+- **初始 DDL 范围**：本文档定义 **42 张表**；Phase 0.2B 初始 DDL 创建 **41 张表**，`app.skill_definition` 延后至 Phase 4（见 §9）
 - **上游依据**：`Enterprise Agent V2.0 架构与实现设计文档.md`（正式架构基线）§13、`CLAUDE.md` §5 / §6.2、`docs/adr/` 现行 ADR
 
 ## 文档定位
@@ -38,8 +39,11 @@
 | 标注 | 含义 |
 |---|---|
 | **【基线】** | 基线或 `CLAUDE.md` 已有明确规定，直接回收，非新增 |
-| **【推导】** | 由基线章节事实推导得出，基线未明文规定，需复核确认 |
-| **【待裁决】** | 本文档提出的推荐方案，需项目负责人裁决 |
+| **【已裁决】** | 已由基线 / `CLAUDE.md` / ADR 明确决策，本文档直接回收并标注来源 |
+| **【推导】** | 由基线章节事实或其他已裁决项推导得出，**基线与 ADR 均未明文规定** —— 保留推导性质，不得视为正式决策 |
+| **【待确认】** | 需项目负责人决策的开放问题 —— 须列出问题、可选方案与是否阻塞 DDL |
+
+**当前状态**：ADR-0015 ~ ADR-0019 已覆盖全部结构性问题与裁决项，文档内**无遗留的【待裁决】项**。剩余少量目录类表的 `status` 取值属【推导】（见 §2.7 模式五），另有四项遗留开放事项（见 §9.4），均**不阻塞 DDL**。
 
 ---
 
@@ -53,7 +57,9 @@
 
 **裁决理由**：多 Worker 并发写入区（`runtime.agent_event`、`outbox_event`、`tool_execution`、`worker_lease`）应用层生成避免序列单点争用；UUIDv7 前缀含毫秒时间序，主键 B-tree 插入接近顺序写，抵消 UUID 相对 BIGINT 的体积代价；`agent_event.seq`（Task 内单调）与业务 id 解耦，互不干扰。
 
-**实现约束（0.2B 依赖清单需处理）**：Python 3.11 **无**标准库 `uuid.uuid7()`（3.14 才引入），PostgreSQL 原生 `uuid7()` 需 PG 18。需引入相应生成方案，或由本仓库实现生成逻辑。此项属依赖选型，不属架构决策。
+**实现约束（0.2B 依赖清单需处理）**：项目 Python 版本为 **3.11**，标准库**无** `uuid.uuid7()`（3.14 才引入）；PostgreSQL 原生 `uuid7()` 需 **PG 18**。因此「应用层生成 UUIDv7」不能依赖任一现成标准库能力，须在依赖选型阶段处理 —— 引入第三方 UUIDv7 库，或由本仓库实现生成逻辑。
+
+**此项属依赖选型，不属架构决策**：本轮（Phase 0.2B-01 一致性收敛）**不添加 Python 依赖、不修改 `pyproject.toml`**，待后续依赖清单与 UUID 生成实现阶段处理。DDL 层面不受影响 —— 主键列类型恒为 `uuid`，值的生成方式与 DDL 解耦。详见 §9.3。
 
 **IAM 表主键例外 【已裁决 · ADR-0015 一】**：
 
@@ -83,11 +89,12 @@
 | 必带 | `runtime.worker` **不带** | Worker 是平台级资源，非租户业务数据 |
 | 必带 | `approval` 全部 4 表 | 审批按租户隔离策略执行（基线 §6.4） |
 | 必带 | `knowledge` 全部 7 表 | 检索过滤依据含 `tenant_id`（基线 §10.5） |
-| 必带 | `app` 中 11 张（除 `model_provider`） | 租户级配置 |
-| 必带 | `iam.role` / `iam.user_role` / `iam.role_permission` | **IAM 角色体系租户化**；`iam.role` 唯一约束作用域为 `(tenant_id, code)` |
+| 必带 | `app` 中 7 张：`agent_config` / `config_snapshot` / `model_config` / `prompt_template` / `tool_permission` / `knowledge_base` / `knowledge_permission` | 租户级配置 |
+| 必带 | `iam.user` / `iam.role` / `iam.user_role` / `iam.role_permission` / `iam.user_department` | **IAM 角色体系租户化**；`iam.role` 唯一约束作用域为 `(tenant_id, code)` |
 | 不带 | `iam.tenant` | 自身即租户 |
 | 不带 | `iam.permission` | 全局权限码目录 |
 | 不带 | `app.model_provider` | **全局共享目录**；租户通过 `app.model_config` 引用 |
+| 不带 | `app.config_revision` / `app.tool_definition` / `app.tool_revision`（以及延期的 `app.skill_definition`） | 目录与版本化实体，租户归属由其宿主表（`agent_config` / `tool_definition`）承载 |
 
 **IAM 角色租户化的代价**：`iam` 表结构复杂度上升，Phase 1 需配套租户管理能力才能完整用起该能力。
 
@@ -157,9 +164,11 @@
 | 级联删除的需求方 | 改由**应用层显式执行**（状态位 + 维护任务清理） | 符合基线 §9.6 行 1123 的 Maintenance Worker 职责 |
 | FK 列索引 | **所有 FK 列建索引** | PostgreSQL **不会**自动为外键建索引，缺失会在父表删除/更新时导致子表全表扫描 |
 
-**推导出的表间引用关系 【推导】**
+**推导出的表间引用关系 【推导 · 已在第二部分逐表确认】**
 
-以下关联由基线章节事实推导，基线未明文规定外键列名，需复核确认：
+以下关联最初由基线章节事实推导（基线未明文规定外键列名）。经 ADR-0015 ~ ADR-0019 裁决后，**外键策略、级联语义与索引规则已确定**，各表的具体关联列已在第二部分逐表落定并标注来源。下表为速查索引：
+
+**策略前提（ADR-0015 默认项 5/6/7）**：跨 Schema 外键**启用**；级联删除语义**全部 `ON DELETE RESTRICT`**（默认 `NO ACTION`）；**所有 FK 列建索引**。
 
 ```
 iam.user_role.user_id           → iam.user.id
@@ -183,21 +192,28 @@ runtime.execution_checkpoint_ref.run_id → runtime.agent_run.id
 approval.approval_request.task_id     → runtime.agent_task.id
 approval.approval_request.run_id      → runtime.agent_run.id
 approval.approval_request.tool_call_id → runtime.tool_execution.id
-approval.approval_request.approver_id → iam.user.id
-approval.approval_record.approval_id  → approval.approval_request.id
+approval.approval_request.requested_by → iam.user.id
+approval.approval_request.decided_by  → iam.user.id
+approval.approval_record.approval_request_id → approval.approval_request.id
 approval.approval_policy.tenant_id    → iam.tenant.id
 
 knowledge.document.knowledge_base_id      → app.knowledge_base.id
 knowledge.document_version.document_id    → knowledge.document.id
-knowledge.document_chunk.version_id       → knowledge.document_version.id
+knowledge.document_chunk.document_version_id → knowledge.document_version.id
 knowledge.document_access.document_id     → knowledge.document.id
 ```
 
-**待确认项**：
+> 本速查块只列出**业务关联**列。`created_by` → `iam.user.id`、`requested_by` → `iam.user.id`、
+> `tenant_id` → `iam.tenant.id` 等公共列外键由 §2 的公共列规范统一推导，
+> 各表的完整外键清单见第二部分逐表「**外键**」条目与对应的 `CREATE TABLE` 语句。
 
-- `iam.role_permission` 引用 `iam.permission.code`（文本）还是 `iam.permission.id`（uuid）—— 取决于决策 1 的 IAM 主键例外是否采纳 `code` 作主键；
-- `runtime.agent_task_context` 与 `runtime.agent_task` 是 1:1 还是 1:N —— 基线未说明；
-- `runtime.agent_message` 与 `runtime.agent_run` 的关系（消息是否归属到具体 Run）—— 基线未说明。
+**原待确认项的裁决结果（均已由 ADR 落定）**：
+
+| 原问题 | 裁决 | 来源 |
+|---|---|---|
+| `iam.role_permission` 引用 `iam.permission.code`（文本）还是 `iam.permission.id`（uuid） | 引用 **`iam.permission.code`**（文本主键） | ADR-0015 一（IAM 主键例外）、ADR-0016 二 |
+| `runtime.agent_task_context` 与 `runtime.agent_task` 是 1:1 还是 1:N | **1:N** —— 同一 Task 可有多个不同 `context_type` 的上下文条目 | ADR-0019 R4 |
+| `runtime.agent_message` 与 `runtime.agent_run` 的关系（消息是否归属到具体 Run） | `task_id` / `run_id` **均可空**；助手消息必须有 `task_id`，由应用层保证 | ADR-0019 R3 |
 
 ### 6. `init_db.sql` 与版本化脚本的职责划分 【已裁决 · ADR-0015 默认采用项 8】
 
@@ -235,7 +251,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 
 理由：§13.8 行 1546 明文禁止「直接修改 LangGraph Checkpointer 内部表」。Checkpointer 的表结构由 `langgraph-checkpoint-postgres` 版本决定 —— 由本仓库建表即等于修改其内部表结构，触碰红线。
 
-**待确认项**：`enterprise-backend-testing` SKILL 第 335 行指出「测试间如何隔离 Checkpointer 数据」尚未定义。该项属 0.2B 测试基础设施范围，与本文档并行，不阻塞 DDL 设计。
+**待确认项 【待确认 · 非 DDL 阻塞】**：`enterprise-backend-testing` SKILL 第 335 行指出「测试间如何隔离 Checkpointer 数据」尚未定义。该项属 0.2B 测试基础设施范围，与本文档并行，**不阻塞 DDL 设计**。其前提是本节裁决 —— Checkpointer Schema 由 LangGraph 自行创建 —— 因此隔离方案**不得**依赖修改 Checkpointer 内部表结构。详见 §9.4。
 
 ### 8. 枚举取值清单 【基线】
 
@@ -252,11 +268,74 @@ knowledge.document_access.document_id     → knowledge.document.id
 | Worker Pool 类型 | `agent` / `tool` / `rag` / `maintenance` | §9.3 行 999–1007 |
 | 工具类型 | `BUILTIN` / `REST` / `MCP` / `KNOWLEDGE` / `ASYNC` | §5.5 行 730–736 |
 
+### 9. Phase 0.2B 初始 DDL 范围与脚本目录约定
+
+> **编号说明**：本节的 `9.x` 是**本文档内部**编号，与基线章节号无关。本文各处形如「基线 §9.1」「基线 §13.4」的引用均指**架构基线文档**的章节；形如「§2.7 模式二」「§9.1」的引用均指**本文档**的章节。
+
+#### 9.1 表数量口径
+
+| 项 | 数量 | 说明 |
+|---|---|---|
+| 本文档定义的表 | **42 张** | 与基线 §13.2 ~ §13.6 的表清单一致（见附录 B） |
+| Phase 0.2B 初始 DDL 创建的表 | **41 张** | `app.skill_definition` 有意缺省 |
+
+**`app.skill_definition` 延后至 Phase 4**：【已裁决 · ADR-0017 六】基线 §13.3 行 1461 标注该表为「**后续**」，`CLAUDE.md` §7 明确第一阶段只定义接口、不实现全部功能 —— 故本轮**只定结构、不落 DDL**，待 Phase 4 业务 Tool 系统与 Skill 体系一并落地时，再通过**版本化 SQL 脚本增量**补建（不改 `init_db.sql`）。
+
+**本表不从本文档删除** —— 表结构设计（§2.5.10）依然有效并保留在 42 张表清单中；`init_db.sql` 需**显式注释**说明该表是**有意缺省**，而非遗漏。
+
+#### 9.2 SQL 文件目录约定
+
+以 `CLAUDE.md` §7、ADR-0013、ADR-0015 默认项 8 为准，SQL 脚本位于**仓库根目录下的 `scripts/`**，**不是** `backend/scripts/`（ADR-0013 已将后端工程下沉至 `backend/`，脚本目录不在其后端工程内）。
+
+```
+enterprise-agent/
+├── scripts/
+│   ├── init_db.sql            # 初始化入口：建库检查 → 建 5 个 Schema → 按序 \i 版本化脚本
+│   ├── dev_reset_db.sql       # 破坏性重置：DROP SCHEMA ... CASCADE 后重建（开发期专用）
+│   └── sql/
+│       └── V0001__initial_schema.sql
+├── backend/
+├── docs/
+└── CLAUDE.md
+```
+
+**执行方式**：ADR-0015 默认项 8 定下「入口与 DDL 分离」—— `init_db.sql` 通过 psql 的 `\ir` 元命令引入 `scripts/sql/VNNNN__*.sql`，承载完整 DDL。因此脚本必须以 **psql** 执行：
+
+```bash
+psql -f scripts/init_db.sql
+```
+
+**不得**把 `init_db.sql` 当作普通 SQL 交给 SQLAlchemy 或其他 SQL 执行器 —— `\ir` 是 psql 客户端元命令，非 psql 客户端不识别，会静默跳过被引入的版本化脚本。
+
+> `\ir` 的路径相对**脚本自身所在目录**解析（`\i` 才是相对当前工作目录），因此入口脚本从任意工作目录执行都能正确定位版本化脚本。
+
+#### 9.3 UUIDv7 的实现事项（工程层面，非架构决策）
+
+| 项 | 现状 | 处理阶段 |
+|---|---|---|
+| Python 版本 | 3.11（`CLAUDE.md` §2） | — |
+| 标准库 `uuid.uuid7()` | **3.14 才引入**，3.11 不可用 | 依赖清单与 UUID 生成实现阶段 |
+| PostgreSQL 原生 `uuid7()` | 需 **PG 18** | 依赖清单阶段（取决于目标 PG 版本） |
+| 结论 | 「应用层生成 UUIDv7」需引入第三方库或由本仓库实现生成逻辑 | 本轮**不添加依赖、不修改 `pyproject.toml`** |
+
+此项属**依赖选型**，不属架构决策（【已裁决】ADR-0015 一的实现约束）。DDL 层面不受影响 —— 主键列类型恒为 `uuid`，值的生成方式与 DDL 解耦。
+
+#### 9.4 遗留开放事项（均不阻塞 DDL）
+
+| 项 | 具体问题 | 涉及表 / 字段 | 可选方案 | 是否阻塞 DDL | 说明 |
+|---|---|---|---|---|---|
+| 目录类表 `status` 取值 | `app` 侧目录与配置类表的 `status` 取值集合 | `app.model_provider` / `model_config` / `prompt_template` / `tool_permission` / `knowledge_permission` / `knowledge_base` 的 `status` | ① `ACTIVE`/`DISABLED`（本设计按 §2.7 模式五 推导）；② 统一改用 `DRAFT`/`PUBLISHED`/`ARCHIVED`；③ 不加 `CHECK` 约束 | **否** | ADR-0015 ~ ADR-0019 未逐列规定；本设计按 ADR-0016 六 已裁决的 `iam` 侧同类状态位**推导**，属【推导】而非正式决策。DDL 的 `CHECK` 不改变其推导属性，若后续裁决另有取值，只需改 `CHECK` 约束 |
+| `app.skill_definition.status` 取值 | 该表用了第三套取值 `DRAFT`/`ACTIVE`/`DISABLED`，与 §2.7 模式五的两套均不同 | `app.skill_definition.status` | ① 保留第三套；② 归入 `DRAFT`/`PUBLISHED`/`ARCHIVED`；③ 归入 `ACTIVE`/`DISABLED` | **否** | 该表**不落** Phase 0.2B DDL（ADR-0017 六），取值可延后至 Phase 4 随 Skill 体系一并确认 |
+| `knowledge.knowledge_base` 切片参数默认值 | `chunk_size` / `chunk_overlap` 的默认值未定 | `app.knowledge_base.chunk_size` / `chunk_overlap` | ① 沿用 MinerU / 常用切分器默认值；② 由租户显式配置 | **否** | 基线 §10.4 只给检索参数；ADR-0017 A9 已定为**延后至 Phase 5**。两列可空，不影响建表 |
+| Checkpointer 测试隔离方式 | 测试之间如何隔离 LangGraph Checkpointer 的数据 | 不涉及本 41 张表（Checkpointer 表由 LangGraph 自行管理） | ① 每测试独立 `thread_id` 命名空间；② 每测试独立 Schema / 数据库 | **否** | `enterprise-backend-testing` SKILL 第 335 行遗留；属 0.2B 测试基础设施范围，且**不得**依赖修改 Checkpointer 内部表结构 |
+
+上表四项**均不构成 DDL 阻塞**：前两项只影响 `CHECK` 约束的字面取值（可事后改约束），后两项不涉及建表。
+
 ---
 
 ## 第二部分 · 逐表设计
 
-**状态**：**42 张表全部完成草案**（`runtime` 12 / `iam` 7 / `app` 12 / `approval` 4 / `knowledge` 7）。剩余工作是裁决项收敛与基线回写。
+**状态**：**42 张表字段级设计完成**（`runtime` 12 / `iam` 7 / `app` 12 / `approval` 4 / `knowledge` 7），全部裁决项已由 ADR-0015 ~ ADR-0019 收敛。**Phase 0.2B 初始 DDL 覆盖 41 张表**（`app.skill_definition` 延后至 Phase 4，见 §9.1）。
 
 顺序与理由：
 
@@ -299,7 +378,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 - **唯一约束**：`thread_id` 唯一（基线 §13.7 行 1526，ADR-0007）
 - **索引**：`(tenant_id, created_at DESC)` —— 会话列表按租户 + 时间倒序
 
-**说明**：基线未给 Session 定义状态字段（§9.1 只定义了 Task 与 Run 状态），故本表不设 `status`。
+**说明**：基线未给 Session 定义状态字段（§9.1 只定义了 Task 与 Run 状态），故本表不设 `status`。【已裁决 · ADR-0019 R14】亦**不新增**归档 / 软删除字段 —— 删除语义统一用状态位表达，会话清理走维护任务。
 
 ---
 
@@ -312,15 +391,15 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `id` | `uuid` | NOT NULL | — | 主键 | 【已裁决】ADR-0015 一 |
 | `tenant_id` | `uuid` | NOT NULL | — | | 【已裁决】ADR-0015 二 |
 | `session_id` | `uuid` | NOT NULL | — | → `runtime.agent_session.id` | 【推导】 |
-| `task_id` | `uuid` | 可空 | — | → `runtime.agent_task.id`；助手消息归属 Task | 【推导】 |
-| `run_id` | `uuid` | 可空 | — | → `runtime.agent_run.id` | 【推导】 |
+| `task_id` | `uuid` | 可空 | — | → `runtime.agent_task.id`；助手消息归属 Task | 【已裁决】ADR-0019 R3 |
+| `run_id` | `uuid` | 可空 | — | → `runtime.agent_run.id` | 【已裁决】ADR-0019 R3 |
 | `seq` | `int` | NOT NULL | — | Session 内消息序号 | 【已裁决】ADR-0019 六（R2） |
 | `role` | `text` | NOT NULL | — | `user` / `assistant` / `system` / `tool` | 【已裁决】ADR-0019 六（R1） |
 | `content` | `text` | NOT NULL | — | 消息正文 | 【推导】 |
 | `metadata` | `jsonb` | 可空 | — | 附件、引用、工具关联等 | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 
-- **唯一约束**：`(session_id, seq)` —— 【推导】消息在会话内必须有序且可稳定补发
+- **唯一约束**：`(session_id, seq)` —— 【已裁决】ADR-0019 R2（消息在会话内必须有序且可稳定补发）
 - **索引**：`(session_id, seq)`（被唯一约束覆盖）、`(tenant_id, created_at DESC)`
 
 **已裁决 · ADR-0019 六**：
@@ -344,10 +423,10 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `status` | `text` | NOT NULL | `'QUEUED'` | 取值见 §1.8（8 种） | 【基线】§9.1 行 958–966 |
 | `input` | `jsonb` | NOT NULL | — | 用户提交的原始内容与附件 | 【推导】 |
 | `config_snapshot_id` | `uuid` | NOT NULL | — | → `app.config_snapshot.id`；Task 创建时确定本次执行所用配置版本 | 【基线】§12.2 行 1388 |
-| `error_code` | `text` | 可空 | — | 终态失败原因码 | 【推导】 |
-| `error_message` | `text` | 可空 | — | 面向用户的失败说明 | 【推导】 |
+| `error_code` | `text` | 可空 | — | 终态失败原因码（统一错误分类枚举） | 【已裁决】ADR-0019 R6 |
+| `error_message` | `text` | 可空 | — | 面向用户的失败说明 | 【已裁决】ADR-0019 R6 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
-| `updated_at` | `timestamptz` NOT NULL | `now()` | | | 【已裁决】ADR-0015 二 |
+| `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 | `completed_at` | `timestamptz` | 可空 | — | 终态时刻 | 【推导】 |
 
 - **索引**：
@@ -372,8 +451,8 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `status` | `text` | NOT NULL | `'PENDING'` | 取值见 §1.8（7 种） | 【基线】§9.1 行 975–983 |
 | `worker_id` | `uuid` | 可空 | — | → `runtime.worker.id`；执行该 Run 的 Worker | 【推导】 |
 | `config_revision_id` | `uuid` | 可空 | — | → `app.config_revision.id`；本次 Run 实际使用的配置修订 | 【基线】§12.2 行 1398 |
-| `error_code` | `text` | 可空 | — | | 【推导】 |
-| `error_message` | `text` | 可空 | — | | 【推导】 |
+| `error_code` | `text` | 可空 | — | 统一错误分类枚举 | 【已裁决】ADR-0019 R6 |
+| `error_message` | `text` | 可空 | — | 面向用户的失败说明 | 【已裁决】ADR-0019 R6 |
 | `started_at` | `timestamptz` | 可空 | — | | 【推导】 |
 | `finished_at` | `timestamptz` | 可空 | — | | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
@@ -394,7 +473,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 |---|---|---|---|---|---|
 | `id` | `uuid` | NOT NULL | — | 主键 | 【已裁决】ADR-0015 一 |
 | `tenant_id` | `uuid` | NOT NULL | — | | 【已裁决】ADR-0015 二 |
-| `task_id` | `uuid` | NOT NULL | — | → `runtime.agent_task.id` | 【推导】 |
+| `task_id` | `uuid` | NOT NULL | — | → `runtime.agent_task.id`；**1:N** 关系 | 【已裁决】ADR-0019 R4 |
 | `context_type` | `text` | NOT NULL | — | `slot` / `tool_result` / `citation` | 【已裁决】ADR-0015 四 |
 | `content` | `jsonb` | NOT NULL | — | 结构化内容 | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
@@ -407,6 +486,8 @@ knowledge.document_access.document_id     → knowledge.document.id
 - 排除「运行时装载上下文的持久化快照」定位 —— 该定位与 LangGraph Checkpointer 的 Graph State 存在内容重叠，逼近 `CLAUDE.md` §5.3「不重复保存 Graph State」的相邻红线。
 
 **索引**：`(task_id, context_type)`
+
+**关系裁决【已裁决 · ADR-0019 R4】**：本表与 `runtime.agent_task` 是 **1:N** —— 同一 Task 可有多个不同 `context_type` 的上下文条目。因此 `task_id` 上**不建**唯一约束；「同一 Task 内同一 `context_type` 是否唯一」未由 ADR 规定，本设计**不附加**该约束。
 
 ---
 
@@ -433,7 +514,7 @@ knowledge.document_access.document_id     → knowledge.document.id
   - `(session_id, task_id, seq)` —— SSE 断线重连按 `seq` 补发缺失事件（基线 §11.3 行 1361–1363）
   - `(run_id, seq)` —— 按 Run 查询事件
 
-**规范强度备注**：基线 §11.2 行 1337 写「唯一约束：`(task_id, seq)`」为硬性要求；§13.7 行 1525 写「建议：`(task_id, seq)` 唯一」。同一约束两种强度，建议以 §11.2 为准并回写 §13.7（需 ADR）。
+**规范强度备注【已裁决 · ADR-0019 R13】**：基线 §11.2 行 1337 写「唯一约束：`(task_id, seq)`」为硬性要求；§13.7 行 1525 原写「建议：`(task_id, seq)` 唯一」。裁决以 §11.2 为准，**基线 §13.7 已回写**为正式约束 —— 两处规范强度现已一致。
 
 ---
 
@@ -488,7 +569,7 @@ knowledge.document_access.document_id     → knowledge.document.id
   - `(expires_at) WHERE released_at IS NULL` —— Lease 失效扫描（基线 §9.6 行 1109）
 - **写入约束**：所有关键状态写入必须以 `WHERE fencing_token = :current` 原子条件更新，受影响行数为 0 即判定失效（基线 §9.5 行 1100–1102；`agent-runtime-development` SKILL 行 169）
 
-**`fencing_token` 分配机制 【已裁决 · ADR-0015 三】**：由 **PostgreSQL 全局序列**分配，`bigint`，全局单调递增。
+**`fencing_token` 分配机制 【已裁决 · ADR-0015 三，承接 ADR-0019 四】**：由 **PostgreSQL 全局序列**分配，`bigint`，全局单调递增。
 
 理由：全局序列使任意两个 token 可直接比较新旧 —— 失效 Worker 与新 Worker 的写入裁决依赖此比较（`CLAUDE.md` §5.9）；per-worker 自增方案下跨 Worker 的 token 不可比，需额外列补足。分配不产生读-改-写竞争，无事务锁，满足 `agent-runtime-development` SKILL 行 174「token 递增需数据库序列或等价机制，不得靠读-改-写」。
 
@@ -510,7 +591,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `expires_at` | `timestamptz` | NOT NULL | — | 锁的过期时刻 | 【推导】 |
 | `released_at` | `timestamptz` | 可空 | — | 释放时刻 | 【推导】 |
 
-- **唯一约束**：**部分唯一索引** `UNIQUE (session_id) WHERE released_at IS NULL` —— 以数据库约束直接实现「一个 Session 一个活动 Run」，不依赖应用层检查
+- **唯一约束**：**部分唯一索引** `UNIQUE (session_id) WHERE released_at IS NULL` —— 以数据库约束直接实现「一个 Session 一个活动 Run」，不依赖应用层检查（【已裁决】ADR-0019 三）
 - **索引**：`(expires_at) WHERE released_at IS NULL` —— 过期锁清理
 
 **说明**：基线 §9.2 行 991–993 明确「不能只依赖 Redis Lock 实现最终并发安全」，本表即 PostgreSQL 侧的最终约束。**不依赖 Redis。**
@@ -570,11 +651,11 @@ knowledge.document_access.document_id     → knowledge.document.id
 - **唯一约束**：`(tenant_id, idempotency_key)` —— 业务幂等的数据库兜底
 - **索引**：`(task_id, run_id)`、`(tool_name, created_at DESC)`
 
-**待裁决**：
+**已裁决 · ADR-0019 六**：
 
-1. `tool_revision_id` 是否需要 —— 工具定义与修订的关系在 `app` Schema，跨 Schema 引用前需先确认 `app.tool_revision` 的主键设计；
-2. `status` 取值集合；
-3. `error_details` 是否落库 —— 基线要求「不返回给 LLM」，未要求**不存储**；但存内部堆栈与敏感头有合规风险，需裁决存储范围。
+1. `tool_revision_id` **保留** —— 记录执行时实际使用的工具修订（`app.tool_revision.id` 主键已定为 `uuid`，跨 Schema 引用无障碍）；
+2. `status` 取值 —— `PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `TIMEOUT` / `REJECTED`（`REJECTED` = 审批拒绝）；
+3. `error_details` **存储**，写入前须经脱敏器过滤密钥、敏感请求头与内部堆栈，**不存完整堆栈** —— 基线要求的是「不返回给 LLM」，未要求不存储。
 
 ---
 
@@ -649,7 +730,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | 列 | 类型 | 可空 | 默认 | 说明 | 来源 |
 |---|---|---|---|---|---|
 | `id` | `uuid` | NOT NULL | — | 主键（UUIDv7） | 【已裁决】ADR-0015 一 |
-| `code` | `varchar(64)` | NOT NULL | — | 租户编码，租户唯一标识 | 【推导】 |
+| `code` | `varchar(64)` | NOT NULL | — | 租户编码，租户唯一标识 | 【已裁决】ADR-0016 I10 |
 | `name` | `varchar(128)` | NOT NULL | — | 租户名称 | 【推导】 |
 | `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【已裁决】ADR-0016 六 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
@@ -704,7 +785,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `name` | `varchar(128)` | NOT NULL | — | 角色名称 | 【推导】 |
 | `description` | `text` | 可空 | — | | 【推导】 |
 | `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【已裁决】ADR-0016 六 |
-| `is_system` | `boolean` | NOT NULL | `false` | 系统预置角色（如租户管理员），不可删除 | 【推导】 |
+| `is_system` | `boolean` | NOT NULL | `false` | 系统预置角色（如租户管理员），不可删除 | 【已裁决】ADR-0016 三 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
@@ -767,7 +848,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **主键**：`(user_id, role_id)` —— 复合主键，天然防重复授权
-- **外键**：`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`tenant_id` → `iam.tenant.id`
+- **外键**：`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(role_id)`、`(tenant_id, user_id)`
 
 **已裁决 · ADR-0016 五**：主键用**复合键**（无独立 `id`）—— 本表是纯关联表，无独立业务属性，代理键无收益。
@@ -789,7 +870,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **主键**：`(role_id, permission_code)`
-- **外键**：`role_id` → `iam.role.id`；`permission_code` → `iam.permission.code`；`tenant_id` → `iam.tenant.id`
+- **外键**：`role_id` → `iam.role.id`；`permission_code` → `iam.permission.code`；`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(permission_code)`、`(tenant_id, role_id)`
 
 **说明**：本表是唯一以外键引用**文本主键**的表（`iam.permission.code`）—— ADR-0015 一裁定 `iam.permission` 以 `code` 作主键。好处是权限码在授权记录中直接可读，无需 JOIN。
@@ -875,22 +956,22 @@ knowledge.document_access.document_id     → knowledge.document.id
 |---|---|---|---|---|---|
 | `id` | `uuid` | NOT NULL | — | 主键（UUIDv7） | 【已裁决】ADR-0015 一 |
 | `tenant_id` | `uuid` | 可空 | — | → `iam.tenant.id`；**NULL 表示全局配置** | 【推导】§12.1「Global Configuration」 |
-| `scope` | `text` | NOT NULL | — | `GLOBAL` / `TENANT` | 【推导】 |
+| `scope` | `text` | NOT NULL | — | `GLOBAL` / `TENANT` | 【已裁决】ADR-0017 A6 |
 | `config_type` | `text` | NOT NULL | — | 配置类型，见下方枚举 | 【推导】§12.1 行 1373–1384 |
 | `name` | `varchar(128)` | NOT NULL | — | 配置名称 | 【推导】 |
 | `current_revision_id` | `uuid` | 可空 | — | → `app.config_revision.id`；当前生效修订 | 【推导】§12.2 行 1390 |
-| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 【已裁决】ADR-0017 七 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
-- **唯一约束**：**部分唯一索引**（见 §2.7 模式一）
+- **唯一约束**：**成对部分唯一索引**（见 §2.7 模式一；【已裁决】ADR-0017 二）
   - `UNIQUE (config_type, name) WHERE tenant_id IS NULL`
   - `UNIQUE (tenant_id, config_type, name) WHERE tenant_id IS NOT NULL`
-- **外键**：`tenant_id` → `iam.tenant.id`；`current_revision_id` → `app.config_revision.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`current_revision_id` → `app.config_revision.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, config_type)`、`(status)`
 
-**`config_type` 取值**（对应基线 §12.1 行 1373–1384 的十类配置范围）：
+**`config_type` 取值**（对应基线 §12.1 行 1373–1384 的十类配置范围中的**后 8 类**；基线的 Global Configuration / Tenant Configuration 两类由 `scope` 列表达，见上表 `scope` 行 ——【已裁决】ADR-0017 A6）：
 
 | 取值 | 基线对应 |
 |---|---|
@@ -915,14 +996,14 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `config_id` | `uuid` | NOT NULL | — | → `app.agent_config.id` | 【推导】 |
 | `revision_no` | `int` | NOT NULL | — | 修订号，递增 | 【推导】 |
 | `config_content` | `jsonb` | NOT NULL | — | 配置内容 | 【基线】§12.2 行 1406 |
-| `content_hash` | `varchar(64)` | 可空 | — | 内容摘要，用于快照一致性校验 | 【推导】 |
-| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 【推导】待裁决 |
+| `content_hash` | `varchar(64)` | 可空 | — | 内容摘要，用于快照一致性校验 | 【已裁决】ADR-0017 A10 |
+| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 【已裁决】ADR-0017 七 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【基线】§12.2 行 1408 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【基线】§12.2 行 1409 |
 | `published_at` | `timestamptz` | 可空 | — | 发布时刻 | 【基线】§12.2 行 1410 |
 
 - **唯一约束**：`(config_id, revision_no)`
-- **外键**：`config_id` → `app.agent_config.id`
+- **外键**：`config_id` → `app.agent_config.id`；`created_by` → `iam.user.id`
 - **索引**：`(config_id, revision_no DESC)` —— 取最新修订
 
 **与基线 §12.2「配置记录」字段清单的映射**：基线行 1400–1410 列出 `config_id`、`tenant_id`、`config_type`、`config_version`、`config_content`、`status`、`created_by`、`created_at`、`published_at`。该清单是**跨表的联合视图**，不是单表结构：
@@ -956,7 +1037,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `published_at` | `timestamptz` | 可空 | — | | 【基线】§12.2 行 1410 |
 
 - **唯一约束**：`(config_id, revision_id, tenant_id)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`config_id` → `app.agent_config.id`；`revision_id` → `app.config_revision.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`config_id` → `app.agent_config.id`；`revision_id` → `app.config_revision.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, created_at DESC)` —— 按租户查最近快照
 - **无 `updated_at`** —— 快照不可变（`CLAUDE.md` §6.3「配置快照不可变」）
 
@@ -978,7 +1059,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `base_url` | `varchar(512)` | 可空 | — | 服务地址 | 【推导】 |
 | `credential_ref` | `varchar(255)` | 可空 | — | **安全引用**，由 Credential Resolver 解析 | 【基线】§12.2 行 1412 |
 | `is_embedding_provider` | `boolean` | NOT NULL | `false` | 是否可作为 Embedding 供应商（基线 §10.1 用 Ollama + Qwen3-Embedding） | 【基线】§10.1 行 1137 |
-| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】见 §2.7 模式五 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
@@ -1001,14 +1082,16 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `context_window` | `int` | 可空 | — | 上下文窗口上限（供 Token Estimator 用） | 【基线】§4.2 |
 | `max_output_tokens` | `int` | 可空 | — | 单次输出上限 | 【基线】§6.3 上限约束 |
 | `credential_ref` | `varchar(255)` | 可空 | — | 租户自持凭据的安全引用 | 【基线】§12.2 行 1412 |
-| `is_default` | `boolean` | NOT NULL | `false` | 租户默认模型 | 【推导】待裁决 |
-| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `is_default` | `boolean` | NOT NULL | `false` | 租户默认模型；每租户至多一个 | 【已裁决】ADR-0017 A7 |
+| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】见 §2.7 模式五 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
-- **唯一约束**：`(tenant_id, provider_id, model_name)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`provider_id` → `app.model_provider.id`
+- **唯一约束**：
+  - `(tenant_id, provider_id, model_name)`
+  - **部分唯一索引** `UNIQUE (tenant_id) WHERE is_default` —— 每租户至多一个默认模型（【已裁决】ADR-0017 A7）
+- **外键**：`tenant_id` → `iam.tenant.id`；`provider_id` → `app.model_provider.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, is_default)`
 
 ---
@@ -1025,15 +1108,15 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `language` | `text` | NOT NULL | `''` | 语言标识；**空串表示默认语言版本** | 【已裁决】ADR-0017 三 |
 | `content` | `text` | NOT NULL | — | Prompt 模板正文 | 【基线】§13.3 行 1471 |
 | `description` | `text` | 可空 | — | | 【推导】 |
-| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】见 §2.7 模式五 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
-- **唯一约束**：**部分唯一索引**（见 §2.7 模式一）
+- **唯一约束**：**成对部分唯一索引**（见 §2.7 模式一；【已裁决】ADR-0017 二）
   - `UNIQUE (template_key, language) WHERE tenant_id IS NULL`
   - `UNIQUE (tenant_id, template_key, language) WHERE tenant_id IS NOT NULL`
-- **外键**：`tenant_id` → `iam.tenant.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(template_key, language)`
 
 **`language` 取值载体 【已裁决 · ADR-0017 三】**：基线 §13.3 行 1470 写「`language` 为空表示该模板的**默认语言**版本」。PostgreSQL 的唯一索引**允许多行 NULL**，若直接用 `NULL` 表示默认语言，`UNIQUE (template_key, language)` 挡不住多条默认语言记录，直接违反基线行 1473–1478 的四步回退规则（回退到「`language` 为空的那一条」—— 该条必须唯一）。
@@ -1068,7 +1151,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `description` | `text` | 可空 | — | 面向 LLM 的描述（**属不可信外部数据**，MCP 场景需边界隔离） | 【基线】§4 红线 9 |
 | `risk_level` | `text` | NOT NULL | — | `LOW` / `MEDIUM` / `HIGH` / `CRITICAL` | 【基线】§6.2 行 802–807 |
 | `requires_approval` | `boolean` | NOT NULL | `false` | 是否默认需要审批 | 【基线】§6.4 |
-| `enabled` | `boolean` | NOT NULL | `true` | **平台级**注册开关（是否进入 Tool Registry） | 【推导】§5.4 第二层 |
+| `enabled` | `boolean` | NOT NULL | `true` | **平台级**注册开关（是否进入 Tool Registry） | 【已裁决】ADR-0017 A5 |
 | `current_revision_id` | `uuid` | 可空 | — | → `app.tool_revision.id`；当前生效修订 | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
@@ -1105,13 +1188,13 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `requires_approval` | `boolean` | NOT NULL | `false` | | 【基线】§6.4 |
 | `timeout_seconds` | `int` | 可空 | — | 单次调用超时 | 【基线】§6.3 |
 | `retry_policy` | `jsonb` | 可空 | — | 重试策略；**必须考虑工具幂等性** | 【基线】§5.6 行 755 |
-| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 【已裁决】ADR-0017 七 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `published_at` | `timestamptz` | 可空 | — | | 【推导】 |
 
 - **唯一约束**：`(tool_definition_id, revision_no)`
-- **外键**：`tool_definition_id` → `app.tool_definition.id`
+- **外键**：`tool_definition_id` → `app.tool_definition.id`；`created_by` → `iam.user.id`
 - **索引**：`(tool_definition_id, revision_no DESC)`
 
 ---
@@ -1128,17 +1211,17 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `user_id` | `uuid` | 可空 | — | → `iam.user.id` | 【推导】§5.4 |
 | `role_id` | `uuid` | 可空 | — | → `iam.role.id` | 【推导】§5.4 |
 | `department_id` | `varchar(128)` | 可空 | — | 外部组织架构部门编码（ADR-0016 一） | 【推导】§5.4 |
-| `permission_level` | `text` | NOT NULL | — | `USE` / `APPROVE` / `ADMIN` | 【推导】待裁决 |
-| `enabled` | `boolean` | NOT NULL | `true` | **租户 / 主体级**启用开关 | 【推导】§5.4 第二层 |
+| `permission_level` | `text` | NOT NULL | — | `USE` / `APPROVE` / `ADMIN` | 【已裁决】ADR-0017 七 |
+| `enabled` | `boolean` | NOT NULL | `true` | **租户 / 主体级**启用开关 | 【已裁决】ADR-0017 A5 |
 | `conditions` | `jsonb` | 可空 | — | 条件化授权（如参数阈值） | 【推导】§6.2 |
-| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】见 §2.7 模式五 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **约束**：`CHECK` —— `user_id` / `role_id` / `department_id` **三选一且恰有一项非空**（见 §2.7 模式二）
 - **唯一约束**：**部分唯一索引**（见 §2.7 模式二）
-- **外键**：`tenant_id` → `iam.tenant.id`；`tool_definition_id` → `app.tool_definition.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`tool_definition_id` → `app.tool_definition.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, tool_definition_id)`、`(user_id)`、`(role_id)`、`(department_id)`
 
 ---
@@ -1157,17 +1240,18 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `name` | `varchar(128)` | NOT NULL | — | Skill 名称 | 【推导】 |
 | `description` | `text` | 可空 | — | Progressive Disclosure 的分层加载描述（基线 §7.2 行 864–892） | 【基线】§7.2 |
 | `definition` | `jsonb` | 可空 | — | 工作流定义（步骤、工具绑定） | 【推导】§7 |
-| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'DRAFT'` | `DRAFT` / `ACTIVE` / `DISABLED` | 【推导】取值延后至 Phase 4 确认（不落 Phase 0.2B DDL） |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(tenant_id, code)`
+- **外键**：`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, status)`
 
-**已裁决 · ADR-0017 六**：本表**本轮只定结构，不落 DDL** —— Phase 0.2B 的 `init_db.sql` 不创建该表，待 Phase 4 业务 Tool 系统与 Skill 体系一并落地时再创建。
+**已裁决 · ADR-0017 六**：本表**本轮只定结构，不落 DDL** —— Phase 0.2B 的 `init_db.sql` 不创建该表，待 **Phase 4** 业务 Tool 系统与 Skill 体系一并落地时，再通过版本化 SQL 脚本增量补建（不改 `init_db.sql`）。
 
-**后果**：表结构定义 42 张，落库表 **41 张**。`init_db.sql` 需显式注释说明该表的有意缺省。
+**后果**：表结构定义 **42 张**，Phase 0.2B 初始 DDL 落库 **41 张**。`init_db.sql` 需显式注释说明该表是**有意缺省**，而非遗漏（见 §9.1）。
 
 **红线提醒**：Skill **不拥有独立权限**（`CLAUDE.md` §6.3「不允许 Skill 拥有独立权限」）—— 本表无任何权限列，Skill 的工具使用仍走 `app.tool_permission`。
 
@@ -1185,15 +1269,15 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `name` | `varchar(128)` | NOT NULL | — | 知识库名称 | 【推导】 |
 | `description` | `text` | 可空 | — | | 【推导】 |
 | `embedding_model_config_id` | `uuid` | 可空 | — | → `app.model_config.id`；Embedding 模型（基线 §10.1 用 Ollama + Qwen3-Embedding） | 【基线】§10.1 行 1137 |
-| `chunk_size` | `int` | 可空 | — | 切片大小；**默认值待 RAG 阶段评估确定** | 【推导】§10.2 |
-| `chunk_overlap` | `int` | 可空 | — | 切片重叠 | 【推导】§10.2 |
-| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `chunk_size` | `int` | 可空 | — | 切片大小；**默认值待 RAG 阶段评估确定** | 【推导】§10.2（延后至 Phase 5，见 A9） |
+| `chunk_overlap` | `int` | 可空 | — | 切片重叠 | 【推导】§10.2（延后至 Phase 5，见 A9） |
+| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】见 §2.7 模式五 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(tenant_id, code)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`embedding_model_config_id` → `app.model_config.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`embedding_model_config_id` → `app.model_config.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, status)`
 
 ---
@@ -1210,17 +1294,17 @@ knowledge.document_access.document_id     → knowledge.document.id
 | `user_id` | `uuid` | 可空 | — | → `iam.user.id` | 【推导】§10.5 |
 | `role_id` | `uuid` | 可空 | — | → `iam.role.id` | 【推导】§10.5 |
 | `department_id` | `varchar(128)` | 可空 | — | 外部组织架构部门编码（ADR-0016 一） | 【推导】§10.5 |
-| `access_level` | `text` | NOT NULL | — | `READ` / `WRITE` / `ADMIN` | 【推导】待裁决 |
+| `access_level` | `text` | NOT NULL | — | `READ` / `WRITE` / `ADMIN` | 【已裁决】ADR-0017 七 |
 | `enabled` | `boolean` | NOT NULL | `true` | | 【推导】 |
 | `conditions` | `jsonb` | 可空 | — | 条件化访问策略 | 【推导】 |
-| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | `'ACTIVE'` | `ACTIVE` / `DISABLED` | 【推导】见 §2.7 模式五 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **约束**：`CHECK` —— `user_id` / `role_id` / `department_id` 三选一且恰有一项非空（见 §2.7 模式二）
 - **唯一约束**：**部分唯一索引**（见 §2.7 模式二）
-- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, knowledge_base_id)`、`(user_id)`、`(role_id)`、`(department_id)`
 
 **说明**：基线 §10.5 行 1268 的过滤依据还含 `document_access_policy` —— 那是 `knowledge.document_access` 表（`knowledge` Schema）的职责，与本表的**知识库级**授权是两个层级。**文档级**权限复核在检索完成后执行（基线 §10.5 行 1272「检索完成后仍然需要执行权限复核」）。
@@ -1235,7 +1319,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 |---|---|---|---|---|
 | **A1** | `skill_definition` 是否在 0.2B 落 DDL | `app.skill_definition` | **不落 DDL** —— 基线标注「后续」、`CLAUDE.md` §7 只定义接口；结构已定，Phase 4 补建 | **已裁决** |
 | **A2** | `prompt_template.language` 的 NULL 载体 | `app.prompt_template` | **空串 `''`**（`NOT NULL DEFAULT ''`），不用 `NULL`；不依赖 PG 15+ | **已裁决** |
-| A3 | `status` 取值（4 张表） | `agent_config` / `config_revision` / `tool_revision` / 等 | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 已裁决 |
+| A3 | `status` 取值（版本化类表） | `agent_config` / `config_revision` / `tool_revision` | `DRAFT` / `PUBLISHED` / `ARCHIVED` | 已裁决 |
 | A4 | 授权级别取值 | `tool_permission` / `knowledge_permission` | `USE`/`APPROVE`/`ADMIN` 与 `READ`/`WRITE`/`ADMIN` | 已裁决 |
 | A5 | 两级启用开关划分 | `tool_definition` / `tool_permission` | 平台级（Registry 注册）vs 租户 / 主体级（授权） | 已裁决 |
 | A6 | `agent_config.scope` 与 `tenant_id IS NULL` 是否冗余 | `app.agent_config` | 保留 —— 显式表达作用域，避免依赖「NULL 即全局」的隐式约定 | 已裁决 |
@@ -1244,9 +1328,11 @@ knowledge.document_access.document_id     → knowledge.document.id
 | A9 | `knowledge_base` 切片参数默认值 | `app.knowledge_base` | 基线 §10.4 只给检索参数，未给切片参数 | **延后至 Phase 5** |
 | A10 | `content_hash` 是否需要 | `config_revision` / `tool_revision` | **保留** —— 用于快照一致性校验 | 已裁决 |
 
+**表外说明**：目录类表（`model_provider` / `model_config` / `prompt_template` / `tool_permission` / `knowledge_permission` / `knowledge_base`）的 `status` 取值，ADR-0015 ~ ADR-0019 **未逐列规定**，本设计按 §2.7 模式五 **推导**（非 ADR 决策），并列入 §9.4 遗留开放事项。
+
 ### 2.7 跨表设计模式
 
-以下 4 个模式在多张表重复出现，统一约定，避免逐表重复设计。
+以下 5 个模式在多张表重复出现，统一约定，避免逐表重复设计。
 
 #### 模式一 · NULL 语义与部分唯一索引
 
@@ -1307,6 +1393,21 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 
 约定：三列统一命名为 `credential_ref`，类型 `varchar(255)`，存**引用字符串**而非凭据本身，由 Credential Resolver（基线 §15.6）解析。**禁止**写入明文 API Key（基线 §12.2 行 1412、`CLAUDE.md` §4 红线 11）。
 
+#### 模式五 · 状态位取值一致性
+
+**适用**：`app.model_provider` / `app.model_config` / `app.prompt_template` / `app.tool_permission` / `app.knowledge_permission` / `app.knowledge_base` 的 `status`。
+
+**约定**：
+
+| 类别 | 表 | `status` 取值 |
+|---|---|---|
+| 目录 / 授权类 | 上述 6 张表 | `ACTIVE` / `DISABLED` |
+| 版本化 / 工作流类 | `app.agent_config` / `app.config_revision` / `app.tool_revision` | `DRAFT` / `PUBLISHED` / `ARCHIVED`（【已裁决】ADR-0017 七） |
+
+**依据说明**：ADR-0015 ~ ADR-0019 **未逐列规定** `app` 侧目录类表的 `status` 取值。本模式按 ADR-0016 六 已裁决的 `iam` 侧同类状态位约定**推导**得出，属【推导】而非正式 ADR 决策 —— DDL 中据此写 `CHECK` 约束**不改变**该推导属性。
+
+**例外**：`app.skill_definition.status` 取 `DRAFT` / `ACTIVE` / `DISABLED`，与上述两套均不同；该表不落 Phase 0.2B DDL，取值**延后至 Phase 4** 确认（见 §9.4）。
+
 ### 2.8 `approval` Schema
 
 覆盖基线 §13.5 的 4 张表。审批必须**独立于 Redis 和单次 Graph 内存状态**，持久化到 PostgreSQL（基线 §6.1 行 798）。
@@ -1333,7 +1434,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `tool_definition_id` | `uuid` | 可空 | — | → `app.tool_definition.id`；被审批的工具 | 【推导】 |
 | `risk_level` | `text` | NOT NULL | — | `LOW` / `MEDIUM` / `HIGH` / `CRITICAL` | 【基线】§6.2 行 802–807 |
 | `request_content` | `jsonb` | NOT NULL | — | 待审批的调用参数快照 | 【推导】§5.3 |
-| `parameter_hash` | `varchar(64)` | NOT NULL | — | **参数指纹**；参数变更后必须重新审批（基线 §6.4 行 848） | 【基线】§6.4 行 848 |
+| `parameter_hash` | `varchar(64)` | NOT NULL | — | **参数指纹**；参数变更后必须重新审批（基线 §6.4 行 848）；计算范围 = **规范化后的调用参数**，不含凭据与超时等非业务字段 | 【基线】§6.4 行 848 + 【已裁决】ADR-0018 P7 |
 | `status` | `text` | NOT NULL | `'PENDING'` | `PENDING` / `APPROVED` / `REJECTED` / `TIMEOUT` / `CANCELLED` | 【基线】§6.4 行 851 |
 | `requested_by` | `uuid` | 可空 | — | 发起者 → `iam.user.id`；系统发起时为空 | 【推导】 |
 | `decided_by` | `uuid` | 可空 | — | 审批人 → `iam.user.id`；服务端认证注入 | 【基线】§6.4 行 846 |
@@ -1344,7 +1445,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：**无** —— 同一 Tool Call 在参数变更后须**重新审批**（基线 §6.4 行 848），故 `(tool_call_id)` 不能唯一
-- **外键**：`tenant_id` → `iam.tenant.id`；`task_id` → `runtime.agent_task.id`；`run_id` → `runtime.agent_run.id`；`tool_call_id` → `runtime.tool_execution.id`；`tool_definition_id` → `app.tool_definition.id`；`decided_by` → `iam.user.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`task_id` → `runtime.agent_task.id`；`run_id` → `runtime.agent_run.id`；`tool_call_id` → `runtime.tool_execution.id`；`tool_definition_id` → `app.tool_definition.id`；`requested_by` → `iam.user.id`；`decided_by` → `iam.user.id`
 - **索引**：
   - `(status, expires_at)` —— 有效期超时扫描（基线 §6.4 行 847）
   - `(task_id)`、`(run_id)`、`(tool_call_id)` —— 按执行上下文回查
@@ -1391,20 +1492,20 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `tool_type` | `text` | 可空 | — | 适用工具类别 | 【推导】§5.5 |
 | `approval_role_id` | `uuid` | 可空 | — | → `iam.role.id`；审批角色 | 【基线】§5.5 行 168 |
 | `approval_user_id` | `uuid` | 可空 | — | → `iam.user.id`；指定审批用户 | 【基线】§5.5 行 168 |
-| `approver_count` | `int` | NOT NULL | `1` | 需通过的审批人数 | 【推导】待裁决 |
+| `approver_count` | `int` | NOT NULL | `1` | 需通过的审批人数；第一阶段**不做多级会签** | 【已裁决】ADR-0018 P2 |
 | `validity_hours` | `int` | NOT NULL | `24` | **审批有效期（小时）** —— 默认 24 且可配置（ADR-0008） | 【基线】§5.5 行 169 |
-| `timeout_action` | `text` | NOT NULL | `'REJECT'` | 超时动作：`REJECT` / `CANCEL` | 【推导】待裁决 |
-| `priority` | `int` | NOT NULL | `0` | 多策略匹配时的优先级，数值大者优先 | 【推导】待裁决 |
+| `timeout_action` | `text` | NOT NULL | `'REJECT'` | 超时动作：`REJECT` / `CANCEL`（**不含 `AUTO_APPROVE`**） | 【已裁决】ADR-0018 P4 |
+| `priority` | `int` | NOT NULL | `0` | 多策略匹配时的优先级，数值大者优先 | 【已裁决】ADR-0018 P3 |
 | `enabled` | `boolean` | NOT NULL | `true` | | 【推导】 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(tenant_id, name)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`approval_role_id` → `iam.role.id`；`approval_user_id` → `iam.user.id`；`tool_definition_id` → `app.tool_definition.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`approval_role_id` → `iam.role.id`；`approval_user_id` → `iam.user.id`；`tool_definition_id` → `app.tool_definition.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, enabled, risk_level)` —— 策略匹配是审批判定的热路径
 
-**策略匹配规则【推导】**：多条策略命中时按 `priority` 降序取第一条。该规则基线未定义，需裁决（见 P3）。
+**策略匹配规则【已裁决 · ADR-0018 P3】**：多条策略命中时按 `priority` 降序取第一条。（该规则基线未定义，由 ADR-0018 P3 裁决。）
 
 **`timeout_action` 取值**：**不含 `AUTO_APPROVE`** —— 超时自动通过等于绕过审批，与基线 §6.2 行 807「CRITICAL：强制审批及业务系统最终授权」冲突。
 
@@ -1421,7 +1522,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `approval_request_id` | `uuid` | NOT NULL | — | → `approval.approval_request.id` | 【推导】 |
 | `task_id` | `uuid` | NOT NULL | — | → `runtime.agent_task.id`；便于 SSE 按 Task 过滤 | 【推导】§11.3 |
 | `run_id` | `uuid` | 可空 | — | → `runtime.agent_run.id` | 【推导】 |
-| `seq` | `int` | NOT NULL | — | 审批流内单调递增 | 【推导】待裁决 |
+| `seq` | `int` | NOT NULL | — | **审批请求内**单调递增 | 【已裁决】ADR-0018 P5 |
 | `event_type` | `text` | NOT NULL | — | `APPROVAL_REQUESTED` / `APPROVAL_APPROVED` / `APPROVAL_REJECTED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | 【推导】 |
 | `payload` | `jsonb` | 可空 | — | 事件载荷 | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
@@ -1503,16 +1604,18 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `mime_type` | `varchar(128)` | 可空 | — | | 【推导】 |
 | `file_size` | `bigint` | 可空 | — | | 【推导】 |
 | `parser_version` | `varchar(64)` | 可空 | — | MinerU 版本（基线 §10.1 行 1134） | 【基线】§10.1 |
-| `parsed_content` | `text` | 可空 | — | 解析后正文 | 【推导】待裁决 |
+| `parsed_object_key` | `varchar(512)` | 可空 | — | 解析产物在对象存储中的键；**PostgreSQL 不存解析正文** | 【已裁决】ADR-0018 K1 |
 | `chunk_count` | `int` | 可空 | — | 切片数 | 【推导】 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
 - **唯一约束**：`(document_id, version_no)`
-- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`；`created_by` → `iam.user.id`
 - **索引**：`(document_id, version_no DESC)`
 
-**待裁决 K1**：`parsed_content` 是否存库。解析后正文可能很大（数十 MB 级文档）—— 建议**不存库**，只存对象存储中的解析产物路径，正文在切片时流式读取。本列可删，或改为 `parsed_object_key`。
+**已裁决 · ADR-0018 K1**：解析后的正文**不落 PostgreSQL**（可能达数十 MB 量级），改由 `parsed_object_key` 指向对象存储中的解析产物，Pipeline 在切片阶段**流式读取**。本表**无** `parsed_content` 列。
+
+**对比**：切片正文 `knowledge.document_chunk.content` **存库**（【已裁决】ADR-0018 K5）—— 单切片体量可控，且引用溯源与原文回显需要它。
 
 ---
 
@@ -1527,10 +1630,10 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `document_id` | `uuid` | NOT NULL | — | → `knowledge.document.id` | 【推导】 |
 | `document_version_id` | `uuid` | NOT NULL | — | → `knowledge.document_version.id` | 【推导】 |
 | `chunk_index` | `int` | NOT NULL | — | 版本内切片序号 | 【推导】 |
-| `content` | `text` | NOT NULL | — | 切片正文（**不进向量库**，供引用溯源与原文回显） | 【推导】 |
+| `content` | `text` | NOT NULL | — | 切片正文（**不进向量库**，供引用溯源与原文回显） | 【已裁决】ADR-0018 K5 |
 | `token_count` | `int` | 可空 | — | Token 数，供 Token Estimator 使用 | 【基线】§4.2 |
 | `metadata` | `jsonb` | 可空 | — | 页码、标题层级等元数据 | 【推导】 |
-| `vector_id` | `varchar(255)` | NOT NULL | — | **Milvus 中的向量主键** —— 向量本体不在 PG | 【基线】§13.6 行 1518 |
+| `vector_id` | `varchar(255)` | NOT NULL | — | **Milvus 中的向量主键** —— 向量本体不在 PG；由本平台生成并作为 Milvus 主键写入 | 【基线】§13.6 行 1518 + 【已裁决】ADR-0018 K6 |
 | `embedding_model` | `varchar(128)` | 可空 | — | Embedding 模型标识（基线 §10.1 用 Ollama + Qwen3-Embedding） | 【基线】§10.1 行 1137 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
@@ -1552,12 +1655,12 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `tenant_id` | `uuid` | NOT NULL | — | → `iam.tenant.id` | 【已裁决】ADR-0015 二 |
 | `document_id` | `uuid` | NOT NULL | — | → `knowledge.document.id` | 【推导】 |
 | `document_version_id` | `uuid` | NOT NULL | — | → `knowledge.document_version.id` | 【推导】 |
-| `task_type` | `text` | NOT NULL | — | `PARSE` / `CHUNK` / `EMBED` / `INDEX` / `DELETE` | 【推导】§10.2 |
-| `status` | `text` | NOT NULL | `'QUEUED'` | `QUEUED` / `RUNNING` / `SUCCEEDED` / `FAILED` | 【推导】待裁决 |
+| `task_type` | `text` | NOT NULL | — | `PARSE` / `CHUNK` / `EMBED` / `INDEX` / `DELETE` | 【已裁决】ADR-0018 K3 |
+| `status` | `text` | NOT NULL | `'QUEUED'` | `QUEUED` / `RUNNING` / `SUCCEEDED` / `FAILED` | 【已裁决】ADR-0018 K2 |
 | `attempt` | `int` | NOT NULL | `1` | 重试次数，递增 | 【基线】§10.3 行 1195 |
 | `error_message` | `text` | 可空 | — | 失败原因 | 【推导】 |
 | `started_at` | `timestamptz` | 可空 | — | | 【推导】 |
-| `finished_at` | `timestamptz` 可空 | — | | 【推导】 |
+| `finished_at` | `timestamptz` | 可空 | — | | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
@@ -1576,7 +1679,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `tenant_id` | `uuid` | NOT NULL | — | → `iam.tenant.id` | 【已裁决】ADR-0015 二 |
 | `knowledge_base_id` | `uuid` | NOT NULL | — | → `app.knowledge_base.id` | 【推导】 |
 | `run_type` | `text` | NOT NULL | — | `FULL` / `INCREMENTAL` | 【基线】§10.3 行 1196「增量索引」 |
-| `status` | `text` | NOT NULL | — | `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED` | 【推导】待裁决 |
+| `status` | `text` | NOT NULL | — | `QUEUED` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED` | 【已裁决】ADR-0018 K2（`index_task` 四态，Pipeline 另加 `CANCELLED`） |
 | `stats` | `jsonb` | 可空 | — | 文档数、切片数、Embedding 数、耗时 | 【推导】 |
 | `error_message` | `text` | 可空 | — | | 【推导】 |
 | `started_at` | `timestamptz` | NOT NULL | `now()` | | 【推导】 |
@@ -1584,7 +1687,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
 
-- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`knowledge_base_id` → `app.knowledge_base.id`；`created_by` → `iam.user.id`
 - **索引**：`(knowledge_base_id, created_at DESC)` —— 库内 Pipeline 历史
 
 ---
@@ -1619,7 +1722,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `user_id` | `uuid` | 可空 | — | → `iam.user.id` | 【推导】§10.5 行 1263 |
 | `role_id` | `uuid` | 可空 | — | → `iam.role.id` | 【推导】§10.5 行 1264 |
 | `department_id` | `varchar(128)` | 可空 | — | 外部组织架构部门编码（ADR-0016 一） | 【推导】§10.5 行 1265 |
-| `access_level` | `text` | NOT NULL | — | `READ` / `WRITE` / `ADMIN` | 【推导】待裁决 |
+| `access_level` | `text` | NOT NULL | — | `READ` / `WRITE` / `ADMIN`，与 `app.knowledge_permission` 对齐 | 【已裁决】ADR-0018 K4 |
 | `enabled` | `boolean` | NOT NULL | `true` | | 【推导】 |
 | `created_by` | `uuid` | 可空 | — | → `iam.user.id` | 【已裁决】ADR-0015 默认项 1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 默认项 1 |
@@ -1627,7 +1730,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 
 - **约束**：`CHECK` —— `user_id` / `role_id` / `department_id` 三选一且恰有一项非空（§2.7 模式二）
 - **唯一约束**：部分唯一索引，按主体类型分别建立
-- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`
+- **外键**：`tenant_id` → `iam.tenant.id`；`document_id` → `knowledge.document.id`；`user_id` → `iam.user.id`；`role_id` → `iam.role.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, document_id)`、`(user_id)`、`(role_id)`、`(department_id)`
 
 **权限复核时机**：基线 §10.5 行 1272 明确「检索完成后仍然需要执行权限复核」—— 本表在**检索后复核**阶段生效，与 `app.knowledge_permission`（库级授权）构成两个层级。
@@ -1673,7 +1776,7 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | PostgreSQL RLS 多租户强化 | 基线「后续」 | 基线 §13.8 行 1549；`CLAUDE.md` §6.2 |
 | `knowledge` Schema 字段细化 | Phase 5 | 基线 §十九 行 2026 |
 | 审批相关字段深化 | Phase 4 / 6 | `CLAUDE.md` §5.5 |
-| `app.skill_definition` 实现 | 后续 | 基线 §13.3 行 1461 标注「后续」；`CLAUDE.md` §7 |
+| `app.skill_definition` 落 DDL | **Phase 4** | 【已裁决】ADR-0017 六；基线 §13.3 行 1461 标注「后续」；`CLAUDE.md` §7 |
 | Checkpointer 测试隔离方式 | Phase 0.2B | `enterprise-backend-testing` SKILL 第 335 行 |
 
 ## 附录 B · 表清单核对
@@ -1688,3 +1791,5 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | `approval` | 4 | `approval_request`、`approval_record`、`approval_policy`、`approval_event` |
 | `knowledge` | 7 | `document`、`document_version`、`document_chunk`、`index_task`、`knowledge_pipeline_run`、`document_tag`、`document_access` |
 | **合计** | **42** | |
+
+**初始 DDL 覆盖**：Phase 0.2B 的 `init_db.sql` 创建上述 42 张表中的 **41 张**；`app.skill_definition` 按 ADR-0017 六 延后至 **Phase 4**，届时通过版本化 SQL 脚本增量补建（见 §9.1）。
