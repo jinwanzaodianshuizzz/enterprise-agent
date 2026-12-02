@@ -94,15 +94,15 @@ class RowFactory:
 
         for unique in catalog.list_unique_constraints(self.conn):
             info = table_info(unique.table)
-            for column in unique.columns:
-                if column in info.columns:
-                    info.columns[column].is_unique_member = True
+            for unique_column in unique.columns:
+                if unique_column in info.columns:
+                    info.columns[unique_column].is_unique_member = True
 
         for unique in catalog.list_partial_unique_indexes(self.conn):
             info = table_info(unique.table)
-            for column in unique.columns:
-                if column in info.columns:
-                    info.columns[column].is_unique_member = True
+            for unique_column in unique.columns:
+                if unique_column in info.columns:
+                    info.columns[unique_column].is_unique_member = True
 
         for check in catalog.list_checks(self.conn):
             kind, columns, values = catalog.parse_check(check.definition)
@@ -194,19 +194,19 @@ class RowFactory:
             values[column] = parent[fk.parent_column]
 
         # 2) 其余列
-        for name, column in info.columns.items():
+        for name, column_info in info.columns.items():
             if name in values or name in overrides:
                 continue
             if name in null_columns:
                 continue
-            if column.enum_values:
-                values[name] = column.enum_values[0]
+            if column_info.enum_values:
+                values[name] = column_info.enum_values[0]
             elif (
                 name in require_not_null
-                or (not column.nullable and not column.has_default)
-                or (column.is_unique_member and fill_unique_columns)
+                or (not column_info.nullable and not column_info.has_default)
+                or (column_info.is_unique_member and fill_unique_columns)
             ):
-                values[name] = self._random_value(column.type_text)
+                values[name] = self._random_value(column_info.type_text)
 
         values.update(overrides)
         return values
@@ -234,13 +234,15 @@ class RowFactory:
                 raise
             values[column] = parent[fk.parent_column]
 
-        for name, column in info.columns.items():
+        for name, column_info in info.columns.items():
             if name in values:
                 continue
-            if column.enum_values:
-                values[name] = column.enum_values[0]
-            elif (not column.nullable and not column.has_default) or column.is_unique_member:
-                values[name] = self._random_value(column.type_text)
+            if column_info.enum_values:
+                values[name] = column_info.enum_values[0]
+            elif (
+                not column_info.nullable and not column_info.has_default
+            ) or column_info.is_unique_member:
+                values[name] = self._random_value(column_info.type_text)
 
         return self.insert(table, values)
 

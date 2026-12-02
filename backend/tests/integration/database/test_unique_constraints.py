@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 import psycopg
 import pytest
@@ -26,7 +27,7 @@ from . import catalog
 from .design_spec import UniqueSpec, load_design_spec
 from .row_factory import RowFactory
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 CREATED_TABLES = set(SPEC.created_tables)
@@ -51,8 +52,8 @@ def _unique_id(spec: UniqueSpec) -> str:
 class PredicatePlan:
     """部分唯一索引谓词的「满足 / 不满足」两套写法。"""
 
-    satisfy: dict[str, object]
-    escape: dict[str, object]
+    satisfy: dict[str, Any]
+    escape: dict[str, Any]
     predicate_columns: tuple[str, ...]
 
 
@@ -70,8 +71,8 @@ def build_predicate_plan(factory: RowFactory, table: str, predicate: str) -> Pre
 
     if match := re.fullmatch(r"(\w+) IS NOT NULL", predicate):
         column = match.group(1)
-        satisfy: dict[str, object] = {"require_not_null": {column}}
-        escape: dict[str, object] = {"null_columns": {column}}
+        satisfy: dict[str, Any] = {"require_not_null": {column}}
+        escape: dict[str, Any] = {"null_columns": {column}}
     elif match := re.fullmatch(r"(\w+) IS NULL", predicate):
         column = match.group(1)
         satisfy = {"null_columns": {column}}
@@ -161,8 +162,8 @@ def test_普通唯一约束允许不同取值(
 
 
 def _merge_kwargs(
-    plan_kwargs: dict[str, object], overrides: dict[str, object]
-) -> dict[str, object]:
+    plan_kwargs: dict[str, Any], overrides: dict[str, Any]
+) -> dict[str, Any]:
     """把谓词方案与列覆盖合并成一份 make_row 参数（避免重复的关键字）。"""
     merged = dict(plan_kwargs)
     merged_overrides = dict(merged.pop("overrides", {}) or {})

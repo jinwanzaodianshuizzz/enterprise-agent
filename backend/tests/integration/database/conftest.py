@@ -14,12 +14,16 @@
 * 管理库连接默认**只允许指向本机**实例；指向远端必须显式设置
   ``EA_TEST_ALLOW_NONLOCAL_ADMIN=1``；
 * 只有本机实例才允许执行破坏性脚本（``dev_reset_db.sql``）；
-* 删除临时库前校验库名前缀 ``ea_test_``。
+* 删除临时库前校验库名前缀 ``ea_test_`` **且**该库是本次会话自己创建的。
+
+护栏的判定逻辑集中在 :mod:`tests.integration.database.safety`（纯函数，可单测），
+本文件只负责把判定结果翻译成 pytest 的失败。
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 import uuid
 from collections.abc import Callable, Iterator
@@ -35,6 +39,12 @@ from ... import settings
 from .design_spec import DesignSpec, load_design_spec
 from .paths import BUSINESS_SCHEMAS, INIT_SQL, REPO_ROOT
 from .row_factory import RowFactory
+from .safety import (
+    SafetyViolationError,
+    check_admin_target,
+    check_database_name,
+    check_destructive_allowed,
+)
 
 #: 测试用 PostgreSQL 的「管理库」连接串（用于 CREATE/DROP DATABASE）。
 #: 默认指向 deploy/compose/compose.test.yaml 起的独立实例；
@@ -52,6 +62,9 @@ FAILED_TESTS: set[str] = set()
 
 #: 因失败而被保留下来、未自动删除的临时库。
 RETAINED_DATABASES: list[str] = []
+
+#: 本次会话**实际创建过**的临时库名 —— 删除前的第二道白名单。
+CREATED_DATABASES: set[str] = set()
 
 
 # --------------------------------------------------------------------------------------
@@ -113,32 +126,49 @@ def _redacted_url() -> str:
 def admin_target_guard() -> None:
     """确保管理库连接指向的是**测试实例**，不是开发库 / 生产库。
 
-    默认只允许本机地址（127.0.0.1 / localhost / ::1）。
+    默认只允许本机地址（127.0.0.1 / localhost / ::1），且目标必须是
+    PostgreSQL 管理库（``postgres`` / ``template1``）。
     指向远端实例必须显式设置 ``EA_TEST_ALLOW_NONLOCAL_ADMIN=1`` ——
     误配环境变量时，本套件会建库、删库，并在受保护库上尝试执行破坏性脚本。
+
+    判定逻辑见 :func:`tests.integration.database.safety.check_admin_target`。
     """
-    host = urlparse(ADMIN_DATABASE_URL).hostname or ""
-    if host in settings.LOCAL_HOSTS:
-        return
-    if not settings.ALLOW_NONLOCAL_ADMIN:
+    if settings.REQUIRE_EXPLICIT_ADMIN_URL and not os.environ.get(
+        "EA_TEST_ADMIN_DATABASE_URL"
+    ):
         pytest.fail(
-            f"管理库连接指向非本机地址 {host!r}，已拒绝执行。\n"
-            "本套件会建库、删库并执行破坏性脚本，绝不能作用在开发库 / 生产库上。\n"
-            "若确认目标就是隔离的测试实例，请设置 EA_TEST_ALLOW_NONLOCAL_ADMIN=1 后重跑。"
+            "已启用 EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL=1，但未设置 "
+            "EA_TEST_ADMIN_DATABASE_URL。\n"
+            "测试库地址必须显式指定，不允许依赖默认值。请设置后重跑。"
         )
+
+    try:
+        check_admin_target(
+            ADMIN_DATABASE_URL,
+            allow_nonlocal=settings.ALLOW_NONLOCAL_ADMIN,
+        )
+    except SafetyViolationError as exc:
+        pytest.fail(str(exc))
 
 
 @pytest.fixture(scope="session")
-def destructive_allowed() -> bool:
+def destructive_allowed() -> None:
     """本实例是否允许执行破坏性脚本（``dev_reset_db.sql``）。
 
     本机实例默认允许 —— 它是 compose 起的独立测试实例，数据在 tmpfs 上。
     远端实例必须额外显式设置 ``EA_TEST_ALLOW_DESTRUCTIVE=1``。
+
+    :raises SafetyViolationError: 远端实例且未授权。
     """
-    host = urlparse(ADMIN_DATABASE_URL).hostname or ""
-    if host in settings.LOCAL_HOSTS:
-        return True
-    return settings.ALLOW_DESTRUCTIVE
+    target = check_admin_target(
+        ADMIN_DATABASE_URL,
+        allow_nonlocal=settings.ALLOW_NONLOCAL_ADMIN,
+    )
+    check_destructive_allowed(
+        target,
+        allow_nonlocal_admin=settings.ALLOW_NONLOCAL_ADMIN,
+        allow_destructive=settings.ALLOW_DESTRUCTIVE,
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -206,20 +236,40 @@ def run_psql(
 
 
 def _url_for_database(database_url: str, database: str) -> str:
-    info = conninfo_to_dict(database_url)
+    """把管理库连接串的库名换成目标库名。
+
+    ``conninfo_to_dict`` 的取值类型是 ``str | int | None``，
+    而 ``make_conninfo`` 只接受字符串 —— 这里统一转成字符串。
+    """
+    info = {key: str(value) for key, value in conninfo_to_dict(database_url).items()}
     info["dbname"] = database
     return make_conninfo(**info)
 
 
+def _create_database(admin_connection: psycopg.Connection, name: str) -> None:
+    """建库，并把库名登记进本次会话的白名单。"""
+    admin_connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    CREATED_DATABASES.add(name)
+
+
 def _drop_database(admin_connection: psycopg.Connection, name: str) -> None:
-    """删除临时库 —— 只允许删除本套件自己建的、带固定前缀的库。"""
-    assert name.startswith(DATABASE_PREFIX), f"拒绝删除非测试库：{name}"
+    """删除临时库 —— 只允许删除本套件自己建的、带固定前缀的库。
+
+    两道校验（见 :func:`safety.check_database_name`）：
+
+    1. 名字带固定前缀 —— 挡掉一切非测试库；
+    2. 名字在本次会话创建集合里 —— 挡掉「前缀碰巧对上但不是我建的」。
+
+    删除是**幂等**的：库已不存在时不算失败。
+    """
+    check_database_name(name, prefix=DATABASE_PREFIX, known=CREATED_DATABASES)
     admin_connection.execute(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
         "WHERE datname = %s AND pid <> pg_backend_pid()",
         (name,),
     )
     admin_connection.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
+    CREATED_DATABASES.discard(name)
 
 
 @pytest.fixture(scope="session")
@@ -239,12 +289,13 @@ def create_database(
     """用例级临时库工厂：产出 (库名, 连接串)，用例结束自动销毁。
 
     用例失败时保留该库（连同数据），交由 ``pytest_sessionfinish`` 打印清理方式。
+    保留现场是**有意为之**（SKILL §6.1 / §11.2）：现场是排查缺陷的唯一证据。
     """
     created: list[str] = []
 
     def factory() -> tuple[str, str]:
         name = f"{DATABASE_PREFIX}{uuid.uuid4().hex[:12]}"
-        admin_connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        _create_database(admin_connection, name)
         created.append(name)
         return name, _url_for_database(ADMIN_DATABASE_URL, name)
 
@@ -269,7 +320,7 @@ def test_database(
     都被真实验证一遍，而不是只测一次。
     """
     name = f"{DATABASE_PREFIX}{uuid.uuid4().hex[:12]}"
-    admin_connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    _create_database(admin_connection, name)
     url = _url_for_database(ADMIN_DATABASE_URL, name)
     try:
         result = run_psql(url, INIT_SQL, psql=psql_binary)

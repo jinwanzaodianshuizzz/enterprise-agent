@@ -18,7 +18,7 @@ from . import catalog
 from .design_spec import load_design_spec, normalize_catalog_default
 from .paths import BUSINESS_SCHEMAS, DEFERRED_TABLES
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 CREATED_TABLES = sorted(SPEC.created_tables)

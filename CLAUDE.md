@@ -394,8 +394,45 @@ cd backend && uv tree --group dev       # 查看依赖组树
 # 本地启动 API（Phase 1 实现应用入口后启用）
 cd backend && uvicorn enterprise_agent.application.api.main:app --reload
 
+# ---- 测试（Phase 0.2B-08B 已落地测试基础设施）----
+
+# 运行全部单元测试（无外部依赖）
+cd backend && uv run pytest tests/unit -q
+
+# 运行全部集成测试（需要先起独立测试实例）
+docker compose -f deploy/compose/compose.test.yaml up -d
+cd backend && uv run pytest tests/integration -q
+
+# 运行数据库集成测试
+cd backend && uv run pytest tests/integration/database -q
+
+# 运行异步测试（按 marker 筛选异步用例；层标记与类别标记两轴正交）
+cd backend && uv run pytest tests/unit -m unit -q
+cd backend && uv run pytest -m "integration and database" -q
+
+# 按层 / 类别筛选（层标记唯一，类别标记可叠加）
+cd backend && uv run pytest -m unit -q           # ② 无依赖阶段
+cd backend && uv run pytest -m integration -q   # ③ 依赖阶段
+cd backend && uv run pytest -m "unit and security" -q
+
+# 覆盖率报告（终端 + XML）
+cd backend && uv run pytest tests/unit --cov=enterprise_agent --cov-report=term-missing
+cd backend && uv run pytest --cov=enterprise_agent --cov-report=xml
+
+# 静态检查（ruff 检查生产 + 测试代码；mypy 同样）
+cd backend && uv run ruff check . && uv run mypy
+
 # 初始化数据库（Phase 0.2B 已落地 SQL 脚本）
 psql -f scripts/init_db.sql
 ```
 
 （后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration），生产依赖目前仅 `uuid6`，其余按模块接入逐个落地。当前 **依赖分组、SQL 脚本与数据库测试设施已落地**；**API 入口与业务代码尚未落地**，各命令的实际可执行状态以仓库落地后的实现为准。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+
+**测试基础设施现状（Phase 0.2B-08B）**
+
+* **Marker 两轴正交**：层标记 `unit` / `integration` / `e2e` / `load`（一个用例有且只有一个）+ 类别标记 `contract` / `security` / `slow` / `database`（可零到多个叠加）。
+* **配置唯一入口**：`backend/tests/settings.py` —— 只读 `EA_TEST_*` 前缀变量，**不读** `DATABASE_URL` 等通用变量。
+* **PostgreSQL 隔离**：会话级独立临时库 + 逐用例事务回滚；失败用例（含 setup 阶段失败）保留现场并输出脱敏清理命令。护栏判定逻辑在 `backend/tests/integration/database/safety.py`（纯函数，有单元测试覆盖）。
+* **异步支持**：pytest-asyncio `strict` 模式 + function 级 event loop 作用域；异步夹具须用 `pytest_asyncio.fixture`。
+* **ASGI 测试能力**：`backend/tests/_support/asgi.py` 提供 `httpx.AsyncClient` + `ASGITransport` 的进程内调用封装；FastAPI 应用落地后只需补 `app` 夹具。
+* **覆盖率**：统计范围限 `src/enterprise_agent`，当前无业务代码故无数据点；**不设阈值**（待有真实基线后再定）。

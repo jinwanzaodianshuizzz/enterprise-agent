@@ -28,7 +28,7 @@ from .conftest import ADMIN_DATABASE_URL, _url_for_database, run_psql
 from .design_spec import load_design_spec
 from .paths import BUSINESS_SCHEMAS, DEV_RESET_SQL, INIT_SQL
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 EXPECTED_TABLE_COUNT = 41
@@ -67,13 +67,13 @@ def test_重置清空业务数据(create_database, psql_binary: str) -> None:
             "INSERT INTO iam.tenant (id, code, name, status) "
             "VALUES (gen_random_uuid(), 'TO_BE_WIPED', '将被清空的租户', 'ACTIVE')"
         )
-        before = connection.execute("SELECT count(*) FROM iam.tenant").fetchone()[0]
+        before = catalog.fetch_scalar(connection, "SELECT count(*) FROM iam.tenant")
     assert before == 1
 
     assert run_psql(url, DEV_RESET_SQL, psql=psql_binary).returncode == 0
 
     with psycopg.connect(url) as connection:
-        after = connection.execute("SELECT count(*) FROM iam.tenant").fetchone()[0]
+        after = catalog.fetch_scalar(connection, "SELECT count(*) FROM iam.tenant")
     assert after == 0, "破坏性重置没有清空既有数据"
 
 
@@ -95,11 +95,12 @@ def test_重置不影响业务schema之外的对象(create_database, psql_binary
     assert run_psql(url, DEV_RESET_SQL, psql=psql_binary).returncode == 0
 
     with psycopg.connect(url) as connection:
-        checkpoint_exists = connection.execute(
+        checkpoint_exists = catalog.fetch_scalar(
+            connection,
             "SELECT count(*) FROM information_schema.tables "
-            "WHERE table_schema = 'checkpoint' AND table_name = 'checkpoints'"
-        ).fetchone()[0]
-        public_rows = connection.execute("SELECT count(*) FROM public.out_of_scope").fetchone()[0]
+            "WHERE table_schema = 'checkpoint' AND table_name = 'checkpoints'",
+        )
+        public_rows = catalog.fetch_scalar(connection, "SELECT count(*) FROM public.out_of_scope")
 
     assert checkpoint_exists == 1, "重置误删了业务 Schema 之外的表"
     assert public_rows == 1, "重置误删了 public Schema 的对象"

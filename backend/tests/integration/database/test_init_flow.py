@@ -26,7 +26,7 @@ from .conftest import run_psql
 from .design_spec import load_design_spec
 from .paths import BUSINESS_SCHEMAS, INIT_SQL, REPO_ROOT, VERSIONED_SQL_DIR
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 EXPECTED_TABLE_COUNT = 41
@@ -88,15 +88,15 @@ def test_初始化不会清空已有数据(create_database, psql_binary: str) ->
             "INSERT INTO iam.tenant (id, code, name, status) "
             "VALUES (gen_random_uuid(), 'KEEP_ME', '保留的租户', 'ACTIVE')"
         )
-        before = connection.execute("SELECT count(*) FROM iam.tenant").fetchone()[0]
+        before = catalog.fetch_scalar(connection, "SELECT count(*) FROM iam.tenant")
 
     assert run_psql(url, INIT_SQL, psql=psql_binary).returncode == 0
 
     with psycopg.connect(url, autocommit=True) as connection:
-        after = connection.execute("SELECT count(*) FROM iam.tenant").fetchone()[0]
-        kept = connection.execute(
-            "SELECT count(*) FROM iam.tenant WHERE code = 'KEEP_ME'"
-        ).fetchone()[0]
+        after = catalog.fetch_scalar(connection, "SELECT count(*) FROM iam.tenant")
+        kept = catalog.fetch_scalar(
+            connection, "SELECT count(*) FROM iam.tenant WHERE code = 'KEEP_ME'"
+        )
     assert after == before == 1
     assert kept == 1
 

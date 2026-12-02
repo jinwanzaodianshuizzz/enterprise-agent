@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import psycopg
 import pytest
 
@@ -20,7 +22,7 @@ from . import catalog
 from .design_spec import CheckSpec, load_design_spec
 from .row_factory import RowFactory
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 CREATED_TABLES = set(SPEC.created_tables)
@@ -42,6 +44,18 @@ def _check_id(check: CheckSpec) -> str:
     return f"{check.table}.{check.column}"
 
 
+def _可空枚举列(check: CheckSpec) -> bool:
+    """该枚举 CHECK 所在列是否可空。
+
+    ``CheckSpec.column`` 与 ``TableSpec.column()`` 的返回都可能是 None ——
+    这里集中做一次判空，避免每个用例各写一遍断言。
+    """
+    if check.column is None:
+        return False
+    column = SPEC.tables[check.table].column(check.column)
+    return column is not None and column.nullable
+
+
 # --------------------------------------------------------------------------------------
 # 结构一致性
 # --------------------------------------------------------------------------------------
@@ -49,7 +63,7 @@ def _check_id(check: CheckSpec) -> str:
 
 def test_check约束集合与设计文档一致(conn: psycopg.Connection) -> None:
     """逐条比对 CHECK 约束：既不缺，也不多。"""
-    actual: set[tuple] = set()
+    actual: set[tuple[Any, ...]] = set()
     for check in catalog.list_checks(conn):
         kind, columns, values = catalog.parse_check(check.definition)
         if kind == "enum":
@@ -59,14 +73,14 @@ def test_check约束集合与设计文档一致(conn: psycopg.Connection) -> Non
         else:
             pytest.fail(f"无法解析的 CHECK 约束：{check.table}.{check.name} → {check.definition}")
 
-    expected: set[tuple] = set()
-    for check in SPEC.checks():
-        if check.table not in CREATED_TABLES:
+    expected: set[tuple[Any, ...]] = set()
+    for spec_check in SPEC.checks():
+        if spec_check.table not in CREATED_TABLES:
             continue
-        if check.kind == "enum":
-            expected.add((check.table, "enum", check.column, check.values))
+        if spec_check.kind == "enum":
+            expected.add((spec_check.table, "enum", spec_check.column, spec_check.values))
         else:
-            expected.add((check.table, "subject", check.columns, ()))
+            expected.add((spec_check.table, "subject", spec_check.columns, ()))
 
     assert actual == expected, (
         f"仅数据库中存在：{sorted(actual - expected)}；"
@@ -89,6 +103,7 @@ def test_枚举check拒绝非法值(
     conn: psycopg.Connection, row_factory: RowFactory, check: CheckSpec
 ) -> None:
     """写入取值集合之外的值 → 数据库必须拒绝（23514 CHECK 违例）。"""
+    assert check.column is not None
     values = row_factory.make_row(check.table, overrides={check.column: INVALID_VALUE})
 
     with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
@@ -106,6 +121,7 @@ def test_枚举check接受合法值(
     conn: psycopg.Connection, row_factory: RowFactory, check: CheckSpec, value: str
 ) -> None:
     """写入取值集合之内的每个值 → 必须写入成功。"""
+    assert check.column is not None
     values = row_factory.make_row(check.table, overrides={check.column: value})
     row = row_factory.insert(check.table, values)
     assert row[check.column] == value
@@ -113,13 +129,14 @@ def test_枚举check接受合法值(
 
 @pytest.mark.parametrize(
     "check",
-    [c for c in ENUM_CHECKS if SPEC.tables[c.table].column(c.column).nullable],
+    [c for c in ENUM_CHECKS if _可空枚举列(c)],
     ids=lambda c: f"{c.table}.{c.column}",
 )
 def test_枚举check允许NULL(
     conn: psycopg.Connection, row_factory: RowFactory, check: CheckSpec
 ) -> None:
     """可空列写 NULL 不受 CHECK 约束影响（SQL 标准语义：NULL 结果为 UNKNOWN）。"""
+    assert check.column is not None
     values = row_factory.make_row(check.table, overrides={check.column: None})
     row_factory.insert(check.table, values)
 
@@ -134,7 +151,7 @@ def test_主体check拒绝全部为空(
     conn: psycopg.Connection, row_factory: RowFactory, check: CheckSpec
 ) -> None:
     """三列全空 → 违反 num_nonnulls(...) = 1。"""
-    overrides = {column: None for column in check.columns}
+    overrides: dict[str, Any] = {column: None for column in check.columns}
     values = row_factory.make_row(check.table, overrides=overrides)
 
     with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():

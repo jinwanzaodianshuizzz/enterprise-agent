@@ -5,6 +5,12 @@
 最后排查半天才发现连的不是同一个实例）。
 
 所有配置项在此定义一次，其余模块一律从这里导入，**不再自行 os.environ.get**。
+
+安全约定（详见 :mod:`tests.integration.database.safety`）：
+
+* 只认 ``EA_TEST_*`` 前缀的变量 —— **绝不**读取 ``DATABASE_URL`` /
+* ``POSTGRES_URL`` 之类的通用变量，避免测试被通用配置误导连到生产库；
+* 缺少测试数据库配置时**明确失败**，不猜测连接地址。
 """
 
 from __future__ import annotations
@@ -16,18 +22,21 @@ from pathlib import Path
 #: 仓库根目录（backend/ 的上一级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+#: 缺省管理库连接串 —— 指向 deploy/compose/compose.test.yaml 起的
+#: **独立测试实例**（本机 15432，与开发库 5432 完全隔离）。
+#:
+#: 这不是「猜测」：它是仓库内唯一的、显式声明的测试实例地址。
+#: 若要连别的实例，必须用 ``EA_TEST_ADMIN_DATABASE_URL`` 显式覆盖。
+DEFAULT_ADMIN_DATABASE_URL = "postgresql://ea_test:testpass@127.0.0.1:15432/postgres"
+
 #: 测试用 PostgreSQL 的「管理库」连接串（用于 CREATE/DROP DATABASE）。
-#: 默认指向 deploy/compose/compose.test.yaml 起的独立实例（端口 15432）；
-#: 需要换实例时用环境变量覆盖。
-ADMIN_DATABASE_URL = os.environ.get(
-    "EA_TEST_ADMIN_DATABASE_URL",
-    "postgresql://ea_test:testpass@127.0.0.1:15432/postgres",
-)
+#: 读取入口见本模块，其余模块一律从这里导入。
+ADMIN_DATABASE_URL = os.environ.get("EA_TEST_ADMIN_DATABASE_URL") or DEFAULT_ADMIN_DATABASE_URL
 
 #: psql 客户端路径（init_db.sql 里的 \ir 是 psql 元命令，必须用 psql 跑）。
 PSQL_BINARY = os.environ.get("EA_TEST_PSQL") or shutil.which("psql")
 
-#: 允许把测试指向**非本机**管理库时必须显式设置（见 tests/conftest.py 的守卫）。
+#: 允许把测试指向**非本机**管理库时必须显式设置（见 safety.check_admin_target）。
 #: 默认禁止：测试误连到远端实例 → 建库/删库会作用在别人的服务器上。
 ALLOW_NONLOCAL_ADMIN = os.environ.get("EA_TEST_ALLOW_NONLOCAL_ADMIN") == "1"
 
@@ -37,3 +46,33 @@ ALLOW_DESTRUCTIVE = os.environ.get("EA_TEST_ALLOW_DESTRUCTIVE") == "1"
 
 #: 本机地址白名单 —— 测试只允许连本机的独立测试实例。
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: 允许在测试中使用的通用环境变量前缀 —— 仅用于**主动拒绝**，
+#: 保证测试不会因为外部环境里存在 ``DATABASE_URL`` 就被误导。
+GENERIC_URL_ENV_VARS = (
+    "DATABASE_URL",
+    "POSTGRES_URL",
+    "POSTGRES_DSN",
+    "PG_URL",
+    "PG_DSN",
+)
+
+
+def generic_url_env_vars_present() -> tuple[str, ...]:
+    """返回当前环境中**已设置**的通用数据库 URL 变量名。
+
+    测试**不读取**这些变量的值，只在报告里提示它们的存在 ——
+    避免开发者以为「设了 DATABASE_URL 就能改测试目标」。
+
+    :return: 已设置的变量名元组；没有则为空元组。
+    """
+    return tuple(name for name in GENERIC_URL_ENV_VARS if os.environ.get(name))
+
+
+#: 要求**必须显式**配置测试库地址（置 ``1`` 启用）。
+#:
+#: 默认不启用：仓库已显式声明了唯一的测试实例地址
+#: （``deploy/compose/compose.test.yaml``，本机 15432），直接用它不算「猜测」。
+#: 置 1 后，未设置 ``EA_TEST_ADMIN_DATABASE_URL`` 的运行会**直接失败** ——
+#: 用于 CI 等「绝不允许依赖本机默认值」的场景。
+REQUIRE_EXPLICIT_ADMIN_URL = os.environ.get("EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL") == "1"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 import psycopg
 
@@ -64,6 +65,17 @@ ON_DELETE_BEHAVIOR = {
     "n": "SET NULL",
     "d": "SET DEFAULT",
 }
+
+
+def _on_delete_behavior(code: str | None) -> str:
+    """把 ``pg_constraint.confdeltype`` 字母码翻译成可读文本。
+
+    未知码（理论上不会出现）返回 ``UNKNOWN`` 而非 ``None`` ——
+    断言失败时能一眼看出「拿到的是意料之外的值」。
+    """
+    if code is None:
+        return "UNKNOWN"
+    return ON_DELETE_BEHAVIOR.get(code, code)
 
 
 def normalize_predicate(raw: str) -> str:
@@ -176,7 +188,7 @@ def list_foreign_keys(conn: psycopg.Connection) -> list[CatalogForeignKey]:
             column=row[2],
             parent_table=f"{row[3]}.{row[4]}",
             parent_column=row[5],
-            on_delete=ON_DELETE_BEHAVIOR.get(row[6], row[6]),
+            on_delete=_on_delete_behavior(row[6]),
             name=row[7],
         )
         for row in rows
@@ -295,3 +307,15 @@ def parse_check(definition: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]
         return "enum", (column.group("column"),), values
 
     return "unknown", (), ()
+
+
+def fetch_scalar(conn: psycopg.Connection, query: str) -> Any:
+    """执行一条返回单列单行的查询，返回该值。
+
+    取代到处写 ``...fetchone()[0]`` 的写法 ——
+    后者在类型检查上必然报「可能为 None」，而且行不存在时会抛
+    难以理解的 ``TypeError``。这里统一把「取不到行」变成明确的断言失败。
+    """
+    row = conn.execute(query).fetchone()
+    assert row is not None, f"查询未返回任何行：{query}"
+    return row[0]

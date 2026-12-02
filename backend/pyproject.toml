@@ -49,20 +49,40 @@ packages = ["src/enterprise_agent"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-ra --strict-markers --cov --cov-report=term-missing:skip-covered"
-# pytest-asyncio：显式声明 fixture 循环作用域，消除弃用告警
+# 统一测试文件发现规则：显式声明，避免依赖默认值漂移。
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-ra --strict-markers --strict-config --cov --cov-report=term-missing:skip-covered"
+# pytest-asyncio：显式声明 fixture 循环作用域，消除弃用告警。
+# asyncio_mode = "strict" —— 异步用例必须显式标注 @pytest.mark.asyncio，
+# 避免「看起来是异步」的同步函数被静默跳过（strict 模式下会直接报错）。
+# 循环作用域固定为 function —— 每个用例独立 event loop，杜绝跨用例污染；
+# 不使用 session 级共享 event loop（共享 loop 会让用例间的协程状态互相影响）。
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
-# 分层标记：每个用例只带**一个**层标记（unit / integration / e2e / load），
-# 另可叠加类别标记（contract / security）。
+# 测试日志：默认只在失败时展示（log_cli_level 控制），避免成功用例刷屏。
+log_cli = false
+log_cli_level = "INFO"
+log_cli_format = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
+log_cli_date_format = "%H:%M:%S"
+log_file_level = "DEBUG"
+# 分层标记（轴一）：每个用例**有且只有一个**层标记 ——
+# unit / integration / e2e / load 决定「跑在哪个 CI 阶段」。
+# 类别标记（轴二）：可零到多个，叠加在层标记之上，表示用例的关注点。
+# 两轴**正交**：类别标记之间可自由组合，不互斥。
 markers = [
+    # —— 轴一 · 层标记 ——
     "unit: 单元测试，不依赖外部服务",
     "integration: 集成测试，依赖真实 PostgreSQL 等基础设施",
     "e2e: 端到端测试",
     "load: 压测 / 性能测试",
+    # —— 轴二 · 类别标记（可与任一层标记叠加）——
     "contract: 契约测试",
     "security: 安全测试",
+    "slow: 耗时测试，默认不在快速回归中执行（需显式 -m slow）",
+    "database: 数据库测试（依赖真实 PostgreSQL 实例，可叠加在 integration 上）",
 ]
 
 [tool.ruff]
@@ -78,11 +98,14 @@ select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
-# 测试用例函数名使用中文（test_重置后结构与初始化入口一致），
-# 可读性优于英文音译；N802 只在此豁免，生产代码仍受约束。
-"tests/**" = ["N802"]
+# 测试代码统一使用中文标识符（用例名、参数名、内部辅助类）——
+# 可读性优于英文音译，且与「用例名即断言意图」的写法一致。
+# N801（类名）/ N802（函数名）/ N803（参数名）只在此豁免，生产代码仍受约束。
+"tests/**" = ["N801", "N802", "N803"]
 
 [tool.coverage.run]
+# 统计范围**只限生产代码**（src/enterprise_agent）——
+# 测试代码自身的覆盖率没有业务意义：它衡量的是「测试测了多少测试」。
 source = ["src/enterprise_agent"]
 branch = true
 # src/enterprise_agent 目前只有 docstring 组成的包骨架，没有可执行语句，
@@ -93,6 +116,10 @@ disable_warnings = ["no-data-collected"]
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+# 排除项均需有明确依据：
+# * TYPE_CHECKING 块 —— 仅类型期生效，运行期不存在；
+# * NotImplementedError —— 抽象方法占位，不是可执行逻辑；
+# * pragma: no cover —— 显式声明的不可达分支。
 exclude_also = [
     "if TYPE_CHECKING:",
     "raise NotImplementedError",
@@ -102,11 +129,30 @@ exclude_also = [
 # 待有真实业务代码后采集基线，再决定「防止下降」策略。
 # fail_under = <基线值>
 
+# XML 报告（CI artifact 用）—— 输出路径已在 .gitignore 中忽略。
+[tool.coverage.xml]
+output = "coverage.xml"
+
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
-packages = ["enterprise_agent"]
+# 同时检查生产代码与测试代码 —— 测试基础设施本身就是生产资产的一部分，
+# 它的类型错误同样会让测试「以错误的方式通过」。
+packages = ["enterprise_agent", "tests"]
 strict = true
 warn_unused_ignores = true
 disallow_untyped_defs = true
 no_implicit_reexport = true
+
+# 测试代码的类型检查单独配置：
+# 测试里大量使用「参数化夹具 + 中文参数名 + 动态取值」的写法，
+# 按生产代码的 strict 标准要求每个参数都有精确类型并不现实 ——
+# 但**类型错误本身必须暴露**（比如把 str | None 当 str 用）。
+# 因此这里只放宽「注解完整性」，不放宽「注解正确性」。
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+disallow_untyped_calls = false
+disallow_incomplete_defs = false
+check_untyped_defs = true
+warn_unused_ignores = false

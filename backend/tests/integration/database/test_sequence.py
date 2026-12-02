@@ -22,7 +22,7 @@ import pytest
 
 from . import catalog
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SEQUENCE_NAME = "fencing_token_seq"
 SEQUENCE_SCHEMA = "runtime"
@@ -58,14 +58,14 @@ def test_序列是全局序列而非表列自有序列(conn: psycopg.Connection)
 
 def test_序列可被全局使用(conn: psycopg.Connection) -> None:
     """序列可在任意会话中取用（不带表限定）。"""
-    value = conn.execute("SELECT nextval('runtime.fencing_token_seq')").fetchone()[0]
+    value = catalog.fetch_scalar(conn, "SELECT nextval('runtime.fencing_token_seq')")
     assert isinstance(value, int)
 
 
 def test_连续取值严格递增(conn: psycopg.Connection) -> None:
     """单调递增 —— 失效 Worker 与新 Worker 靠比较 token 裁决（基线 §9.5）。"""
     values = [
-        conn.execute("SELECT nextval('runtime.fencing_token_seq')").fetchone()[0] for _ in range(50)
+        catalog.fetch_scalar(conn, "SELECT nextval('runtime.fencing_token_seq')") for _ in range(50)
     ]
     assert all(later > earlier for earlier, later in itertools.pairwise(values))
     assert len(set(values)) == len(values)
@@ -81,7 +81,7 @@ def test_并发取值不重复(database_url: str) -> None:
             barrier.wait()
             for _ in range(SAMPLES_PER_WORKER):
                 results[index].append(
-                    connection.execute("SELECT nextval('runtime.fencing_token_seq')").fetchone()[0]
+                    catalog.fetch_scalar(connection, "SELECT nextval('runtime.fencing_token_seq')")
                 )
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:

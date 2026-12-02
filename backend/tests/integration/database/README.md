@@ -1,4 +1,4 @@
-# 数据库自动化测试（Phase 0.2B-05）
+# 数据库自动化测试（Phase 0.2B-05 建立，Phase 0.2B-08B 完善护栏）
 
 用**真实 PostgreSQL** 验证 Phase 0.2B 的数据库结构与约束，把「设计文档 ↔ DDL ↔ 实际行为」
 三者钉在一起，防止后续变更悄悄破坏既有设计。
@@ -13,7 +13,7 @@ docker compose -f deploy/compose/compose.test.yaml up -d
 cd backend && uv sync --group dev
 
 # 3. 跑
-./.venv/bin/python -m pytest tests/integration/database -q
+cd backend && uv run pytest tests/integration/database -q
 ```
 
 需要换实例时用环境变量覆盖（都不设则用默认值）。**所有环境变量的读取集中在
@@ -25,6 +25,10 @@ cd backend && uv sync --group dev
 | `EA_TEST_PSQL` | `shutil.which("psql")` | psql 客户端路径（`init_db.sql` 依赖 `\ir` 元命令） |
 | `EA_TEST_ALLOW_NONLOCAL_ADMIN` | 未设置 | 管理库指向**非本机**地址时必须显式设为 `1`，否则套件**直接失败** |
 | `EA_TEST_ALLOW_DESTRUCTIVE` | 未设置 | 在**非本机**实例上执行破坏性脚本时必须显式设为 `1` |
+| `EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL` | 未设置 | 置 `1` 后未设 `EA_TEST_ADMIN_DATABASE_URL` 即**直接失败**（CI 用） |
+
+> **只认 `EA_TEST_*` 前缀**。测试**不读** `DATABASE_URL` / `POSTGRES_URL` 之类的通用变量 ——
+> 那会让「本机跑测试」与「CI 跑测试」连到完全不同的库，且很难排查。
 
 ## 覆盖范围
 
@@ -47,20 +51,26 @@ cd backend && uv sync --group dev
   `DROP DATABASE` 清理命令 —— 绝不自动删除失败现场。
   **setup 阶段失败（fixture 自身抛错）同样算失败并保留现场** —— 恰恰是最需要留痕的场景。
   清理命令中的口令会**脱敏**为 `***`（会进 CI 日志）。
-* **只删自己建的库**：删除前校验库名带 `ea_test_` 前缀。
+* **只删自己建的库**：删除前校验库名带 `ea_test_` 前缀**且**在本次会话创建集合里。
 * 数据全部由行工厂按 catalog 推导生成，**不含任何真实业务数据**。
 
 ## 危险操作护栏
 
-本套件会**建库、删库、执行破坏性脚本**，因此设了三层护栏：
+本套件会**建库、删库、执行破坏性脚本**，因此设了四层护栏
+（判定逻辑集中在 `safety.py`，是**纯函数**，有单元测试覆盖 —— 验证护栏本身不需要连库）：
 
 1. **目标实例断言** —— 管理库连接默认只允许指向**本机**（`127.0.0.1` / `localhost` / `::1`）。
    指向远端地址且未设 `EA_TEST_ALLOW_NONLOCAL_ADMIN=1` 时，套件**直接失败**（不是跳过）：
    误配环境变量时，绝不能在别人的服务器上建库、删库。
-2. **破坏性脚本授权** —— 在非本机实例上执行 `dev_reset_db.sql` 需要额外的
+2. **管理库身份断言** —— 连接目标必须是 PostgreSQL 管理库（`postgres` / `template1`）。
+   把业务库当管理库说明连接串配错了，直接失败。
+3. **破坏性脚本授权** —— 在非本机实例上执行 `dev_reset_db.sql` 需要额外的
    `EA_TEST_ALLOW_DESTRUCTIVE=1`；本机测试实例默认允许（数据在 tmpfs 上，容器销毁即消失）。
-3. **脚本自身守卫** —— `scripts/dev_reset_db.sql` 内部拒绝在 `postgres` / `template0` /
-   `template1` 上执行；守卫用例用 `psql -1`（单事务），即使守卫失效，`DROP SCHEMA` 也随事务回滚。
+4. **删除对象白名单** —— 只删**本次会话自己创建**且带 `ea_test_` 前缀的库；
+   删除动作幂等（库已不存在不算失败）。
+
+此外 `scripts/dev_reset_db.sql` 自身也带受保护库守卫（拒绝在 `postgres` / `template0` /
+`template1` 上执行）；守卫用例用 `psql -1`（单事务），即使守卫失效，`DROP SCHEMA` 也随事务回滚。
 
 ## 关键设计
 
@@ -68,6 +78,7 @@ cd backend && uv sync --group dev
   设计文档是**唯一事实来源**，测试不硬编码表结构。
 * `catalog.py` —— 读取 PostgreSQL 实际 catalog（表/列/主键/外键/唯一/CHECK/序列）。
 * `row_factory.py` —— 依据 catalog 自动生成**合法**的行，用于把每条约束单独拎出来验证。
+* `safety.py` —— 危险操作的护栏判定（纯函数）。
 * `paths.py` —— 路径常量集中管理。
 * `backend/tests/settings.py` —— 全局配置入口（环境变量集中读取）。
 

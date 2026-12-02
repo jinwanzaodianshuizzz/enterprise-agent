@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import psycopg
 import pytest
@@ -19,7 +20,7 @@ from . import catalog
 from .design_spec import ForeignKeySpec, load_design_spec
 from .row_factory import RowFactory
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 CREATED_TABLES = set(SPEC.created_tables)
@@ -93,7 +94,7 @@ def test_父行不存在时拒绝写入(
     bogus: object
     bogus = uuid.uuid4() if column.type_text == "uuid" else f"__不存在__{uuid.uuid4().hex[:12]}"
 
-    overrides: dict[str, object] = {fk.column: bogus}
+    overrides: dict[str, Any] = {fk.column: bogus}
     # 主体三列式：若被测外键本身就是主体列，把其余主体列置空，
     # 保证撞上的是外键违例而不是 CHECK 违例
     if fk.column in info.subject_columns:
@@ -113,7 +114,7 @@ def test_父行存在时写入成功(
 ) -> None:
     """对照组：父行存在时同样的写入必须成功（否则上一条只是在测「表是空的」）。"""
     info = row_factory.tables[fk.table]
-    kwargs: dict[str, object] = {}
+    kwargs: dict[str, Any] = {}
     if fk.column in info.subject_columns:
         # 主体三列式：让被测列成为唯一非空的主体列
         kwargs["subject_column"] = fk.column
