@@ -394,6 +394,24 @@ cd backend && uv tree --group dev       # 查看依赖组树
 # 本地启动 API（Phase 1 实现应用入口后启用）
 cd backend && uvicorn enterprise_agent.application.api.main:app --reload
 
+# ---- 本地基础设施栈（Phase 0.3B 已落地）----
+# PostgreSQL / Redis / RabbitMQ / MinIO / Milvus（含 etcd 与 Milvus 专属 MinIO）
+# 首次使用：cp deploy/compose/.env.example deploy/compose/.env 并替换其中所有口令
+# 端口、卷、ARM64 兼容性说明见 deploy/compose/README.md
+
+docker compose -f deploy/compose/compose.yaml up -d            # 启动全部基础设施
+docker compose -f deploy/compose/compose.yaml ps               # 查看容器状态
+docker compose -f deploy/compose/compose.yaml ps --format 'table {{.Service}}\t{{.Status}}'   # 检查服务健康状态
+docker compose -f deploy/compose/compose.yaml logs -f milvus   # 查看指定服务日志
+docker compose -f deploy/compose/compose.yaml restart redis    # 重启指定服务
+docker compose -f deploy/compose/compose.yaml down             # 停止（保留数据卷）
+docker compose -f deploy/compose/compose.yaml config --quiet   # 校验配置语法（不启动）
+
+# ⚠ 不要给 down 加 -v —— 会删除命名卷（数据库/向量/文档原件不可恢复）。
+#   开发期重置数据库结构用（同样走容器内 psql）：
+#     docker compose -f deploy/compose/compose.yaml exec -T postgres \
+#       psql -U enterprise_agent -d enterprise_agent -f /scripts/dev_reset_db.sql
+
 # ---- 测试（Phase 0.2B-08B 已落地测试基础设施）----
 
 # 运行全部单元测试（无外部依赖）
@@ -423,10 +441,15 @@ cd backend && uv run pytest --cov=enterprise_agent --cov-report=xml
 cd backend && uv run ruff check . && uv run mypy
 
 # 初始化数据库（Phase 0.2B 已落地 SQL 脚本）
-psql -f scripts/init_db.sql
+# ⚠ 唯一推荐入口：用**容器内自带的 psql**（与 PG16 服务端同镜像同版本）。
+#   scripts/ 已只读挂载到 postgres 容器（/scripts）。
+#   宿主机 psql 版本不确定（本机是 PG12 的 psql），且非 psql 执行器
+#   会静默跳过 \ir 引入的版本化脚本 —— 一律走容器入口。
+docker compose -f deploy/compose/compose.yaml exec -T postgres \
+  psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration），生产依赖目前仅 `uuid6`，其余按模块接入逐个落地。当前 **依赖分组、SQL 脚本与数据库测试设施已落地**；**API 入口与业务代码尚未落地**，各命令的实际可执行状态以仓库落地后的实现为准。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration），生产依赖目前仅 `uuid6`，其余按模块接入逐个落地。当前 **依赖分组、SQL 脚本与数据库测试设施已落地**；**API 入口与业务代码尚未落地**，各命令的实际可执行状态以仓库落地后的实现为准。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 

@@ -63,7 +63,7 @@ enterprise-agent/
 │   ├── database/           # 数据库设计文档
 │   └── agents/             # Skills 工作流配置
 ├── scripts/                # 数据库初始化与重置脚本（init_db.sql / sql/V*.sql）
-├── deploy/compose/         # Docker Compose 编排（当前仅有测试专用实例）
+├── deploy/compose/         # Docker Compose 编排（开发栈 compose.yaml + 测试栈 compose.test.yaml）
 └── .claude/skills/         # 项目专属开发规范
 ```
 
@@ -89,7 +89,8 @@ enterprise-agent/
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | Phase 0.2A | 仓库整理与工程目录初始化 | **已完成** |
-| Phase 0.2B | 依赖清单、SQL 脚本、Compose、前端脚手架、测试基础设施 | 未开始 |
+| Phase 0.2B | 依赖清单、SQL 脚本、前端脚手架、测试基础设施 | **已完成** |
+| Phase 0.3 | 本地基础设施栈（Docker Compose：PostgreSQL / Redis / RabbitMQ / Milvus / MinIO） | **已完成** |
 | Phase 1 | 工程基础与核心 Agent（含最小聊天前端） | 未开始 |
 | Phase 2 – 7 | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
 
@@ -105,12 +106,21 @@ enterprise-agent/
 ## 开发流程
 
 ```bash
-# 安装依赖（Phase 0.2B 创建 dev 依赖组后启用，当前暂不可执行）
+# 安装依赖
 cd backend && uv sync --all-groups     # 同步全部依赖组
 cd backend && uv sync --group dev     # 仅同步 dev 依赖组
 
-# 运行相关测试（Phase 0.2B 落地测试基础设施后启用）
-cd backend && pytest tests/unit -q
+# 运行相关测试
+cd backend && uv run pytest tests/unit -q
+
+# 本地基础设施栈（详见 deploy/compose/README.md）
+cp deploy/compose/.env.example deploy/compose/.env   # 首次使用，填入口令
+docker compose -f deploy/compose/compose.yaml up -d
+docker compose -f deploy/compose/compose.yaml ps --format 'table {{.Service}}\t{{.Status}}'
+
+# 初始化数据库（统一走容器内 psql，与 PG16 服务端同版本）
+docker compose -f deploy/compose/compose.yaml exec -T postgres \
+  psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
 Issue 统一记录在 [GitHub Issues](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues)，标签使用 `needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。

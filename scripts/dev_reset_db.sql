@@ -7,8 +7,11 @@
 -- ⚠ 破坏性：所有业务数据丢失。仅供本地开发环境使用。
 --   严禁在生产 / 预发环境执行。
 --
--- 执行方式（psql 客户端）：
---   psql -f scripts/dev_reset_db.sql
+-- 执行方式（psql 客户端；推荐用容器内自带的 psql，与 PG16 服务端同版本）：
+--   docker compose -f deploy/compose/compose.yaml exec -T postgres \
+--     psql -U enterprise_agent -d enterprise_agent -f /scripts/dev_reset_db.sql
+-- （scripts/ 已只读挂载到 postgres 容器的 /scripts；宿主机 psql 版本
+--   不确定，且非 psql 执行器会静默跳过 \ir 引入的版本化脚本。）
 --
 -- 与 scripts/init_db.sql 的关系（ADR-0015 默认项 8）：
 --   init_db.sql 是幂等入口（日常使用）；
@@ -28,7 +31,7 @@ DO $$
 BEGIN
   IF current_database() IN ('template0', 'template1', 'postgres') THEN
     RAISE EXCEPTION
-      '拒绝在库 % 上执行破坏性重置。请显式指定目标开发库：psql -d <your_dev_db> -f scripts/dev_reset_db.sql',
+      '拒绝在库 % 上执行破坏性重置。请显式指定目标开发库：docker compose -f deploy/compose/compose.yaml exec -T postgres psql -U <user> -d <your_dev_db> -f /scripts/dev_reset_db.sql',
       current_database();
   END IF;
 END $$;
@@ -71,7 +74,8 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 
 -- \ir 的路径相对于**本脚本所在目录**解析（\i 才是相对于当前工作目录），
 -- 因此本脚本从任意工作目录执行都能正确定位版本化脚本：
---   psql -f scripts/dev_reset_db.sql
+--   docker compose -f deploy/compose/compose.yaml exec -T postgres \
+--     psql -U enterprise_agent -d enterprise_agent -f /scripts/dev_reset_db.sql
 \ir sql/V0001__initial_schema.sql
 
 
