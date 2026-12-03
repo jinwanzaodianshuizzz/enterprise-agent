@@ -31,9 +31,30 @@ PostgreSQL 是「连接池 + 会话工厂」，Redis 是「客户端 + 池」—
 from __future__ import annotations
 
 import logging
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
+
+
+class ResourceState(StrEnum):
+    """资源状态（规格 §3.3）。
+
+    三态取代了此前「未配置 / 已释放」语义不一致的做法 ——
+    释放后的资源必须能被明确区分于从未启用的资源，
+    否则排障时会把「资源被停掉」误判成「没配」。
+
+    * ``DISABLED`` —— 该资源在当前部署形态下**未启用**
+      （如未配置 ``EA_REDIS_URL``）。
+    * ``ACTIVE`` —— 资源已建立，可用。
+    * ``RELEASED`` —— 资源曾建立但已被释放。
+
+    **状态由资源自身维护** —— 编排器不推断、不缓存。
+    """
+
+    DISABLED = "disabled"
+    ACTIVE = "active"
+    RELEASED = "released"
 
 
 @runtime_checkable
@@ -47,10 +68,22 @@ class ManagedResource(Protocol):
       重复调用**幂等**。
     * ``stop()`` 释放远端连接与本地句柄，**幂等**；释放失败**向上抛**
       （两层契约的里层，规格 §3.5）—— 由编排层统一兜底。
+    * ``state`` 回答「现在是什么状态」；**查询状态不得触发任何远端 IO**
+      （规格 §3.3）。
 
     **本协议由基础设施层定义** —— 资源实现方与定义方同层，
     实现方**显式继承**本协议（不再依赖结构化类型的鸭子契合）。
     """
+
+    @property
+    def name(self) -> str:
+        """资源的**稳定标识**（用于诊断与就绪报告，如 ``database``）。"""
+        ...
+
+    @property
+    def state(self) -> ResourceState:
+        """资源当前状态（内存态查询，不触发远端 IO）。"""
+        ...
 
     async def start(self) -> None:
         """建立资源。"""

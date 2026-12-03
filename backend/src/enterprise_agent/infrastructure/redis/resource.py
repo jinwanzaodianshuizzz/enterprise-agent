@@ -31,7 +31,7 @@ import logging
 from redis.asyncio import Redis
 
 from enterprise_agent.infrastructure.config.settings import Settings
-from enterprise_agent.infrastructure.lifecycle import ManagedResource
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceState
 from enterprise_agent.infrastructure.redaction import redact_connection_url
 from enterprise_agent.infrastructure.redis.client import (
     RedactedConnectionPool,
@@ -65,8 +65,18 @@ class RedisResource(ManagedResource):
         self._settings = settings
         self._pool: RedactedConnectionPool | None = None
         self._client: Redis | None = None
-        #: 是否曾经成功建立过客户端 —— 区分「未配置」与「已释放」。
-        self._started = False
+        #: 资源状态 —— 三态：未启用 / 已启用 / 已释放（规格 §3.3）。
+        self._state = ResourceState.DISABLED
+
+    @property
+    def name(self) -> str:
+        """资源标识 —— 用于就绪报告与诊断。"""
+        return "redis"
+
+    @property
+    def state(self) -> ResourceState:
+        """资源状态 —— **内存态查询，不触发任何远端 IO**（规格 §3.3）。"""
+        return self._state
 
     async def start(self) -> None:
         """建立连接池与客户端。
@@ -81,6 +91,10 @@ class RedisResource(ManagedResource):
         ``disconnect()``，池里已建立的连接就此泄漏。
         ``stop()`` 之后可以再次 ``start()``（判据是「当前有没有客户端」，
         而不是「历史上启没启过」）。
+
+        **失败不留半初始化状态**：池与客户端**都创建成功后**才写入
+        内部引用；创建过程抛错时状态保持「未启用」，
+        等价于「从未建立」。
         """
         if self._settings.redis_url is None:
             return
@@ -89,7 +103,7 @@ class RedisResource(ManagedResource):
         pool, client = create_redis_client(self._settings)
         self._pool = pool
         self._client = client
-        self._started = True
+        self._state = ResourceState.ACTIVE
 
     async def stop(self) -> None:
         """释放连接池与客户端。
@@ -107,11 +121,15 @@ class RedisResource(ManagedResource):
         于是排障看到的会是清理期的噪音，而不是真正的失败原因。
 
         释放失败**不被吞掉**，由 ``ResourceManager`` 的异常保护兜住
-        （与 ``DatabaseResource.stop()`` 同口径）。
+        （与 ``DatabaseResource.stop()`` 同口径，规格 §3.5）。
         """
         client, pool = self._client, self._pool
         self._client = None
         self._pool = None
+        if client is None and pool is None:
+            # 从未建立过 → 状态保持「未启用」，释放是空操作。
+            return
+        self._state = ResourceState.RELEASED
         try:
             if client is not None:
                 await client.aclose()
@@ -165,7 +183,7 @@ class RedisResource(ManagedResource):
         「未配置」与「已释放」是**不同的状态** —— 错误文案必须说清是哪一种，
         否则排障时会把「资源被停掉」误判成「没配 Redis」。
         """
-        if self._started:
+        if self._state is ResourceState.RELEASED:
             return "Redis 客户端不可用：资源已释放（stop() 已调用）"
         return "Redis 客户端不可用：未配置 EA_REDIS_URL"
 

@@ -17,10 +17,16 @@ from typing import Any
 
 import pytest
 from asgi_lifespan import LifespanManager
+from redis.asyncio.connection import Connection
 
 from enterprise_agent.application.api.app import create_app
+from enterprise_agent.infrastructure.database import resource as database_resource
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
-from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
+from enterprise_agent.infrastructure.lifecycle import (
+    ManagedResource,
+    ResourceManager,
+    ResourceState,
+)
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 from enterprise_agent.infrastructure.resource_sets import (
     AppResources,
@@ -34,7 +40,12 @@ pytestmark = pytest.mark.unit
 
 
 class _假资源:
-    """记录启动 / 释放调用的假资源。"""
+    """记录启动 / 释放调用的假资源。
+
+    **这是注入的协作者，不是对被测对象的 mock** ——
+    被测对象（``ResourceManager``）的顺序、失败回滚、异常隔离逻辑
+    被完整执行。
+    """
 
     def __init__(self, 名称: str, *, 启动失败: bool = False, 释放失败: bool = False) -> None:
         self.名称 = 名称
@@ -42,16 +53,29 @@ class _假资源:
         self.释放失败 = 释放失败
         self.启动次数 = 0
         self.释放次数 = 0
+        self._状态 = ResourceState.DISABLED
+
+    @property
+    def name(self) -> str:
+        """资源标识。"""
+        return self.名称
+
+    @property
+    def state(self) -> ResourceState:
+        """资源状态。"""
+        return self._状态
 
     async def start(self) -> None:
         """模拟建立资源。"""
         self.启动次数 += 1
         if self.启动失败:
             raise RuntimeError(f"{self.名称} 启动失败")
+        self._状态 = ResourceState.ACTIVE
 
     async def stop(self) -> None:
         """模拟释放资源。"""
         self.释放次数 += 1
+        self._状态 = ResourceState.RELEASED
         if self.释放失败:
             raise RuntimeError(f"{self.名称} 释放失败")
 
@@ -307,3 +331,208 @@ async def test_启动期输出脱敏配置摘要(
     assert 视图["redis_url"] == "***"
     assert "绝密口令" not in str(视图)
     assert "绝密口令" not in caplog.text
+
+
+
+def _当前状态(资源: ManagedResource) -> ResourceState:
+    """读取资源当前状态。
+
+    **刻意走独立函数调用** —— mypy 会把上一次的 ``is`` 断言**收窄**到
+    成员表达式（``资源.state``）上，于是「先断言 ACTIVE、再断言 RELEASED」
+    会被误判成「两个不可能同时成立的类型」。
+
+    函数调用结果**不被收窄** —— 三态迁移的断言因此可以如实写出来。
+    """
+    return 资源.state
+
+
+# --------------------------------------------------------------------------------------
+# 资源状态三态与生命周期语义（Phase 0.6-01 · EA-0601-T02 · Issue #64）
+# --------------------------------------------------------------------------------------
+
+#: 一个**不可达**的数据库地址 —— 任何真实的连接尝试都会失败。
+不可达数据库 = "postgresql://测试:绝密口令@127.0.0.1:1/不存在"
+
+
+@pytest.mark.asyncio
+async def test_数据库资源状态三态迁移() -> None:
+    """未启用 → 已启用 → 已释放，**三态语义统一**。
+
+    「未配置」与「已释放」是**不同的状态** —— 混为一谈会让排障
+    把「资源被停掉」误判成「没配数据库」。
+    """
+    资源 = DatabaseResource(settings.build_app_settings())
+
+    assert _当前状态(资源) is ResourceState.DISABLED
+
+    await 资源.start()
+    assert _当前状态(资源) is ResourceState.DISABLED, "未配置连接串时不得变为已启用"
+
+    已配置资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+    await 已配置资源.start()
+    assert _当前状态(已配置资源) is ResourceState.ACTIVE
+
+    await 已配置资源.stop()
+    assert _当前状态(已配置资源) is ResourceState.RELEASED
+
+
+@pytest.mark.asyncio
+async def test_Redis资源状态三态迁移() -> None:
+    """Redis 资源与数据库资源的**三态语义一致**。"""
+    资源 = RedisResource(settings.build_app_settings())
+
+    assert _当前状态(资源) is ResourceState.DISABLED
+
+    await 资源.start()
+    assert _当前状态(资源) is ResourceState.DISABLED, "未配置连接串时不得变为已启用"
+
+    已配置资源 = RedisResource(
+        settings.build_app_settings(redis_url="redis://:绝密口令@127.0.0.1:16379/0")
+    )
+    await 已配置资源.start()
+    assert _当前状态(已配置资源) is ResourceState.ACTIVE
+
+    await 已配置资源.stop()
+    assert _当前状态(已配置资源) is ResourceState.RELEASED
+
+
+@pytest.mark.asyncio
+async def test_重复启动不产生第二个引擎() -> None:
+    """重复 ``start()`` **不重建引擎** —— 旧引擎被孤立即连接池泄漏。"""
+    资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+
+    await 资源.start()
+    原引擎 = 资源._engine
+    assert 原引擎 is not None
+
+    await 资源.start()
+
+    assert 资源._engine is 原引擎, "二次 start() 重建了引擎 —— 旧连接池被孤立泄漏"
+    await 资源.stop()
+
+
+@pytest.mark.asyncio
+async def test_状态查询不触发远端IO(monkeypatch: pytest.MonkeyPatch) -> None:
+    """查询资源状态**不发起任何远端 IO**（规格 §3.3）。
+
+    判定方式：把连接指向**不可达**地址 —— 任何真实的连接尝试都会抛错；
+    状态查询正常返回即证明没有发生 IO。Redis 侧再叠加一次
+    「连接建立次数」计数，双重保险。
+    """
+    建连次数 = 0
+    原方法 = Connection.connect
+
+    async def _计数连接(self: Connection) -> None:
+        nonlocal 建连次数
+        建连次数 += 1
+        await 原方法(self)
+
+    monkeypatch.setattr(Connection, "connect", _计数连接)
+
+    数据库资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+    await 数据库资源.start()
+    Redis资源 = RedisResource(
+        settings.build_app_settings(redis_url="redis://:绝密口令@127.0.0.1:1/0")
+    )
+    await Redis资源.start()
+
+    assert _当前状态(数据库资源) is ResourceState.ACTIVE
+    assert _当前状态(Redis资源) is ResourceState.ACTIVE
+    assert 建连次数 == 0, "查询状态触发了连接建立 —— 状态查询必须是纯内存态"
+
+    await 数据库资源.stop()
+    await Redis资源.stop()
+
+
+@pytest.mark.asyncio
+async def test_释放后取用得到已释放理由() -> None:
+    """释放后取用得到的是「已释放」理由 —— **不是**「未配置」。"""
+    资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+    await 资源.start()
+    await 资源.stop()
+
+    with pytest.raises(RuntimeError, match="已释放"):
+        _ = 资源.session_factory
+    with pytest.raises(RuntimeError, match="已释放"):
+        _ = 资源.engine
+
+
+@pytest.mark.asyncio
+async def test_未配置与已释放的理由可区分且不含凭据() -> None:
+    """两种拒绝理由**可区分**，且**都不含凭据**。
+
+    理由文本会进 503 响应与日志 —— 凭据一律不进
+    （``CLAUDE.md`` §4 红线 11 / 14）。
+    """
+    未配置资源 = DatabaseResource(settings.build_app_settings())
+    await 未配置资源.start()
+
+    with pytest.raises(RuntimeError, match="未配置") as 未配置异常:
+        _ = 未配置资源.session_factory
+
+    已释放资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+    await 已释放资源.start()
+    await 已释放资源.stop()
+
+    with pytest.raises(RuntimeError, match="已释放") as 已释放异常:
+        _ = 已释放资源.session_factory
+
+    assert str(未配置异常.value) != str(已释放异常.value)
+    assert "绝密口令" not in str(未配置异常.value)
+    assert "绝密口令" not in str(已释放异常.value)
+
+
+@pytest.mark.asyncio
+async def test_停止幂等且状态不回退() -> None:
+    """``stop()`` 重复调用是空操作 —— 状态**不回退**到「未启用」。"""
+    资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+    await 资源.start()
+
+    await 资源.stop()
+    await 资源.stop()
+
+    assert _当前状态(资源) is ResourceState.RELEASED
+
+
+@pytest.mark.asyncio
+async def test_释放失败向上抛出不被吞掉(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """资源自身的 ``stop()`` 释放失败时**向上抛** —— 不吞异常。
+
+    两层契约的里层：资源负责让真实失败原因可见，
+    由编排层的异常保护兜住（规格 §3.5）。
+    """
+    资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+    await 资源.start()
+    引擎 = 资源._engine
+    assert 引擎 is not None
+
+    async def _释放失败(self: object) -> None:
+        raise RuntimeError("释放失败")
+
+    monkeypatch.setattr(type(引擎), "dispose", _释放失败)
+
+    with pytest.raises(RuntimeError, match="释放失败"):
+        await 资源.stop()
+
+
+@pytest.mark.asyncio
+async def test_启动失败不留半初始化状态(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """建立过程失败 → **不留半初始化状态**（等价于「从未建立」）。"""
+    def _建引擎失败(settings: object) -> object:
+        raise RuntimeError("引擎创建失败")
+
+    monkeypatch.setattr(database_resource, "create_engine", _建引擎失败)
+
+    资源 = DatabaseResource(settings.build_app_settings(database_url=不可达数据库))
+
+    with pytest.raises(RuntimeError, match="引擎创建失败"):
+        await 资源.start()
+
+    assert _当前状态(资源) is ResourceState.DISABLED
+    assert 资源.configured is False
+    with pytest.raises(RuntimeError):
+        _ = 资源.session_factory

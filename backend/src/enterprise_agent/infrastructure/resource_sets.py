@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
-from enterprise_agent.infrastructure.lifecycle import ManagedResource
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceState
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 
@@ -41,14 +41,27 @@ class AppResources:
         """
         self.settings = settings
         self.started = False
+        self._state = ResourceState.DISABLED
+
+    @property
+    def name(self) -> str:
+        """资源标识 —— 用于就绪报告与诊断。"""
+        return "app"
+
+    @property
+    def state(self) -> ResourceState:
+        """资源状态 —— **内存态查询，不触发任何远端 IO**（规格 §3.3）。"""
+        return self._state
 
     async def start(self) -> None:
         """启动资源（当前无外部资源，仅标记状态）。"""
         self.started = True
+        self._state = ResourceState.ACTIVE
 
     async def stop(self) -> None:
         """释放资源（当前无外部资源，仅标记状态）。"""
         self.started = False
+        self._state = ResourceState.RELEASED
 
 
 def build_resources(settings: Settings) -> list[ManagedResource]:
