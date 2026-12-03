@@ -391,6 +391,27 @@ Key-Value 读写、不建缓存框架。Redis SDK 的 import **只允许**出现
 **未落地**：Redis 的任何业务语义（缓存策略 / Pub/Sub 封装 / Stream / 限流）、
 RabbitMQ / Milvus / MinIO 客户端。详见 ADR-0024。
 
+**Phase 0.5E-01 已落地（统一请求上下文与中间件）**：
+`shared/request_context.py`（`RequestContext` 冻结数据类 + `ContextVar` 持有者；
+字段集合是契约，恰为 `request_id` / `method` / `path` / `client_host`，**不承载**
+请求头 / 请求体 / query string / Cookie / 用户身份 / 租户）、`shared/exceptions/logging_markers.py`
+（异常「已被应用层记录」跨层标记）、`infrastructure/logging/request_id.py`
+（`RequestIdFilter`：记录**缺** `request_id` 时补写当前上下文，**不覆盖**既有
+`extra=` 显式值，无上下文时**不写空值**）、`infrastructure/logging/already_logged.py`
+（`AlreadyLoggedExceptionFilter`：丢弃应用层已记录过的那条 uvicorn 重复异常记录，
+**未经过错误边界的异常照常保留**）、`application/api/middleware.py`
+（`RequestContextMiddleware` 建立 / 双写 / 清理上下文 —— `scope["state"]` 与
+`ContextVar` 同源同值；ID 生成切 `new_uuid7()`；非法 / 超长上游 ID 静默替换且
+**不回显**）、`application/api/errors.py`（校验失败日志改用既有字段级明细，
+**不回显用户原值**；未预期异常记录后打「已记录」标记并**照旧上抛**）。
+**不变量**：中间件注册顺序与职责边界不变；响应头 `X-Request-ID`、CORS
+`expose_headers`、上游合规 ID 沿用行为不变；`deps.get_request_id` 与错误信封
+`request_id` 语义不变；无新增依赖 / 配置项 / 表结构变更。
+**未落地**：认证与租户上下文、独立 Trace ID、SSE 请求上下文、限流与审计
+（属 Phase 1+）。本阶段**不新增 ADR**（与 ADR-0015 / 0020 / 0021 方向一致）。
+阶段规格与票面见 `docs/development/phase-0.5e-01-request-context-and-middleware.md`
+与 `docs/development/phase-0.5e-01-tickets.md`。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：
@@ -515,7 +536,7 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
   psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地）+ `redis`（Phase 0.5D-01 落地），其余（aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架、数据库访问基础层与 Redis 客户端已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地）+ `redis`（Phase 0.5D-01 落地），其余（aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架、数据库访问基础层、Redis 客户端与统一请求上下文/中间件已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 

@@ -31,15 +31,22 @@
 | `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | **已实现**（已提交 `b1d3eab`、未关票） |
 | `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | **已实现**（已提交 `6ddf907`、未关票） |
 | `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | **已实现**（已提交 `d9d5dc5`、未关票） |
-| `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | 未开工 |
+| `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | **已实现**（提交：即本票 T07 的提交；未关票） |
 
 > 全部 7 张票的标签为 `ready-for-agent`（规格与拆分结果已确认并开工）。
 > **票的关闭由项目负责人决定**，不由实现者代办。
 > 依赖边已用 GitHub **原生 blocked-by** 表达 —— 前置票未关闭时，后续票在前沿
 > 视图中不可领取。
 
-**当前前沿**：#39 ~ #44 均已实现（未关票）→ 下一张可开工的是 **#45（T07）**，
-其前置 #39 ~ #44 的代码已全部就位。
+**当前前沿**：#39 ~ #45 均已实现（未关票）—— **Phase 0.5E-01 全部 7 张票的代码
+与文档已就位**，等待项目负责人确认与关票。
+
+**落地说明**：本阶段**不新增 ADR**（规格 D18）；实现分布在
+`shared/request_context.py`、`shared/exceptions/logging_markers.py`、
+`infrastructure/logging/{request_id,already_logged}.py`、
+`application/api/{middleware,errors}.py` —— 详见
+[`phase-0.5e-01-request-context-and-middleware.md`](./phase-0.5e-01-request-context-and-middleware.md)
+的规格与 `CLAUDE.md` §7 的阶段落地描述。
 
 > 票的**关闭**由项目负责人决定，不由实现者代办。
 >
@@ -61,7 +68,7 @@
 **可立即开始**：`#39`（无前置，是唯一的收敛起点）—— **已实现**。
 **下一步**：`#40`（依赖 #39）—— **已实现**；其后 `#41` —— **已实现**；
 其后 `#42` —— **已实现**；其后 `#43` —— **已实现**；其后 `#44` —— **已实现**；
-当前可开工的是 **`#45`（T07）**。
+其后 `#45`（T07）—— **已实现** —— 本阶段全部票据已完成。
 **#41 与 #42 串行**：`#42` 需要 `#41` 已把 Filter 接入 `configure_logging` ——
 两者都改 `infrastructure/logging/setup.py`，并行会冲突，故显式串行。
 **#43 / #44** 在核心行为落地后并行推进；**#45** 收尾。
@@ -432,10 +439,37 @@ ASGI 调用）。
 
 **验收标准**
 
-- [ ] `CLAUDE.md` 的阶段落地描述与实际代码状态一致（含新增模块路径）
-- [ ] 规格文档状态更新为已确认，且**未擅自改写**其技术内容
-- [ ] 本页「票一览」补齐 Issue 号与实现状态
-- [ ] 文档中不出现「已通过」但实际未跑的测试声明
+- [x] `CLAUDE.md` 的阶段落地描述与实际代码状态一致（含新增模块路径）
+- [x] 规格文档状态更新为已确认，且**未擅自改写**其技术内容
+- [x] 本页「票一览」补齐 Issue 号与实现状态
+- [x] 文档中不出现「已通过」但实际未跑的测试声明
+
+**实际落地**（T07 实施记录）
+
+- `CLAUDE.md` §7 新增「Phase 0.5E-01 已落地（统一请求上下文与中间件）」段落，
+  列出本阶段的新增 / 修改模块路径、不变量与**未落地**项；§11 的依赖现状句
+  同步补入「统一请求上下文/中间件」。
+- 规格文档页眉状态由「待人工确认」更新为「已确认（已实现）」，**交付性质**
+  一行改为指向本页（规格页不再自称「唯一交付物」）；A1~A14 验收清单勾选，
+  并追加「验收证据的层次区分」小节 —— 明确「uvicorn 重复记录被丢弃」只有
+  单元层证据、「未跑全量」。
+- 本页「票一览」的 T07 行与「当前前沿」「推荐实施顺序」同步为已实现。
+- 规格的**技术内容**（D1~D18、覆盖矩阵、流程图、测试策略）**未作改写**。
+
+**本次执行的测试**（如实记录）：
+
+```text
+uv run pytest tests/unit/test_request_context.py tests/unit/test_error_handling.py \
+                tests/unit/test_logging_setup.py tests/unit/test_architecture_imports.py -q
+  → 107 passed
+uv run pytest tests/integration/api/ -q
+  → 28 passed
+uv run ruff check .    → All checks passed!
+uv run mypy            → Success: no issues found in 135 source files
+```
+
+**未跑**：全量单元 / 全量集成 / 评测集 —— 本阶段不触碰数据库、Redis、
+RabbitMQ 路径，无回归面（沿用规格「必跑测试集」的判断）。
 
 ---
 
@@ -542,7 +576,7 @@ ASGI 调用）。
    红线（口令进日志）。**已实现 `b1d3eab`**
 5. **T05** / **T06** —— 可并行：前者是静态守卫，后者是跨切面端到端验收。
    **T05 已实现 `6ddf907`；T06 已实现 `d9d5dc5`**
-6. **T07** —— 收尾同步文档。**← 当前前沿（T07）**
+6. **T07** —— 收尾同步文档。**已实现**（提交：即本票 T07 的提交）
 
 ---
 
