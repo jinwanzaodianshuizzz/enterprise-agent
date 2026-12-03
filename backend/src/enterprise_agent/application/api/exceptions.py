@@ -132,6 +132,28 @@ class UpstreamError(HttpBusinessError):
     category = ErrorCategory.UPSTREAM_ERROR
 
 
+class DependencyUnavailableError(HttpBusinessError):
+    """当前**不可用**的依赖 —— HTTP 503。
+
+    **语义**：服务本身正常，但**它依赖的某项能力此刻用不了**
+    （Redis 未启用 / 已释放、限流触发等）—— 调用方稍后重试有意义。
+
+    **与 :class:`UpstreamError` 的区别**：``UpstreamError`` 是**上游返回了
+    失败结果**（502）；本类是**依赖不具备**（503）。两者共用
+    ``UPSTREAM_ERROR`` 分类（``CLAUDE.md`` §5.6 的九个分类**不新增**，
+    映射表允许 ``UPSTREAM_ERROR`` → 502 / 503），但**错误码不同** ——
+    调用方据此区分「上游坏了」与「依赖没开」。
+
+    **为什么不落成 500**：500 的语义是「服务端内部错误」——
+    未配置 Redis 是**部署形态**而非代码缺陷，落成 500 会让运维从
+    「查日志里的堆栈」开始，而实际只需要看一眼 ``EA_REDIS_URL``。
+    """
+
+    code = "DEPENDENCY_UNAVAILABLE"
+    category = ErrorCategory.UPSTREAM_ERROR
+    status_code = 503
+
+
 def status_for_exception(exc: EnterpriseAgentError) -> int:
     """按异常实例推导 HTTP 状态码。
 
@@ -150,6 +172,7 @@ def status_for_exception(exc: EnterpriseAgentError) -> int:
 __all__ = [
     "ApprovalRequiredError",
     "AuthenticationError",
+    "DependencyUnavailableError",
     "HttpBusinessError",
     "PermissionDeniedError",
     "ResourceNotFoundError",

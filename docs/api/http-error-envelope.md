@@ -60,6 +60,14 @@
 | `UPSTREAM_ERROR` | 502 / 503 |
 | `INTERNAL_ERROR` | 500 |
 
+**`UPSTREAM_ERROR` 下的两种 `code`**：分类相同不代表语义相同 ——
+调用方按 `code` 分支，不看 `message` 文本。
+
+| `code` | HTTP 状态码 | 语义 |
+|---|---|---|
+| `UPSTREAM_ERROR` | 502 | **上游返回了失败结果**（业务系统 / 上游服务执行失败） |
+| `DEPENDENCY_UNAVAILABLE` | 503 | **依赖此刻不具备**（Redis 未启用 / 已释放）—— 服务本身正常，调用方重试有意义 |
+
 ## 探针路径
 
 规范路径（不在 `/api/v1` 版本前缀之下）：

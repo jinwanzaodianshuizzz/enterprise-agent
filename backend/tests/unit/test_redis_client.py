@@ -85,6 +85,88 @@ def test_拒绝非法端口() -> None:
         parse_redis_url("redis://127.0.0.1:99999/0")
 
 
+def test_端口越界的错误文本指明是端口问题() -> None:
+    """端口越界的错误文本**说清是端口**、并给出实际值。
+
+    **为什么不接受 CPython 的通用措辞**：``urlsplit`` 的 ``.port`` 属性
+    在端口越界时抛 ``ValueError("Port out of range 0-65535")`` ——
+    文本里既没有连接串也没有具体值，排障时看不出是哪个端口写错了。
+    """
+    with pytest.raises(RedisConfigurationError) as 异常:
+        parse_redis_url("redis://127.0.0.1:99999/0")
+
+    文本 = str(异常.value)
+    assert "端口" in 文本
+    assert "99999" in 文本
+
+
+def test_非数字端口被拒且错误文本可区分() -> None:
+    """端口不是整数 → 明确说「不是整数」，与「越界」**可区分**。
+
+    两类端口错误此前都落进 urlsplit 的同一个 ``ValueError`` ——
+    运维看不出是打错了字符还是写大了数值。
+    """
+    with pytest.raises(RedisConfigurationError) as 异常:
+        parse_redis_url("redis://127.0.0.1:notaport/0")
+
+    文本 = str(异常.value)
+    assert "不是整数" in 文本
+    assert "notaport" in 文本
+
+
+def test_端口为0被拒() -> None:
+    """端口 0 无效（``0 <= port`` 是合法 TCP 端口，但 Redis 端口不允许）。
+
+    端口范围是 ``1..65535`` —— 0 不在其中。
+    """
+    with pytest.raises(RedisConfigurationError) as 异常:
+        parse_redis_url("redis://127.0.0.1:0/0")
+
+    assert "端口" in str(异常.value)
+
+
+def test_空端口按缺省处理() -> None:
+    """``redis://host:`` → 端口视为未指定 → 走默认端口。
+
+    与 ``urlsplit`` 的 ``.port`` 语义一致（``host:`` → ``None``）。
+    """
+    端点 = parse_redis_url("redis://127.0.0.1:/0")
+
+    assert 端点.port == 6379
+
+
+def test_IPv6字面量的端口正确解析() -> None:
+    """``redis://[::1]:6379/0`` → 主机 ``::1``、端口 6379。
+
+    IPv6 字面量带方括号 —— 端口的切分必须按**最后一个** ``]`` 之后的
+    冒号，而不是按第一个冒号。
+    """
+    端点 = parse_redis_url("redis://[::1]:6379/0")
+
+    assert 端点.host == "::1"
+    assert 端点.port == 6379
+
+
+def test_IPv6字面量无端口走缺省() -> None:
+    """``redis://[::1]/0`` → 端口缺省 6379。"""
+    端点 = parse_redis_url("redis://[::1]/0")
+
+    assert 端点.host == "::1"
+    assert 端点.port == 6379
+
+
+def test_带口令的连接串端口解析正确() -> None:
+    """口令里含 ``:``（未编码）时，端口仍解析正确。
+
+    口令形如 ``:p:w@host:6379`` —— userinfo 必须按**最后一个** ``@``
+    切掉，否则端口会从口令里被切错。
+    """
+    端点 = parse_redis_url("redis://:p:w@127.0.0.1:6379/0")
+
+    assert 端点.port == 6379
+    assert 端点.password == "p:w"
+
+
 def test_拒绝非法库号() -> None:
     """库号不是整数 / 越界 → 配置错误。"""
     with pytest.raises(RedisConfigurationError):

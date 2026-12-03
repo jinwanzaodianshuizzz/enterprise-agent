@@ -160,12 +160,8 @@ def parse_redis_url(url: str) -> RedisEndpoint:
 
     try:
         parts = urlsplit(raw)
-        host = parts.hostname
-        port = parts.port
-        username = parts.username
-        raw_password = parts.password
     except ValueError as exc:
-        # urlsplit 对非法端口 / IPv6 字面量抛 ValueError
+        # urlsplit 本身只在 IPv6 字面量畸形时抛 ValueError
         raise RedisConfigurationError(f"EA_REDIS_URL 不是合法的连接串: {exc}") from exc
 
     scheme = parts.scheme.lower()
@@ -184,24 +180,76 @@ def parse_redis_url(url: str) -> RedisEndpoint:
             "连接参数一律用独立的 EA_REDIS_* 配置项表达"
             "（请删除连接串中的 ?... 部分）"
         )
+
+    host = parts.hostname
     if not host:
         raise RedisConfigurationError("EA_REDIS_URL 缺少主机名")
-    if port is not None and not 1 <= port <= 65535:
-        raise RedisConfigurationError(f"EA_REDIS_URL 端口超出 1..65535: {port}")
-    if username:
+
+    # **端口自己解析，不用 ``parts.port``** —— urlsplit 的 ``.port`` 属性在
+    # 端口越界 / 非数字时抛 ``ValueError``，错误文本是 CPython 的通用措辞
+    # （"Port out of range 0-65535"），排障时看不出是哪个连接串的问题。
+    # 自己取出端口**文本**后再校验，才能给出「端口不是整数」与
+    # 「端口超出 1..65535」两种**可区分**的错误。
+    port = _parse_port(_extract_port_text(parts.netloc))
+
+    if parts.username:
         # ACL 用户名不在本阶段的支持范围 —— 与其静默丢弃凭据，不如直接拒绝。
         raise RedisConfigurationError(
             "EA_REDIS_URL 不支持 ACL 用户名形态（redis://user:口令@host）—— "
             "本工程只使用口令认证"
         )
 
+    raw_password = parts.password
     return RedisEndpoint(
         host=host,
-        port=port or DEFAULT_REDIS_PORT,
+        port=port,
         db=_parse_db_index(parts.path),
         password=unquote(raw_password) if raw_password else None,
         tls=scheme == "rediss",
     )
+
+
+def _extract_port_text(netloc: str) -> str | None:
+    """从 ``netloc`` 里取出**端口文本**（未校验取值）。
+
+    ``netloc`` 形如 ``[:口令@]host[:port]``；IPv6 字面量带方括号
+    （``[::1]:6379``）。**未指定端口**返回 ``None``；
+    **写了但为空**（``host:``）同样按「未指定」处理 —— 与 ``urlsplit``
+    的 ``.port`` 语义一致。
+
+    **口令里可能有 ``:``**（未编码的密码）—— 因此必须先按**最后一个
+    ``@``** 切掉 userinfo，再谈端口。
+    """
+    # 去掉 userinfo（口令 / 用户名）：以**最后一个** ``@`` 为界。
+    host_part = netloc.rpartition("@")[2]
+    if host_part.startswith("["):
+        # IPv6 字面量：[::1]:6379
+        bracket = host_part.find("]")
+        if bracket < 0:
+            return None
+        remainder = host_part[bracket + 1 :]
+        if not remainder.startswith(":"):
+            return None
+        return remainder[1:]
+    if ":" not in host_part:
+        return None
+    return host_part.rsplit(":", 1)[1]
+
+
+def _parse_port(port_text: str | None) -> int:
+    """把端口**文本**解析成端口号。
+
+    :param port_text: 端口文本；``None`` 表示未指定。
+    :raises RedisConfigurationError: 端口不是整数，或超出 ``1..65535``。
+    """
+    if port_text is None or not port_text:
+        return DEFAULT_REDIS_PORT
+    if not port_text.isdigit():
+        raise RedisConfigurationError(f"EA_REDIS_URL 端口不是整数: {port_text}")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise RedisConfigurationError(f"EA_REDIS_URL 端口超出 1..65535: {port}")
+    return port
 
 
 def _parse_db_index(path: str) -> int:

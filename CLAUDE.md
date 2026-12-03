@@ -381,8 +381,11 @@ enterprise-agent/
 **不强制**配置；**Redis 不纳入 readiness 判定，绝不影响 liveness**。
 访问面**只有**原生 `redis.asyncio.Redis` 客户端与 `ping()` —— 不封装
 Key-Value 读写、不建缓存框架。Redis SDK 的 import **只允许**出现在
-`infrastructure/redis/**`（架构守卫按顶层包名前缀匹配）；业务层需要标注
-客户端类型时**经基础设施层**引用。测试资产：`compose.test.yaml` 的
+`infrastructure/redis/**`（架构守卫**规则五**按顶层包名前缀匹配，覆盖
+**全部**被扫描位置：业务包 / `shared/` / 其它基础设施子包 / 组合层）；
+业务层需要标注客户端类型时**经基础设施层**引用。**依赖不可用落 503**
+（`DependencyUnavailableError`）而非 500 —— Redis 生产不强制配置，
+「未启用」是部署形态而非代码缺陷。测试资产：`compose.test.yaml` 的
 `redis-test` 实例（tmpfs、端口 16379、独立一次性口令）、
 `tests/integration/redis/`（逐用例 key 前缀、`SCAN` 清理、失败留痕）。
 **未落地**：Redis 的任何业务语义（缓存策略 / Pub/Sub 封装 / Stream / 限流）、

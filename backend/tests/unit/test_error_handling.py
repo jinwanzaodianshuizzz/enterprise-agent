@@ -13,7 +13,11 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from enterprise_agent.application.api.app import create_app
-from enterprise_agent.application.api.exceptions import ValidationError, status_for_exception
+from enterprise_agent.application.api.exceptions import (
+    DependencyUnavailableError,
+    ValidationError,
+    status_for_exception,
+)
 from enterprise_agent.infrastructure.config.settings import Environment
 from enterprise_agent.shared.exceptions import EnterpriseAgentError
 
@@ -47,6 +51,13 @@ def _构造应用() -> FastAPI:
     @app.get("/_测试/未知异常")
     async def 未知异常路由() -> dict[str, str]:
         raise RuntimeError("内部细节：数据库口令 abc123")
+
+    @app.get("/_测试/依赖不可用")
+    async def 依赖不可用路由() -> dict[str, str]:
+        raise DependencyUnavailableError(
+            "Redis 未启用或已释放，相关能力当前不可用",
+            details={"原因": "Redis 客户端不可用：未配置 EA_REDIS_URL"},
+        )
 
     return app
 
@@ -132,6 +143,26 @@ async def test_业务异常返回对应状态与分类() -> None:
     _校验信封(主体)
     assert 主体["error"]["category"] == "VALIDATION_ERROR"
     assert 主体["error"]["message"] == "入参不合法"
+
+
+@pytest.mark.asyncio
+async def test_依赖不可用返回503且与上游失败可区分() -> None:
+    """依赖不可用 → 503；``code`` 与「上游返回失败」的 502 **可区分**。
+
+    两者共用 ``UPSTREAM_ERROR`` 分类（九个分类不新增），但语义不同 ——
+    调用方按 ``code`` 分支，不看 ``message`` 文本。
+    """
+    app = _构造应用()
+
+    async with asgi_client(app) as client:
+        response = await client.get("/_测试/依赖不可用")
+
+    assert response.status_code == 503
+    主体 = response.json()
+    _校验信封(主体)
+    assert 主体["error"]["category"] == "UPSTREAM_ERROR"
+    assert 主体["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert 主体["error"]["code"] != "UPSTREAM_ERROR"
 
 
 @pytest.mark.asyncio

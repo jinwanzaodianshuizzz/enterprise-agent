@@ -22,6 +22,7 @@ from __future__ import annotations
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
 from enterprise_agent.infrastructure.redis.client import Redis
@@ -101,15 +102,36 @@ def get_redis_client(request: Request) -> Redis:
     **本工程里 Redis 客户端的唯一取用入口**（Spec D4）。
 
     **未配置 ``EA_REDIS_URL`` 时的行为**：Redis 资源保持「未启用」，
-    取 ``client`` 会抛 ``RuntimeError``（与 ``get_session_factory()`` 一致）——
+    取 ``client`` 会抛 :class:`DependencyUnavailableError` ——
     **不静默伪造一个不可用的客户端**，也不引入「可选客户端 / 惰性降级」
     返回类型：静默降级会让「Redis 不可用」变成运行期的怪异行为，
     而不是明确的失败。
 
+    **为什么是 503 而不是 500**：Redis 在基线 §13.4 的定位是
+    缓存 / Pub/Sub / 限流 / 协调，**生产环境不强制配置** ——
+    「未配置 Redis」是**部署形态**，不是代码缺陷。落成 500 会让运维
+    从「查堆栈」开始，而实际只需要看一眼 ``EA_REDIS_URL``；
+    503 的语义是「服务正常，依赖此刻不可用」，调用方重试有意义。
+
+    **与 ``get_session_factory()`` 的差别**：数据库是**事实来源**，
+    生产环境缺 ``EA_DATABASE_URL`` 直接拒绝启动 —— 因此数据库取不到
+    工厂只可能是**装配异常**，落 500 是对的（见
+    :func:`get_session_factory`）。
+
     :param request: 当前请求。
-    :raises RuntimeError: 应用未装配 Redis 资源，或 Redis 未启用。
+    :raises RuntimeError: 应用未装配 Redis 资源 —— 装配流程异常（500）。
+    :raises DependencyUnavailableError: Redis 未启用或已释放（503）。
     """
-    return get_redis_resource(request).client
+    resource = get_redis_resource(request)
+    try:
+        return resource.client
+    except RuntimeError as exc:
+        # RedisResource 用裸 RuntimeError 表达「不可用」——
+        # 基础设施层不该认识 HTTP 语义，转换在接入层做。
+        raise DependencyUnavailableError(
+            "Redis 未启用或已释放，相关能力当前不可用",
+            details={"原因": str(exc)},
+        ) from exc
 
 
 __all__ = [

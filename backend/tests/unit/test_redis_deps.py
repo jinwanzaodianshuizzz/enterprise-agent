@@ -21,8 +21,10 @@ from enterprise_agent.application.api.deps import (
     get_redis_resource,
     get_session_factory,
 )
+from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.infrastructure.redis.client import Redis
 from enterprise_agent.infrastructure.redis.resource import RedisResource
+from enterprise_agent.shared.enums import ErrorCategory
 
 from .. import settings
 
@@ -49,10 +51,14 @@ async def test_未装配时取资源抛错() -> None:
 
 @pytest.mark.asyncio
 async def test_未启用时取客户端抛错() -> None:
-    """未配置 ``EA_REDIS_URL`` → 抛 ``RuntimeError``，**不返回假客户端**。
+    """未配置 ``EA_REDIS_URL`` → 抛 ``DependencyUnavailableError``，**不返回假客户端**。
 
     资源已登记（lifespan 已运行）但保持「未启用」——
-    与 ``get_session_factory()`` 的既有口径一致（不静默伪造不可用对象）。
+    **不静默伪造不可用对象**。
+
+    **为什么不是裸 ``RuntimeError``**：裸异常会落成 500「服务器内部错误」，
+    而「Redis 未启用」是**部署形态**而非代码缺陷 —— 落成 503
+    （依赖此刻不可用）才能让运维一眼看出该看 ``EA_REDIS_URL``。
     """
     app = create_app(settings.build_app_settings())
 
@@ -60,8 +66,28 @@ async def test_未启用时取客户端抛错() -> None:
         资源 = get_redis_resource(_请求(app))
         assert 资源.configured is False
 
-        with pytest.raises(RuntimeError):
+        with pytest.raises(DependencyUnavailableError) as 异常:
             get_redis_client(_请求(app))
+
+    assert 异常.value.http_status_code == 503
+    assert 异常.value.code == "DEPENDENCY_UNAVAILABLE"
+    assert 异常.value.category is ErrorCategory.UPSTREAM_ERROR
+
+
+@pytest.mark.asyncio
+async def test_未启用时的错误文本不含口令() -> None:
+    """错误文本与内部诊断都**不含明文口令**。
+
+    内部诊断进 ``details``，只写日志；``message`` 面向调用方。
+    """
+    app = create_app(settings.build_app_settings())
+
+    async with LifespanManager(app):
+        with pytest.raises(DependencyUnavailableError) as 异常:
+            get_redis_client(_请求(app))
+
+    assert "绝密" not in 异常.value.message
+    assert "绝密" not in str(异常.value.details)
 
 
 @pytest.mark.asyncio

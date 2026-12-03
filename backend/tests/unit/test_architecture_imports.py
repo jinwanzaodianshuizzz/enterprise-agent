@@ -5,12 +5,19 @@
 
 1. **业务包不得直接 import 底层存储驱动**
    （``runtime/**`` / ``application/**`` / ``harness/**`` 不得 import
-   ``psycopg`` / ``psycopg2`` / ``asyncpg`` / ``redis``）；
+   ``psycopg`` / ``psycopg2`` / ``asyncpg``）；
 2. **基础设施层不得反向依赖业务层**
    （``infrastructure/**`` 不得 import ``application`` / ``runtime`` / ``harness``）。
 
 另附三条同源规则：源码中不得出现 ``create_all`` / ``drop_all``；
 依赖声明中不得出现 Alembic；动态导入必须**显式登记**。
+
+**第五条规则（Redis SDK 归属唯一）**：``redis`` 的 import **只允许**出现在
+``infrastructure/redis/**`` —— 覆盖**全部**被扫描位置（业务包 / ``shared/`` /
+其它基础设施子包 / 组合层 ``apps/``）。规则一只覆盖业务包，而 ``shared/``
+与 ``apps/`` 同样能自建裸 ``ConnectionPool`` 绕过
+:class:`~enterprise_agent.infrastructure.redis.client.RedactedConnectionPool`
+的 ``repr`` 脱敏 —— 明文口令进日志（``CLAUDE.md`` §4 红线 11 / 14）。
 
 **为什么用 AST 而不是文本 grep**：文本扫描会命中注释与文档字符串 ——
 本仓库的注释全是中文，经常正当地提到 ``psycopg`` / ``create_all``
@@ -44,13 +51,17 @@ pytestmark = pytest.mark.unit
 
 #: 底层存储驱动 —— 业务包**不得**直接 import。
 #:
-#: **按顶层包名前缀匹配**（Spec D9）：``import redis`` / ``import redis.asyncio``
-#: / ``from redis.asyncio import Redis`` 一律命中 —— 判定只看 import 语句的
+#: **按顶层包名前缀匹配**（Spec D9）：``import psycopg`` / ``import psycopg2``
+#: / ``import asyncpg`` 一律命中 —— 判定只看 import 语句的
 #: **模块路径**，与被导入的具体名字无关。
 #:
-#: Redis SDK 的合法归属只有 ``infrastructure/redis/**``（规则一只作用于
-#: 业务包，基础设施层天然豁免）。
-禁用驱动 = frozenset({"psycopg", "psycopg2", "asyncpg", "redis"})
+#: **Redis SDK 不在此列**：它的归属约束更强（唯一归属，见
+#: :data:`Redis归属路径段` 与规则五），由规则五统一管 —— 否则同一次违规
+#: 会被两条规则各报一次，噪音淹没真问题。
+禁用驱动 = frozenset({"psycopg", "psycopg2", "asyncpg"})
+
+#: Redis SDK 的**唯一合法归属**（ADR-0024 D5-5）：``infrastructure/redis/``。
+Redis归属路径段 = ("infrastructure", "redis")
 
 #: 基础设施层**不得**反向依赖的业务层包名。
 业务层包名 = frozenset({"application", "runtime", "harness"})
@@ -192,6 +203,23 @@ def 是基础设施文件(路径: Path) -> bool:
     return 所属包(路径) == "infrastructure"
 
 
+def 归属路径段(路径: Path) -> tuple[str, ...]:
+    """取路径相对 ``enterprise_agent/`` 的**包路径段**。
+
+    ``src/enterprise_agent/infrastructure/redis/client.py``
+    → ``("infrastructure", "redis")``。
+
+    组合层（``apps/``）没有 ``enterprise_agent`` 段 —— 返回空元组，
+    表示「不在 ``enterprise_agent`` 包内」，从而**不**落在任何
+    基础设施归属里。
+    """
+    段 = 路径.parts
+    for 序 in range(len(段) - 1):
+        if 段[序] == "enterprise_agent":
+            return tuple(段[序 + 1 : -1])
+    return ()
+
+
 def 规则一_业务包不得直连驱动(路径: Path, 源码: str) -> list[违规记录]:
     """业务包不得 import ``psycopg`` / ``psycopg2`` / ``asyncpg``。"""
     if not 是业务包文件(路径):
@@ -206,6 +234,41 @@ def 规则一_业务包不得直连驱动(路径: Path, 源码: str) -> list[违
                     说明=f"业务包不得直接 import {记录.模块}（须走基础设施层）",
                 )
             )
+    return 违规
+
+
+def 规则五_Redis归属唯一(路径: Path, 源码: str) -> list[违规记录]:
+    """Redis SDK 的 import **只允许**出现在 ``infrastructure/redis/`` 下。
+
+    **为什么需要这条独立规则**：规则一只覆盖业务包（``runtime`` /
+    ``application`` / ``harness``），而 ``shared/``、``apps/``（组合层）
+    与其它基础设施子包都不在其内 —— 它们同样可以 ``import redis``
+    自建裸 ``ConnectionPool``，从而绕过
+    :class:`~enterprise_agent.infrastructure.redis.client.RedactedConnectionPool`
+    的 ``repr`` 脱敏：一次 ``logger.debug("pool=%s", pool)`` 就把明文口令
+    写进日志（``CLAUDE.md`` §4 红线 11 / 14）。
+
+    **判定口径**：import 的**顶层包名**是 ``redis`` 即命中
+    （``import redis`` / ``import redis.asyncio`` /
+    ``from redis.asyncio import Redis`` 一律算），与被导入的具体名字无关。
+    """
+    违规: list[违规记录] = []
+    for 记录 in 收集导入(源码):
+        if 顶层模块(记录.模块) != "redis":
+            continue
+        if 归属路径段(路径)[: len(Redis归属路径段)] == Redis归属路径段:
+            continue
+        违规.append(
+            违规记录(
+                规则="Redis SDK 归属越界",
+                位置=f"{路径}:{记录.行号}",
+                说明=(
+                    f"Redis SDK 的 import 只允许出现在 "
+                    f"{'/'.join(Redis归属路径段)}/ 下（ADR-0024 D5-5）—— "
+                    f"此处 import {记录.模块}"
+                ),
+            )
+        )
     return 违规
 
 
@@ -256,23 +319,76 @@ def 规则三_禁止create_all与drop_all(源码: str, 位置: str) -> list[违�
     return 违规
 
 
-def _动态导入目标(节点: ast.Call) -> str | None:
-    """取出动态导入的目标模块名（非字面量则返回 ``None``）。"""
+def _动态导入绑定(源码: str) -> tuple[set[str], set[str]]:
+    """收集源码里**绑定了导入函数**的名字。
+
+    返回 ``(importlib 模块别名集合, 导入函数名别名集合)``。
+
+    **为什么要收集别名**：只认 ``importlib.import_module(...)`` 会漏掉
+    ``from importlib import import_module`` 之后的 ``import_module(...)``，
+    以及 ``import importlib as il`` 之后的 ``il.import_module(...)`` ——
+    绕过方式都是同一个：**换个名字再调**。
+    """
+    模块别名: set[str] = set()
+    函数别名: set[str] = {"__import__"}  # 内建的 ``__import__`` 恒为动态导入
+    for 节点 in ast.walk(_解析(源码)):
+        if isinstance(节点, ast.Import):
+            for 别名 in 节点.names:
+                if 别名.name == "importlib":
+                    模块别名.add(别名.asname or "importlib")
+                elif 别名.name == "__import__":
+                    函数别名.add(别名.asname or "__import__")
+        elif isinstance(节点, ast.ImportFrom):
+            if 节点.module != "importlib":
+                continue
+            for 别名 in 节点.names:
+                if 别名.name in {"import_module", "__import__"}:
+                    函数别名.add(别名.asname or 别名.name)
+    return 模块别名, 函数别名
+
+
+def _动态导入目标(
+    节点: ast.Call, 模块别名: set[str], 函数别名: set[str]
+) -> tuple[bool, str | None]:
+    """判定一个调用是否为动态导入，并取出其目标模块名。
+
+    返回 ``(是否为动态导入, 目标模块名)``：
+
+    - 目标为**字面量字符串** → 取其值；
+    - 目标**不是字面量** → 目标为 ``None`` —— 意味着**无法登记**，
+      调用方必须把它判违规（见 :func:`规则四_动态导入必须显式登记`）。
+    """
     函数 = 节点.func
-    是导入函数 = (
+    是导入调用 = (
         isinstance(函数, ast.Attribute)
         and 函数.attr in {"import_module", "__import__"}
         and isinstance(函数.value, ast.Name)
-        and 函数.value.id in {"importlib", "__import__"}
-    ) or (isinstance(函数, ast.Name) and 函数.id == "__import__")
-    if not 是导入函数:
-        return None
+        and 函数.value.id in 模块别名
+    ) or (isinstance(函数, ast.Name) and 函数.id in 函数别名)
+    if not 是导入调用:
+        return False, None
     if not 节点.args:
-        return None
+        return True, None
     首参 = 节点.args[0]
     if isinstance(首参, ast.Constant) and isinstance(首参.value, str):
-        return 首参.value
-    return None
+        return True, 首参.value
+    return True, None
+
+
+def 收集动态导入(源码: str) -> list[tuple[int, str | None]]:
+    """收集源码中的全部动态导入调用 → ``(行号, 目标模块名)``。
+
+    目标为 ``None`` 表示**目标不是字面量**（变量 / 拼接 / 函数调用）。
+    """
+    模块别名, 函数别名 = _动态导入绑定(源码)
+    结果: list[tuple[int, str | None]] = []
+    for 节点 in ast.walk(_解析(源码)):
+        if not isinstance(节点, ast.Call):
+            continue
+        是导入, 目标 = _动态导入目标(节点, 模块别名, 函数别名)
+        if 是导入:
+            结果.append((节点.lineno, 目标))
+    return 结果
 
 
 def 规则四_动态导入必须显式登记(
@@ -281,20 +397,31 @@ def 规则四_动态导入必须显式登记(
     """动态导入必须**显式登记**在白名单里。
 
     未登记的动态导入一律判违规 —— 「扫不到就算过」不构成放行。
+
+    **目标不是字面量时同样判违规**：目标来自变量 / 拼接 / 函数调用时，
+    守卫**无法知道**导入的是什么，也就无从登记 —— 放行等于「扫不到就算过」。
+    白名单里登记的是**具体模块名**，登记不了「一个运行时才知道的名字」。
     """
     违规: list[违规记录] = []
     允许 = 白名单.get(_相对键(路径), frozenset())
-    for 节点 in ast.walk(_解析(源码)):
-        if not isinstance(节点, ast.Call):
-            continue
-        目标 = _动态导入目标(节点)
+    for 行号, 目标 in 收集动态导入(源码):
         if 目标 is None:
+            违规.append(
+                违规记录(
+                    规则="动态导入未登记",
+                    位置=f"{路径}:{行号}",
+                    说明=(
+                        "动态导入的目标不是字面量常量 —— 守卫无法判定导入的是什么，"
+                        "不得放行（请改为字面量，或改用静态 import）"
+                    ),
+                )
+            )
             continue
         if 目标 not in 允许:
             违规.append(
                 违规记录(
                     规则="动态导入未登记",
-                    位置=f"{路径}:{节点.lineno}",
+                    位置=f"{路径}:{行号}",
                     说明=f"动态导入 {目标}() 必须在守卫白名单中显式登记",
                 )
             )
@@ -322,6 +449,7 @@ def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违
         违规.extend(规则二_基础设施不得反向依赖业务层(路径, 源码))
         违规.extend(规则三_禁止create_all与drop_all(源码, str(路径)))
         违规.extend(规则四_动态导入必须显式登记(路径, 源码, 白名单))
+        违规.extend(规则五_Redis归属唯一(路径, 源码))
     return 违规
 
 
@@ -406,26 +534,30 @@ def test_规则一_TYPE_CHECKING中的驱动导入同样计入(tmp_path: Path) -
 
 
 # --------------------------------------------------------------------------------------
-# 规则一（Redis 扩展）：Phase 0.5D-01 · EA-05D01-T08 · Issue #35
+# 规则五：Redis SDK 归属唯一（Phase 0.5D-01 · EA-05D01-T08 · Issue #35）
 # --------------------------------------------------------------------------------------
 
 
-def test_规则一_业务包import_redis被检出(tmp_path: Path) -> None:
-    """反例：业务包 import ``redis`` → 检出（顶层包名前缀匹配）。"""
+def test_规则五_业务包import_redis被检出(tmp_path: Path) -> None:
+    """反例：业务包 import ``redis`` → 检出（顶层包名前缀匹配）。
+
+    Redis 的归属约束由**规则五**统一表达（归属唯一，比业务包豁免更强），
+    因此这里由规则五负责判定。
+    """
     路径 = _写临时文件(
         tmp_path / "enterprise_agent" / "runtime" / "bad.py",
         "bad.py",
         "import redis\n",
     )
 
-    违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+    违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
     assert 违规, "业务包 import redis 未被检出"
-    assert 违规[0].规则 == "业务包驱动直连"
+    assert 违规[0].规则 == "Redis SDK 归属越界"
     assert "redis" in 违规[0].说明
 
 
-def test_规则一_业务包import_redis子模块同样被检出(tmp_path: Path) -> None:
+def test_规则五_业务包import_redis子模块同样被检出(tmp_path: Path) -> None:
     """反例：``import redis.asyncio`` / ``from redis.asyncio import Redis`` 同样违规。
 
     判定按**顶层包名前缀**匹配 —— 与被导入的具体名字无关。
@@ -436,11 +568,11 @@ def test_规则一_业务包import_redis子模块同样被检出(tmp_path: Path)
             "bad.py",
             源码,
         )
-        违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+        违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
         assert 违规, f"{源码.strip()} 未被检出"
 
 
-def test_规则一_基础设施redis目录import_redis不违规(tmp_path: Path) -> None:
+def test_规则五_基础设施redis目录import_redis不违规(tmp_path: Path) -> None:
     """正例：``infrastructure/redis/`` 可以 import ``redis``。
 
     Redis SDK 的合法归属只有基础设施层（Issue #35 第 2 条）。
@@ -451,10 +583,10 @@ def test_规则一_基础设施redis目录import_redis不违规(tmp_path: Path) 
         "from redis.asyncio import Redis\n",
     )
 
-    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
 
 
-def test_规则一_业务包经基础设施层引用Redis类型不违规(tmp_path: Path) -> None:
+def test_规则五_业务包经基础设施层引用Redis类型不违规(tmp_path: Path) -> None:
     """正例：业务包**经基础设施层**引用客户端类型 → 不违规。
 
     ``from enterprise_agent.infrastructure.redis.client import Redis``
@@ -466,18 +598,78 @@ def test_规则一_业务包经基础设施层引用Redis类型不违规(tmp_pat
         "from enterprise_agent.infrastructure.redis.client import Redis\n",
     )
 
-    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
 
 
-def test_规则一_业务包提到redis的注释不误伤(tmp_path: Path) -> None:
+def test_规则五_shared包import_redis被检出(tmp_path: Path) -> None:
+    """反例：``shared/`` import ``redis`` → 检出。
+
+    **这是规则五存在的理由**：``shared/`` 不在规则一的业务包范围内，
+    但它同样能自建裸 ``ConnectionPool``，绕过
+    :class:`RedactedConnectionPool` 的 ``repr`` 脱敏 —— 明文口令进日志。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        "bad.py",
+        "import redis.asyncio\n",
+    )
+
+    违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "shared 包 import redis 未被检出"
+    assert 违规[0].规则 == "Redis SDK 归属越界"
+
+
+def test_规则五_组合层import_redis被检出(tmp_path: Path) -> None:
+    """反例：组合层（``apps/``）import ``redis`` → 检出。
+
+    组合层同样不在规则一的业务包范围内。
+    """
+    路径 = _写临时文件(
+        tmp_path / "apps" / "api" / "bad.py",
+        "bad.py",
+        "from redis.asyncio import Redis\n",
+    )
+
+    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+
+
+def test_规则五_其它基础设施子包import_redis被检出(tmp_path: Path) -> None:
+    """反例：``infrastructure/database/`` import ``redis`` → 检出。
+
+    「在基础设施层」不等于「在 Redis 归属目录里」—— 归属是**唯一**的。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database" / "bad.py",
+        "bad.py",
+        "import redis\n",
+    )
+
+    违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "其它基础设施子包 import redis 未被检出"
+
+
+def test_规则五_TYPE_CHECKING中的redis导入同样计入(tmp_path: Path) -> None:
+    """反例：``if TYPE_CHECKING:`` 里的 redis import **同样**算违规。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        "bad.py",
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import redis\n",
+    )
+
+    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+
+
+def test_规则五_提到redis的注释不误伤(tmp_path: Path) -> None:
     """正例：注释 / docstring 里提到 ``redis`` **不**算 import。"""
     路径 = _写临时文件(
-        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        tmp_path / "enterprise_agent" / "shared" / "ok.py",
         "ok.py",
         '"""本模块不直接使用 redis —— 走基础设施层。"""\n\n# 曾经用过 redis，后来移除\n',
     )
 
-    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
 
 
 def test_TYPE_CHECKING标记本身正确() -> None:
@@ -632,6 +824,64 @@ def test_规则四_已登记的动态导入放行(tmp_path: Path) -> None:
     assert 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), 白名单) == []
 
 
+def test_规则四_from导入的import_module同样被检出(tmp_path: Path) -> None:
+    """反例：``from importlib import import_module`` 后的调用 → 检出。
+
+    只认 ``importlib.import_module(...)`` 的写法会被这一形态绕过。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "dyn.py",
+        "dyn.py",
+        "from importlib import import_module\n\n模块 = import_module('os')\n",
+    )
+
+    违规 = 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), {})
+
+    assert 违规, "from importlib import import_module 的调用未被检出"
+    assert "os" in 违规[0].说明
+
+
+def test_规则四_importlib别名同样被检出(tmp_path: Path) -> None:
+    """反例：``import importlib as il`` 后的 ``il.import_module(...)`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "dyn.py",
+        "dyn.py",
+        "import importlib as il\n\n模块 = il.import_module('os')\n",
+    )
+
+    assert 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), {})
+
+
+def test_规则四_非常字面量目标判违规(tmp_path: Path) -> None:
+    """反例：目标来自变量 → **判违规**，不得因「扫不到」而放行。
+
+    守卫无法知道运行时导入的是什么 —— 放行等于「扫不到就算过」，
+    与本规则的承诺相悖。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "dyn.py",
+        "dyn.py",
+        "import importlib\n\n名称 = 'os'\n模块 = importlib.import_module(名称)\n",
+    )
+
+    违规 = 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), {})
+
+    assert 违规, "非常字面量的动态导入目标未被检出"
+    assert "不是字面量" in 违规[0].说明
+
+
+def test_规则四_已登记的别名形态放行(tmp_path: Path) -> None:
+    """正例：别名形态的动态导入同样能被白名单登记放行。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "dyn.py",
+        "dyn.py",
+        "from importlib import import_module\n\n模块 = import_module('os')\n",
+    )
+    白名单 = {_相对键(路径): frozenset({"os"})}
+
+    assert 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), 白名单) == []
+
+
 # --------------------------------------------------------------------------------------
 # 依赖声明：不得出现 Alembic
 # --------------------------------------------------------------------------------------
@@ -733,11 +983,9 @@ def test_白名单登记项与真实源码一致() -> None:
     for 根 in (源码根, 组合层根):
         for 路径 in sorted(根.rglob("*.py")):
             源码 = 路径.read_text(encoding="utf-8")
-            for 节点 in ast.walk(_解析(源码)):
-                if isinstance(节点, ast.Call):
-                    目标 = _动态导入目标(节点)
-                    if 目标 is not None:
-                        实际动态导入.setdefault(_相对键(路径), set()).add(目标)
+            for _行号, 目标 in 收集动态导入(源码):
+                if 目标 is not None:
+                    实际动态导入.setdefault(_相对键(路径), set()).add(目标)
 
     陈旧 = {
         键: sorted(允许 - 实际动态导入.get(键, set()))

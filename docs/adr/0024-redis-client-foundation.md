@@ -153,8 +153,15 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
   `find_database_resource()` 同构。
 - **应用状态**：`app.state.redis`（与 `app.state.database` 对称）。
 - **依赖注入**：`application/api/deps.py` 增 `get_redis_resource(request)` 与
-  `get_redis_client(request)`；**未装配或未启用时抛 `RuntimeError`** ——
-  与 `get_session_factory()` 的既有口径一致（不静默伪造一个不可用的客户端）。
+  `get_redis_client(request)`；**未装配时抛 `RuntimeError`**（装配流程异常 → 500），
+  **未启用 / 已释放时抛 `DependencyUnavailableError`**（HTTP 503）——
+  **不静默伪造一个不可用的客户端**。
+  **为什么 Redis 是 503 而数据库是 500**：Redis 在基线 §13.4 的定位是
+  缓存 / Pub/Sub / 限流 / 协调，**生产环境不强制配置**（D2）——
+  「未配置 Redis」是**部署形态**而非代码缺陷，503 的语义是
+  「服务正常，依赖此刻不可用」；而数据库是**事实来源**、生产环境缺
+  `EA_DATABASE_URL` 直接拒绝启动，取不到会话工厂只可能是**装配异常**，
+  落 500 才对。
 - **访问能力最小集**：`client`（原生 `redis.asyncio.Redis`）、`ping()`、
   `configured`。**明确不封装**：Key-Value 读写助手、序列化策略、缓存装饰器、
   业务 key 前缀管理器、Lua 脚本封装、重试与熔断。
@@ -181,7 +188,7 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
 | D5-3 | **校验失败时的错误文本** | `Settings` 开启 `hide_input_in_errors=True`：pydantic 默认会把 `input_value` 写进 `ValidationError` 文本，那会让**明文口令**随异常栈进日志（`CLAUDE.md` §4 红线 11 / 14）。该开关同时关闭了 `EA_DATABASE_URL` 的同类泄露。**但该开关只影响 `str(异常)`** —— `exc.errors()` / `exc.json()` 仍带明文 `input`，而这正是异常处理器与日志实际记录的形态。因此 `Settings` 另有 `model_validator(mode="wrap")` 把整轮校验错误经 `sanitize_validation_error()` 重建：机密字段（`database_url` / `redis_url`）与模型级错误的 `input` 换成 `<已脱敏>`、`ctx` 一并丢弃（`ctx` 可能夹带原始值）；**其余字段的 `type` / `loc` / `msg` / `input` / `ctx` 原样保留** —— 例如 `greater_than_equal` 的阈值 `ctx`（`{"ge": 1}`）是有效诊断信息，不该因脱敏而丢失；**异常类型仍是 `ValidationError`** |
 | D5-6 | **端点 / 连接串 / 连接池的 repr 脱敏** | redis-py 的 `Redis.__repr__` 内嵌 `ConnectionPool.__repr__`，而后者**把 `connection_kwargs` 原样拼进字符串** —— 实测输出含 `password=明文口令`。一次 `logger.debug("pool=%s", pool)` 就能把口令写进日志（`CLAUDE.md` §4 红线 11 / 14）。因此：`RedisEndpoint` 自定义 `__repr__`（口令以 `***` 占位）；连接池改用 `RedactedConnectionPool` 子类（**只覆写 `__repr__`，不代理任何 redis-py API** —— 不是「客户端包装类」，不违反 D3）；`RedisResource` 另提供 `redacted_url()` 显式诊断出口（与 `DatabaseResource.redacted_url()` 同口径）。掩码按**键集合**（`password` / `username` / `ssl_password` / `credential_provider`）而非单个字面量 —— `connection_kwargs` 是 redis-py 的**可扩展**字典，只认字面量 `'password'` 等于把「新增一个凭据参数」变成「新增一处明文泄露点」，而池的 `repr` 是这条防线上唯一可打印的形态。口令**仍留在 `connection_kwargs` 里**（AUTH 需要它）—— 脱敏只保证「可打印形态」不含明文，不改变连接行为 |
 | D5-4 | **测试实例隔离** | `compose.test.yaml` 增独立 `redis-test` 实例（`redis:7-alpine`、tmpfs 数据目录、宿主机端口 16379、独立一次性口令）；每用例独立 key 前缀 `ea_test:<唯一 ID>:`，清理一律用 **`SCAN`** 迭代（`KEYS` 会阻塞 Redis 主线程）；用例失败时**保留**现场并打印脱敏清理命令 |
-| D5-5 | **Redis 客户端的 import 归属** | 只允许出现在 `infrastructure/redis/**`；架构守卫按**顶层包名前缀**匹配（`import redis` / `import redis.asyncio` / `from redis.asyncio import Redis` 一律命中），`TYPE_CHECKING` 块同样计入 |
+| D5-5 | **Redis 客户端的 import 归属** | 只允许出现在 `infrastructure/redis/**`；架构守卫按**顶层包名前缀**匹配（`import redis` / `import redis.asyncio` / `from redis.asyncio import Redis` 一律命中），`TYPE_CHECKING` 块同样计入。**覆盖范围是全部被扫描位置**（业务包 / `shared/` / 其它基础设施子包 / 组合层 `apps/`）—— 归属是**唯一**的，不是「业务包豁免、其它位置随便」 |
 
 ### D6 —— 挂账项（不在本阶段实现）
 
