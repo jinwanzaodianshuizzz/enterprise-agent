@@ -525,3 +525,19 @@ def test_生产环境文档留空即通过() -> None:
 def test_不按环境加载配置文件() -> None:
     """**不引入**按环境加载不同配置文件的能力（规格 D5「不做」条目）。"""
     assert Settings.model_config.get("env_file") is None
+
+
+def test_运行期改环境变量不影响已启动进程(monkeypatch: pytest.MonkeyPatch) -> None:
+    """配置在进程生命周期内**不可变**（规格 D7(1) / #58 验收项）。
+
+    已构造的配置对象**不跟随**环境变量变化 —— 运行期改环境变量只影响
+    **之后**新建的实例。
+    """
+    monkeypatch.setenv("EA_PORT", "9101")
+    配置 = Settings()
+
+    monkeypatch.setenv("EA_PORT", "9999")
+
+    assert 配置.port == 9101, "已启动进程的配置不得随环境变量变化"
+    assert Settings().port == 9999, "新构造的实例才读新的环境变量"
+
