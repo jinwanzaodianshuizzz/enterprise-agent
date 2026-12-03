@@ -29,13 +29,12 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from enterprise_agent.application.api.lifespan import (
-    ManagedResource,
-    ResourceManager,
+from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
+from enterprise_agent.infrastructure.resource_sets import (
     build_resources,
     find_database_resource,
 )
-from enterprise_agent.infrastructure.config.settings import Settings
 
 __all__ = ["DatabaseSessionProvider"]
 

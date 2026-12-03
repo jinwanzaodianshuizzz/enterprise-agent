@@ -4,10 +4,15 @@
 进程启动时建引擎，进程退出时释放连接。放进业务模块里「谁用谁建」会造成
 连接池泄漏或重复建池。
 
-本类实现 Application Layer 的 ``ManagedResource`` 协议（``start`` / ``stop``），
-但**不导入**该协议：Infrastructure 层不得反向依赖 Application 层
-（``CLAUDE.md`` §3 的依赖方向）。Python 的 Protocol 是结构化类型，
-只要方法签名一致即可被 ``ResourceManager`` 接受。
+本类**显式实现**基础设施层的 ``ManagedResource`` 协议（``start`` / ``stop``）
+（Phase 0.6-01 · EA-0601-T01 · Issue #63）。
+
+**契约为什么下沉到基础设施层**：契约的**定义方与实现方同层** ——
+实现方 ``import`` 并实现协议，不再靠「方法签名碰巧一致」的鸭子类型契合。
+契约定义在 Application 层时，基础设施层**不得**导入它
+（``CLAUDE.md`` §3 的依赖方向），协议在代码层面没有任何强制力；
+下沉到基础设施层既不产生反向依赖，又让协议变更由 mypy 与运行期
+检查共同守护（规格 §3.1）。
 """
 
 from __future__ import annotations
@@ -18,12 +23,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.engine import create_engine, create_session_factory
+from enterprise_agent.infrastructure.lifecycle import ManagedResource
 from enterprise_agent.infrastructure.redaction import UNREDACTABLE
 
 logger = logging.getLogger(__name__)
 
 
-class DatabaseResource:
+class DatabaseResource(ManagedResource):
     """PostgreSQL 连接池资源。
 
     * ``start()`` —— 建立引擎与会话工厂。**不建立连接**：

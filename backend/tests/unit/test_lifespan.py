@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 from typing import Any
 
@@ -18,14 +19,14 @@ import pytest
 from asgi_lifespan import LifespanManager
 
 from enterprise_agent.application.api.app import create_app
-from enterprise_agent.application.api.lifespan import (
+from enterprise_agent.infrastructure.database.resource import DatabaseResource
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
+from enterprise_agent.infrastructure.redis.resource import RedisResource
+from enterprise_agent.infrastructure.resource_sets import (
     AppResources,
-    ResourceManager,
     build_resources,
     find_redis_resource,
 )
-from enterprise_agent.infrastructure.database.resource import DatabaseResource
-from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 from .. import settings
 
@@ -160,6 +161,53 @@ async def test_应用资源容器不建立外部连接() -> None:
 
     await 资源.stop()
     assert 资源.started is False
+
+
+# --------------------------------------------------------------------------------------
+# 契约下沉（Phase 0.6-01 · EA-0601-T01 · Issue #63）
+# --------------------------------------------------------------------------------------
+
+
+def test_生命周期契约定义在基础设施层() -> None:
+    """契约的**定义方与实现方同层** —— 契约住在基础设施层。
+
+    应用层反向依赖基础设施层是**允许**的方向（``CLAUDE.md`` §3）；
+    契约若留在应用层，基础设施层就**不得**导入它，协议在代码层面
+    没有任何强制力。
+    """
+    assert ManagedResource.__module__ == "enterprise_agent.infrastructure.lifecycle"
+
+
+def test_应用层不再定义生命周期契约与编排器() -> None:
+    """应用层的 lifespan 模块**整体退场** —— 那里不再有契约与编排器。
+
+    契约、编排器与资源集合构建入口全部下沉到基础设施层；
+    应用层只保留 FastAPI 装配职责。
+    """
+    规格 = importlib.util.find_spec("enterprise_agent.application.api.lifespan")
+
+    assert 规格 is None, "应用层 lifespan 模块应已退场（契约与编排器已下沉）"
+
+
+def test_资源显式实现生命周期协议() -> None:
+    """两个资源**显式继承** ``ManagedResource`` —— 不靠鸭子类型契合。
+
+    **为什么要显式**：鸭子类型下「协议」只是一句约定，
+    写错方法名要到运行期才发现；显式继承让 mypy 在**编译期**
+    就把不匹配的实现挡住。
+    """
+    for 资源类 in (DatabaseResource, RedisResource):
+        assert ManagedResource in 资源类.__mro__, (
+            f"{资源类.__name__} 必须显式实现 ManagedResource 协议"
+        )
+
+
+def test_编排器注册期校验拒绝非资源对象() -> None:
+    """注册**非**资源对象时**即刻**拒绝 —— 不等到启动时才炸。"""
+    管理器 = ResourceManager()
+
+    with pytest.raises(TypeError, match="ManagedResource"):
+        管理器.add(object())  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------------------------------

@@ -5,7 +5,8 @@
 可以被测试直接调用、可以用不同配置多次实例化。
 
 **lifespan 登记并释放资源，但不建立任何外部连接** —— 详见
-:mod:`enterprise_agent.application.api.lifespan`。
+:mod:`enterprise_agent.infrastructure.lifecycle`（契约与编排器）
+与 :mod:`enterprise_agent.infrastructure.resource_sets`（资源集合构建入口）。
 """
 
 from __future__ import annotations
@@ -21,12 +22,6 @@ from enterprise_agent.application.api.errors import (
     UnhandledExceptionMiddleware,
     register_exception_handlers,
 )
-from enterprise_agent.application.api.lifespan import (
-    ResourceManager,
-    build_resources,
-    find_database_resource,
-    find_redis_resource,
-)
 from enterprise_agent.application.api.middleware import (
     AccessLogMiddleware,
     RequestContextMiddleware,
@@ -34,7 +29,13 @@ from enterprise_agent.application.api.middleware import (
 from enterprise_agent.application.api.routers import health as health_routers
 from enterprise_agent.application.api.routers import v1 as v1_routers
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.lifecycle import ResourceManager
 from enterprise_agent.infrastructure.logging.setup import configure_logging
+from enterprise_agent.infrastructure.resource_sets import (
+    build_resources,
+    find_database_resource,
+    find_redis_resource,
+)
 
 logger = logging.getLogger(__name__)
 
