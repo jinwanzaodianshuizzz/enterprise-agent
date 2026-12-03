@@ -24,6 +24,7 @@ from enterprise_agent.application.api.lifespan import (
     ResourceManager,
     build_resources,
     find_database_resource,
+    find_redis_resource,
 )
 from enterprise_agent.application.api.middleware import (
     AccessLogMiddleware,
@@ -57,6 +58,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 数据库资源挂在应用状态上，供后续依赖注入取会话工厂
         # （Phase 1 接入业务路由时使用）。
         app.state.database = find_database_resource(resources)
+        # Redis 资源同理（Phase 0.5D-01）—— 供依赖注入取 Redis 客户端。
+        app.state.redis = find_redis_resource(resources)
 
         # 启动失败时，start_all 内部已逆序释放已建立资源并抛出原异常。
         await manager.start_all()

@@ -1,0 +1,142 @@
+# Phase 0.5D-01 · Ticket 拆分索引
+
+本页是 **Phase 0.5D-01 拆分结果的仓库内索引**。
+
+- **权威来源是 GitHub Issues** —— 每张票的完整正文、验收标准、讨论记录都在
+  父票 [`#27`](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/27)
+  的子票里。本页**不复制**票面内容，只提供：内部编号 ↔ Issue 号对照、
+  依赖边、实施顺序映射、以及代码注释里的编号约定。
+- **规格来源** 是
+  [`phase-0.5d-01-redis-client.md`](./phase-0.5d-01-redis-client.md)
+  （下称「规格」）。规格的「实施顺序」阶段 A～D 与本页的 9 张**票**不是一一对应
+  —— 对应关系见下文「规格阶段 ↔ Ticket 映射」。
+- **架构决策留痕** 见
+  [`docs/adr/0024-redis-client-foundation.md`](../adr/0024-redis-client-foundation.md)。
+
+---
+
+## 一、票一览
+
+内部编号 `EA-05D01-Txx` 用于代码注释与提交信息；Issue 号用于跟踪与讨论。
+
+| 内部编号 | Issue | 标题 | 依赖（Blocked by） | 实现状态 |
+|---|---|---|---|---|
+| `EA-05D01-T01` | [#28](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/28) | Redis 依赖声明与 Settings 配置项 | 无（可立即开始） | **已实现**（未关票） |
+| `EA-05D01-T02` | [#29](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/29) | Redis 测试实例与测试隔离夹具 | 无（可立即开始） | **已实现**（未关票） |
+| `EA-05D01-T03` | [#30](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/30) | 连接通路：配置 → 连接池与客户端 → 真实 Redis 往返 | #28、#29 | **已实现**（未关票） |
+| `EA-05D01-T04` | [#31](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/31) | RedisResource 生命周期资源 | #30 | **已实现**（未关票） |
+| `EA-05D01-T05` | [#32](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/32) | lifespan 集成与应用装配 | #31 | **已实现**（未关票） |
+| `EA-05D01-T06` | [#33](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/33) | Redis 基础访问入口（依赖注入） | #32 | **已实现**（未关票） |
+| `EA-05D01-T07` | [#34](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/34) | 探针行为与 Redis 故障场景 | #32、#33 | **已实现**（未关票） |
+| `EA-05D01-T08` | [#35](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/35) | 架构守卫扩展：业务包不得直接 import Redis SDK | #30 | **已实现**（未关票） |
+| `EA-05D01-T09` | [#36](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/36) | ADR-0024 与阶段文档同步 | #28 ~ #35 全部 | **已实现**（未关票） |
+
+> 「实现状态」记录**仓库工作区**的实际进度，与 Issue 的 open/closed 状态**独立** ——
+> 票的关闭由项目负责人决定，不由实现者代办。
+>
+> 全部 9 张票的标签已由 `needs-triage` 翻为 `ready-for-agent`（规格与拆分结果
+> 已确认并开工）。**票仍未关闭** —— 关闭由项目负责人决定。
+
+---
+
+## 二、依赖图
+
+```text
+#28 (T01 依赖与配置) ─┐
+                      ├─→ #30 (T03 连接通路) ─┬─→ #31 (T04 生命周期资源) ─→ #32 (T05 lifespan) ─→ #33 (T06 访问入口) ─┐
+#29 (T02 测试夹具) ───┘                       │                                                        │              │
+                                                  └─→ #35 (T08 架构守卫)                            └─→ #34 (T07 探针与故障场景) ┤
+                                                                                                                             │
+                            #36 (T09 ADR 与文档) ←──────────────────────────────────────────────────────────────┘
+```
+
+**可立即开始**：`#28`、`#29`（无前置）。
+**下一步**：`#30`（依赖 #28、#29）—— 它是唯一的收敛点：依赖与测试设施齐备后
+一次性打通真实 Redis 往返。
+
+---
+
+## 三、规格阶段 ↔ Ticket 映射
+
+规格 D11 的四个实施阶段与票的对应：
+
+| 规格阶段 | 内容 | 对应票 |
+|---|---|---|
+| A | 依赖与配置 | #28 |
+| B | 客户端与资源 | #30、#31、#32、#33 |
+| C | 测试设施与集成测试 | #29、#30、#34 |
+| D | 守卫与文档 | #35、#36 |
+
+规格 D1～D11 与票的覆盖关系：
+
+| 规格决策 | 覆盖票 |
+|---|---|
+| D1 客户端选型与版本 | #28、#30 |
+| D2 配置形态与校验 | #28 |
+| D3 客户端与连接池 | #30 |
+| D4 生命周期与装配 | #31、#32、#33 |
+| D5 访问能力最小集 | #30、#31、#33 |
+| D6 目录结构与依赖声明 | #28、#30、#31 |
+| D7 健康检查 | #32、#34 |
+| D8 测试环境与隔离 | #29、#34 |
+| D9 架构守卫 | #35 |
+| D10 基线一致性 | #28、#36 |
+| D11 实施顺序 | 全部（顺序即依赖图） |
+
+---
+
+## 四、代码中的编号约定
+
+代码注释里出现的 `Phase 0.5D-01 · EA-05D01-Txx`，按本页对照即可定位到 Issue：
+
+| 位置 | 编号 | 对应 Issue |
+|---|---|---|
+| `backend/src/enterprise_agent/infrastructure/config/settings.py`（Redis 配置段） | `EA-05D01-T01` | #28 |
+| `backend/tests/unit/test_redis_config.py` | `EA-05D01-T01` | #28 |
+| `backend/tests/unit/test_redis_test_config.py` | `EA-05D01-T02` | #29 |
+| `backend/src/enterprise_agent/infrastructure/redis/client.py` | `EA-05D01-T03` | #30 |
+| `backend/tests/unit/test_redis_client.py` | `EA-05D01-T03` | #30 |
+| `backend/src/enterprise_agent/infrastructure/redis/resource.py` | `EA-05D01-T04` | #31 |
+| `backend/tests/unit/test_redis_resource.py` | `EA-05D01-T04` | #31 |
+| `backend/src/enterprise_agent/application/api/lifespan.py`（Redis 资源登记） | `EA-05D01-T05` | #32 |
+| `backend/src/enterprise_agent/application/api/deps.py`（Redis 依赖注入） | `EA-05D01-T06` | #33 |
+| `backend/tests/unit/test_redis_deps.py` | `EA-05D01-T06` | #33 |
+| `backend/tests/integration/redis/test_failure_modes.py` | `EA-05D01-T07` | #34 |
+| `backend/tests/integration/redis/test_probe_behaviour.py` | `EA-05D01-T07` | #34 |
+| `backend/tests/unit/test_architecture_imports.py`（Redis 驱动判定） | `EA-05D01-T08` | #35 |
+
+约定：
+
+- 新增代码若服务于某张票，在模块或文件顶部 docstring 标注
+  `（Phase 0.5D-01 · EA-05D01-Txx）`；
+- 提交信息引用 **Issue 号**（`#30`），内部编号仅用于代码内追溯；
+- 票面内容变更以 **GitHub Issue 为准** —— 本页只同步编号、依赖与状态。
+
+---
+
+## 五、裁决留痕
+
+规格与工单冲突时的裁决记录，落在此处以免「只在对话里说过」：
+
+| 编号 | 事项 | 裁决 | 留痕位置 |
+|---|---|---|---|
+| `EA-05D01-T01` | 生产环境是否强制配置 `EA_REDIS_URL` | **不强制** —— Redis 是缓存 / Pub/Sub / 限流（基线 §13.4），非事实来源；与数据库「生产必填」有意区别 | 规格 D2；ADR-0024 D2 |
+| `EA-05D01-T07` | Redis 是否纳入 readiness 判定 | **不纳入**（本阶段）；纳入时机挂账为 Phase 2 事件 Pub/Sub 接入，届时须另开 ADR | 规格 D7；ADR-0024 D6 / D7 挂账项 |
+| `EA-05D01-T06` × `EA-05D01-T08` | **工单冲突**：#33 要求 `application/api/deps.py` 暴露 `get_redis_client`，而 #35 禁止业务包 import `redis` SDK | 业务包**不得直接** `import redis`；但允许**经基础设施层**引用客户端类型 —— `infrastructure/redis/client.py` 重新导出 `Redis`（登记在 `__all__`），业务层写 `from enterprise_agent.infrastructure.redis.client import Redis`。该模块路径顶层是 `enterprise_agent`，不构成「直接依赖 Redis SDK」，业务包因此没有自己连 Redis 的路径 | ADR-0024 D5-1；`client.py` · `Redis` 重新导出注释 |
+| `EA-05D01-T01` | 配置校验失败时 pydantic 默认把 `input_value`（含明文口令）写进 `ValidationError` | `Settings` 开启 `hide_input_in_errors=True` —— 错误文本里不再回显输入值。同时关闭了 `EA_DATABASE_URL` 的同类泄露 | ADR-0024 D5-3；`settings.py` · `model_config` |
+| `EA-05D01-T03` | `rediss://` 的 TLS 表达方式 | redis-py 的连接类**没有** `ssl=True` 参数 —— TLS 只能通过 `connection_class=SSLConnection` 表达（规格 D3 的「ssl 为真」按此落地） | ADR-0024 D3；`client.py` · `create_connection_pool` |
+| `EA-05D01-T01` | `redis://user:口令@host`（ACL 用户名）形态 | **明确拒绝**（配置错误）—— 与其静默丢弃用户名凭据，不如在启动阶段暴露；本工程只使用口令认证 | ADR-0024 D5-2；`client.py` · `parse_redis_url` |
+
+---
+
+## 六、拆分阶段的未决项（非阻塞）
+
+以下 4 项在拆分阶段识别，属实现细节或后续阶段事项，**不阻塞开工**，也未在票内
+自行拍板：
+
+| # | 事项 | 处理位置 | 落地结果 |
+|---|---|---|---|
+| 1 | `rediss://` 的客户端证书 / CA 参数未定义 | #30「明确不包含」已声明；生产需 mTLS 时另开 ADR | **仍挂账** —— 本阶段只表达「用 TLS 连」，mTLS 参数需要时另开 ADR（ADR-0024 D6） |
+| 2 | redis-py 5.x 与 6.x 在连接池参数、异常类上的细微差异未验证 | #30 / #34 以锁定版本实际行为为准；差异超预期则**回写规格**并收窄版本上限 | **已核验** —— 实测锁定 `redis==6.4.0`（在 `>=5.2,<7.0` 区间内）：`ConnectionPool` 接受全部计划参数；`client.aclose()` 因显式传入连接池而**不代管**池生命周期，故释放顺序为 `aclose()` → `pool.disconnect()`；异常类为 `redis.exceptions.AuthenticationError` / `ConnectionError`。版本区间**不收窄** |
+| 3 | 测试实例一次性口令的具体字符串未定 | #29：实现细节，须为明显虚构的测试专用值，绝不复用到开发 / 生产 | **已定** —— `redis-test-only-pw`（见 `compose.test.yaml` 与 `tests/settings.py`） |
+| 4 | 「构造后未建立连接」的单元断言方式未定 | #30：只能用 redis-py 的**公开**状态判断，不得依赖私有字段 | **已定** —— 在测试里包装 redis-py 的**公开**方法 `Connection.connect` 计数，断言构造阶段调用次数为 0；不读任何私有字段 |

@@ -61,3 +61,46 @@ services:
       - full_page_writes=off
       - -c
       - max_connections=200
+
+  # -------------------------------------------------------------------
+  # Redis —— 缓存 / Pub/Sub / 限流 / 协调（基线 §13.4）
+  #
+  # 与开发栈**完全独立**：独立容器、独立数据目录（tmpfs）、独立端口（16379），
+  # 独立一次性口令 —— 容器销毁即消失，不可能污染开发数据。
+  #
+  # 项目名沿用 enterprise-agent-test，与开发栈（enterprise-agent-dev）
+  # 的网络、卷互不重叠。
+  #
+  # 启动：
+  #   docker compose -f deploy/compose/compose.test.yaml up -d
+  #
+  # 连接串（与 backend/tests/settings.py 的默认值一致）：
+  #   redis://:redis-test-only-pw@127.0.0.1:16379/0
+  # -------------------------------------------------------------------
+  redis-test:
+    image: redis:7-alpine
+    environment:
+      # 测试专用的一次性口令 —— 该实例只监听 127.0.0.1、数据目录在 tmpfs，
+      # 容器销毁即消失。请勿用于任何真实环境，也不要复用到开发 / 生产库。
+      #
+      # REDISCLI_AUTH 让 redis-cli 免口令参数认证 —— 健康检查因此不必把
+      # 口令写进命令行（redis-cli 会为此打告警）。
+      REDISCLI_AUTH: redis-test-only-pw
+    command:
+      - redis-server
+      - --requirepass
+      - redis-test-only-pw
+      # 关闭 RDB 快照 —— 测试数据不需要持久性，数据目录本身也在 tmpfs 上
+      - --save
+      - ""
+    ports:
+      # 16379 避开开发栈的 6379 与 PostgreSQL 测试实例的 15432
+      - "127.0.0.1:16379:6379"
+    tmpfs:
+      # 数据目录不落盘，容器销毁即彻底清除
+      - /data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

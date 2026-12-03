@@ -26,6 +26,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from enterprise_agent.infrastructure.redis.client import parse_redis_url
+
 #: 默认允许的前端来源 —— 开发环境前端地址（Vue dev server）。
 DEFAULT_CORS_ORIGINS: list[str] = ["http://localhost:5173"]
 
@@ -71,6 +73,11 @@ class Settings(BaseSettings):
         # 若不忽略空串，pydantic 的 bool / int 解析会直接抛 ValidationError，
         # 进程在启动阶段就起不来（`.env.example` 对这两个开关的说明即为此义）。
         env_ignore_empty=True,
+        # **校验失败时不回显输入值** —— 连接串（数据库 / Redis）整体按机密承载，
+        # pydantic 默认会把 ``input_value`` 写进 ``ValidationError`` 的文本，
+        # 那会让**明文口令**随异常栈进入日志（``CLAUDE.md`` §4 红线 11 / 14）。
+        # 隐藏输入值后，错误文本里只剩字段名与本模块给出的说明。
+        hide_input_in_errors=True,
     )
 
     # —— 运行环境 ——
@@ -130,6 +137,25 @@ class Settings(BaseSettings):
     database_pool_recycle: int = 1800
     #: 建立 TCP 连接的最长秒数（连接串里的口令错误等场景不会无限期挂起）。
     database_connect_timeout: int = 10
+
+    # —— Redis ——
+    #: 连接串（含口令）。**整体按机密处理** —— 与数据库连接串同口径：
+    #: 日志、异常栈、配置序列化里只会出现掩码（``CLAUDE.md`` §4 红线 11）。
+    #: 留空 = **未启用** Redis。
+    #:
+    #: **生产环境不强制配置** —— Redis 在基线 §13.4 中的定位是
+    #: 「缓存 / Pub/Sub / 限流 / 协调」，**不是事实来源**；
+    #: 强制必填只会制造「为了启动而配置一个用不上的依赖」的假仪式。
+    #: 缺失时的行为是「资源保持未启用」，与数据库的「生产必填」形成**有意的差别**。
+    redis_url: SecretStr | None = None
+    #: Redis 连接池最大连接数。
+    redis_max_connections: int = Field(default=10, ge=1)
+    #: 建立 TCP 连接的最长秒数。
+    redis_socket_connect_timeout: float = Field(default=5.0, gt=0)
+    #: 单次命令的 socket 读写超时秒数。
+    redis_socket_timeout: float = Field(default=5.0, gt=0)
+    #: 连接空闲多久后发送一次健康检查（秒）；``0`` 表示关闭。
+    redis_health_check_interval: int = Field(default=30, ge=0)
 
     # ------------------------------------------------------------------
     # 校验与派生属性
@@ -194,6 +220,29 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"EA_DATABASE_URL 只支持 PostgreSQL 方言，收到: {scheme or '（空）'}"
             )
+        return value
+
+    @field_validator("redis_url")
+    @classmethod
+    def _check_redis_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """校验 Redis 连接串的**格式**。
+
+        **只校验格式，不校验可达性** —— 连接串写错必须在启动阶段暴露，
+        但 Redis 此刻是否在线不属于配置层能判断的事（那属于运行期）。
+        与数据库连接串的校验口径一致（ADR-0022 D5 / Spec D2）。
+
+        校验规则由 :func:`parse_redis_url` 统一实现 —— 配置层与连接层
+        **共用同一份口径**，避免两处校验悄悄漂移。
+
+        口令在连接串内部，整体由 ``SecretStr`` 承载；异常信息里
+        **不回显连接串本身**，因此口令不会进入日志与异常栈。
+        """
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        parse_redis_url(raw)
         return value
 
     @model_validator(mode="after")

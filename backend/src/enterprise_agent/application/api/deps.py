@@ -11,6 +11,10 @@
 事务边界由业务路由在**服务层**用 ``transaction()`` / ``read_session()``
 划定（Spec D7 / D8）。依赖里开事务会让「这段代码会不会写库」变得不可读，
 也会把写路径与读路径混成一条。
+
+**Redis 入口同理**：``get_redis_client`` 交出的是**原生**客户端，
+不封装 Key-Value 读写、不建缓存抽象（Spec D5）。
+Redis **不是事实来源**（基线 §13.4），未配置时明确报错而非静默降级。
 """
 
 from __future__ import annotations
@@ -20,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
+from enterprise_agent.infrastructure.redis.client import Redis
+from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 
 def get_settings(request: Request) -> Settings:
@@ -75,8 +81,41 @@ def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
     return get_database_resource(request).session_factory
 
 
+def get_redis_resource(request: Request) -> RedisResource:
+    """取出当前应用实例的 Redis 资源（连接池与客户端的持有者）。
+
+    资源由 lifespan 登记在 ``app.state.redis`` 上。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配 Redis 资源 —— 装配流程异常。
+    """
+    resource: RedisResource | None = getattr(request.app.state, "redis", None)
+    if resource is None:  # pragma: no cover - 应用未正确装配时的兜底
+        raise RuntimeError("应用未装配 Redis 资源 —— create_app() 装配流程异常")
+    return resource
+
+
+def get_redis_client(request: Request) -> Redis:
+    """取出原生异步 Redis 客户端。
+
+    **本工程里 Redis 客户端的唯一取用入口**（Spec D4）。
+
+    **未配置 ``EA_REDIS_URL`` 时的行为**：Redis 资源保持「未启用」，
+    取 ``client`` 会抛 ``RuntimeError``（与 ``get_session_factory()`` 一致）——
+    **不静默伪造一个不可用的客户端**，也不引入「可选客户端 / 惰性降级」
+    返回类型：静默降级会让「Redis 不可用」变成运行期的怪异行为，
+    而不是明确的失败。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配 Redis 资源，或 Redis 未启用。
+    """
+    return get_redis_resource(request).client
+
+
 __all__ = [
     "get_database_resource",
+    "get_redis_client",
+    "get_redis_resource",
     "get_request_id",
     "get_session_factory",
     "get_settings",

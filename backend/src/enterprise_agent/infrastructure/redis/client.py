@@ -1,0 +1,214 @@
+"""Redis URL 解析、连接池与客户端创建（Infrastructure Layer）。
+
+（Phase 0.5D-01 · EA-05D01-T03 · Issue #30）
+
+**职责边界**：本模块只负责「怎么连」—— URL 拆解、连接参数组装、连接池与
+客户端创建。**不含任何业务语义**：不封装 Key-Value 读写、不建缓存抽象
+（Spec D3 / D5）。
+
+**为什么不用 ``Redis.from_url()``**（Spec D3）：``from_url`` 会把整条连接串
+原样存进连接池的 kwargs —— 口令因此出现在一个「以连接串形式流转的对象」里。
+显式拆解后由我们自己组装连接参数，口令只作为 ``password`` 字段存在，
+scheme / 端口 / 库号的合法性校验也能在配置层一次性做完。
+
+**惰性连接**：创建连接池与客户端**不建立 TCP 连接**，第一次执行命令时才连接
+（与 ADR-0022 D3 对数据库的裁决同构：基础设施故障不被放大成接入层故障）。
+
+**``decode_responses=True`` 是显式声明的**：不依赖 redis-py 的版本默认值。
+返回 ``str`` 而非 ``bytes``，与 FastAPI JSON 响应与前端直接消费一致。
+**已知取舍**：后续若要存二进制值（文档原件、embedding 向量）需显式 ``encode``。
+
+**不配置重试参数**（Spec D1）：redis-py 的重试参数语义在 5.x / 6.x 之间有变化，
+配置它等于把易漂移的默认值固化进代码。超时以 ``socket_connect_timeout`` /
+``socket_timeout`` 表达；业务级重试留给 Tool Executor 的统一错误契约
+（``CLAUDE.md`` §5.6 的 ``retryable`` 语义）。
+
+**与 ``Settings`` 的依赖方向**：本模块在**类型检查期**引用 ``Settings``
+（``TYPE_CHECKING`` 块），而 ``Settings`` 在运行期引用本模块的
+:func:`parse_redis_url` —— 这样配置层与连接层共用**同一份**校验口径，
+又不产生运行期循环导入。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
+
+from redis.asyncio import ConnectionPool, Redis
+from redis.asyncio.connection import SSLConnection
+
+if TYPE_CHECKING:
+    from enterprise_agent.infrastructure.config.settings import Settings
+
+#: ``Redis`` 在本模块**重新导出**（``__all__`` 中登记）——
+#:
+#: 业务层（``application`` / ``runtime`` / ``harness``）需要标注客户端类型时，
+#: 必须**经由本模块**引用（``from enterprise_agent.infrastructure.redis.client
+#: import Redis``），不得直接 ``import redis`` ——
+#: Redis SDK 的 import 归属只允许出现在基础设施层（架构守卫，见 Issue #35）。
+#: 直接 import SDK 会让业务包重新长出「自己连 Redis」的路径。
+
+#: ``EA_REDIS_URL`` 允许的协议前缀。
+ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss"})
+
+#: 未显式指定端口时的默认端口。
+DEFAULT_REDIS_PORT = 6379
+
+#: Redis 默认 16 个库（``0..15``）—— 越界在配置期就拒绝。
+MAX_REDIS_DB_INDEX = 15
+
+
+class RedisConfigurationError(ValueError):
+    """Redis 连接配置非法。
+
+    属于**配置错误**（进程级），不是运行期错误 —— 连接串写错时应当在
+    启动阶段就暴露，而不是等到第一次命令。
+    """
+
+
+@dataclass(frozen=True)
+class RedisEndpoint:
+    """从 ``EA_REDIS_URL`` 拆出的连接端点。
+
+    **口令只以本字段存在** —— 端点对象不会携带原始连接串，
+    因此它可以安全地出现在日志与诊断输出里。
+    """
+
+    host: str
+    port: int
+    db: int
+    password: str | None
+    tls: bool
+
+
+def parse_redis_url(url: str) -> RedisEndpoint:
+    """把 ``EA_REDIS_URL`` 拆成连接端点。
+
+    支持的形态：``redis://[:口令@]host[:port][/db]`` 与 ``rediss://``
+    （TLS）。口令做百分号解码（``%40`` → ``@``）。
+
+    :param url: 原始连接串。
+    :raises RedisConfigurationError: 协议 / 主机 / 端口 / 库号非法。
+    """
+    raw = url.strip()
+    if not raw:
+        raise RedisConfigurationError("EA_REDIS_URL 为空")
+
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
+        username = parts.username
+        raw_password = parts.password
+    except ValueError as exc:
+        # urlsplit 对非法端口 / IPv6 字面量抛 ValueError
+        raise RedisConfigurationError(f"EA_REDIS_URL 不是合法的连接串: {exc}") from exc
+
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_REDIS_SCHEMES:
+        raise RedisConfigurationError(
+            f"EA_REDIS_URL 只支持 redis / rediss 协议，收到: {scheme or '（空）'}"
+        )
+    if not host:
+        raise RedisConfigurationError("EA_REDIS_URL 缺少主机名")
+    if port is not None and not 1 <= port <= 65535:
+        raise RedisConfigurationError(f"EA_REDIS_URL 端口超出 1..65535: {port}")
+    if username:
+        # ACL 用户名不在本阶段的支持范围 —— 与其静默丢弃凭据，不如直接拒绝。
+        raise RedisConfigurationError(
+            "EA_REDIS_URL 不支持 ACL 用户名形态（redis://user:口令@host）—— "
+            "本工程只使用口令认证"
+        )
+
+    return RedisEndpoint(
+        host=host,
+        port=port or DEFAULT_REDIS_PORT,
+        db=_parse_db_index(parts.path),
+        password=unquote(raw_password) if raw_password else None,
+        tls=scheme == "rediss",
+    )
+
+
+def _parse_db_index(path: str) -> int:
+    """从 URL 路径里解析库号（``/0`` → 0）。
+
+    :param path: URL 的 path 部分。
+    :raises RedisConfigurationError: 库号不是整数或越界。
+    """
+    text = path.strip("/")
+    if not text:
+        return 0
+    try:
+        index = int(text)
+    except ValueError as exc:
+        raise RedisConfigurationError(f"EA_REDIS_URL 的库号不是整数: {text}") from exc
+    if not 0 <= index <= MAX_REDIS_DB_INDEX:
+        raise RedisConfigurationError(
+            f"EA_REDIS_URL 的库号超出 0..{MAX_REDIS_DB_INDEX}: {index}"
+        )
+    return index
+
+
+def create_connection_pool(endpoint: RedisEndpoint, settings: Settings) -> ConnectionPool:
+    """按端点与连接参数创建**惰性**连接池。
+
+    **不会建立任何 TCP 连接** —— 真正的连接在第一次执行命令时才发生
+    （Spec D3）。
+
+    :param endpoint: 连接端点。
+    :param settings: 进程配置（连接池大小与超时参数）。
+    """
+    connection_kwargs: dict[str, Any] = {
+        "host": endpoint.host,
+        "port": endpoint.port,
+        "db": endpoint.db,
+        "max_connections": settings.redis_max_connections,
+        "socket_connect_timeout": settings.redis_socket_connect_timeout,
+        "socket_timeout": settings.redis_socket_timeout,
+        "health_check_interval": settings.redis_health_check_interval,
+        # 显式声明，不依赖 redis-py 的版本默认值（Spec D3）。
+        "decode_responses": True,
+    }
+    if endpoint.password is not None:
+        connection_kwargs["password"] = endpoint.password
+    if endpoint.tls:
+        # TLS 走 redis-py 的 SSLConnection —— ``ssl=True`` 不是连接类的合法参数。
+        # 客户端证书 / CA 参数属未决项（见工单索引「拆分阶段的未决项」第 1 条）。
+        connection_kwargs["connection_class"] = SSLConnection
+    return ConnectionPool(**connection_kwargs)
+
+
+def create_redis_client(settings: Settings) -> tuple[ConnectionPool, Redis]:
+    """创建连接池与异步客户端。
+
+    **不会建立任何 TCP 连接**（惰性连接，Spec D3）。返回值是
+    ``(连接池, 客户端)`` —— 两者都要在进程退出时被释放。
+
+    :param settings: 进程配置。
+    :raises RedisConfigurationError: 未配置 ``EA_REDIS_URL`` 或连接串非法。
+    """
+    raw = settings.redis_url
+    if raw is None:
+        raise RedisConfigurationError("未配置 EA_REDIS_URL，无法建立 Redis 客户端")
+
+    endpoint = parse_redis_url(raw.get_secret_value())
+    pool = create_connection_pool(endpoint, settings)
+    # 显式传入连接池 → redis-py 不代管池的生命周期（``auto_close_connection_pool``
+    # 为 False），因此释放顺序由 :class:`RedisResource` 负责：
+    # 先 ``client.aclose()``，再 ``pool.disconnect()``。
+    client = Redis(connection_pool=pool)
+    return pool, client
+
+
+__all__ = [
+    "ALLOWED_REDIS_SCHEMES",
+    "DEFAULT_REDIS_PORT",
+    "MAX_REDIS_DB_INDEX",
+    "Redis",
+    "RedisConfigurationError",
+    "RedisEndpoint",
+    "create_connection_pool",
+    "create_redis_client",
+    "parse_redis_url",
+]

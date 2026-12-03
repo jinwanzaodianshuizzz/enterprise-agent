@@ -5,7 +5,7 @@
 
 1. **业务包不得直接 import 底层存储驱动**
    （``runtime/**`` / ``application/**`` / ``harness/**`` 不得 import
-   ``psycopg`` / ``psycopg2`` / ``asyncpg``）；
+   ``psycopg`` / ``psycopg2`` / ``asyncpg`` / ``redis``）；
 2. **基础设施层不得反向依赖业务层**
    （``infrastructure/**`` 不得 import ``application`` / ``runtime`` / ``harness``）。
 
@@ -43,7 +43,14 @@ pytestmark = pytest.mark.unit
 业务包 = ("runtime", "application", "harness")
 
 #: 底层存储驱动 —— 业务包**不得**直接 import。
-禁用驱动 = frozenset({"psycopg", "psycopg2", "asyncpg"})
+#:
+#: **按顶层包名前缀匹配**（Spec D9）：``import redis`` / ``import redis.asyncio``
+#: / ``from redis.asyncio import Redis`` 一律命中 —— 判定只看 import 语句的
+#: **模块路径**，与被导入的具体名字无关。
+#:
+#: Redis SDK 的合法归属只有 ``infrastructure/redis/**``（规则一只作用于
+#: 业务包，基础设施层天然豁免）。
+禁用驱动 = frozenset({"psycopg", "psycopg2", "asyncpg", "redis"})
 
 #: 基础设施层**不得**反向依赖的业务层包名。
 业务层包名 = frozenset({"application", "runtime", "harness"})
@@ -196,7 +203,7 @@ def 规则一_业务包不得直连驱动(路径: Path, 源码: str) -> list[违
                 违规记录(
                     规则="业务包驱动直连",
                     位置=f"{路径}:{记录.行号}",
-                    说明=f"业务包不得直接 import {记录.模块}（须走 ORM / 集成层）",
+                    说明=f"业务包不得直接 import {记录.模块}（须走基础设施层）",
                 )
             )
     return 违规
@@ -396,6 +403,81 @@ def test_规则一_TYPE_CHECKING中的驱动导入同样计入(tmp_path: Path) -
     违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
 
     assert 违规, "TYPE_CHECKING 块中的驱动 import 未被检出"
+
+
+# --------------------------------------------------------------------------------------
+# 规则一（Redis 扩展）：Phase 0.5D-01 · EA-05D01-T08 · Issue #35
+# --------------------------------------------------------------------------------------
+
+
+def test_规则一_业务包import_redis被检出(tmp_path: Path) -> None:
+    """反例：业务包 import ``redis`` → 检出（顶层包名前缀匹配）。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "bad.py",
+        "bad.py",
+        "import redis\n",
+    )
+
+    违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "业务包 import redis 未被检出"
+    assert 违规[0].规则 == "业务包驱动直连"
+    assert "redis" in 违规[0].说明
+
+
+def test_规则一_业务包import_redis子模块同样被检出(tmp_path: Path) -> None:
+    """反例：``import redis.asyncio`` / ``from redis.asyncio import Redis`` 同样违规。
+
+    判定按**顶层包名前缀**匹配 —— 与被导入的具体名字无关。
+    """
+    for 源码 in ("import redis.asyncio\n", "from redis.asyncio import Redis\n"):
+        路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / "application" / "bad.py",
+            "bad.py",
+            源码,
+        )
+        违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+        assert 违规, f"{源码.strip()} 未被检出"
+
+
+def test_规则一_基础设施redis目录import_redis不违规(tmp_path: Path) -> None:
+    """正例：``infrastructure/redis/`` 可以 import ``redis``。
+
+    Redis SDK 的合法归属只有基础设施层（Issue #35 第 2 条）。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "redis" / "ok.py",
+        "ok.py",
+        "from redis.asyncio import Redis\n",
+    )
+
+    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则一_业务包经基础设施层引用Redis类型不违规(tmp_path: Path) -> None:
+    """正例：业务包**经基础设施层**引用客户端类型 → 不违规。
+
+    ``from enterprise_agent.infrastructure.redis.client import Redis``
+    的模块路径顶层是 ``enterprise_agent`` —— 业务包没有直接依赖 Redis SDK。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "application" / "ok.py",
+        "ok.py",
+        "from enterprise_agent.infrastructure.redis.client import Redis\n",
+    )
+
+    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则一_业务包提到redis的注释不误伤(tmp_path: Path) -> None:
+    """正例：注释 / docstring 里提到 ``redis`` **不**算 import。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        "ok.py",
+        '"""本模块不直接使用 redis —— 走基础设施层。"""\n\n# 曾经用过 redis，后来移除\n',
+    )
+
+    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
 
 
 def test_TYPE_CHECKING标记本身正确() -> None:

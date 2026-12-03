@@ -1,0 +1,77 @@
+"""探针行为与「Redis 不可用不影响进程」的集成测试。
+
+（Phase 0.5D-01 · EA-05D01-T07 · Issue #34）
+
+覆盖（Spec D7）：
+
+* **liveness 恒定成功** —— Redis 故障绝不影响 ``/health/live``；
+* **readiness 判定不因 Redis 改变** —— Redis **不纳入**就绪判定
+  （非必需依赖：基线 §13.4 中 Redis 是缓存 / Pub/Sub / 限流 / 协调，
+  不是事实来源）；
+* **应用照常启动** —— 以错误 Redis 配置启动，进程不因此起不来。
+
+``application/api/routers/health.py`` **零改动** —— 本文件只把既有行为锁死。
+"""
+
+from __future__ import annotations
+
+import pytest
+from asgi_lifespan import LifespanManager
+
+from enterprise_agent.application.api.app import create_app
+
+from ... import settings
+from ..._support.asgi import asgi_client
+
+pytestmark = [pytest.mark.integration]
+
+#: 一个「格式合法但不可用」的 Redis 连接串 —— 端口是关闭端口。
+不可用连接串 = "redis://:某口令@127.0.0.1:1/0"
+
+
+@pytest.mark.asyncio
+async def test_redis不可用时应用照常启动() -> None:
+    """以错误的 Redis 配置启动 → **进程照常起来**，不抛异常。
+
+    这正是「惰性连接 + Redis 不是必需依赖」的价值：
+    Redis 挂掉不应该让 API 进程起不来。
+    """
+    应用配置 = settings.build_app_settings(redis_url=不可用连接串)
+    app = create_app(应用配置)
+
+    async with LifespanManager(app):
+        assert app.state.redis.configured is True
+
+
+@pytest.mark.asyncio
+async def test_redis不可用时liveness仍然成功() -> None:
+    """``/health/live`` 返回 200 —— 编排系统不得误判进程死亡。"""
+    应用配置 = settings.build_app_settings(redis_url=不可用连接串)
+    app = create_app(应用配置)
+
+    async with LifespanManager(app), asgi_client(app) as 客户端:
+        响应 = await 客户端.get("/health/live")
+
+    assert 响应.status_code == 200
+    assert 响应.json()["status"] == "alive"
+
+
+@pytest.mark.asyncio
+async def test_redis不可用时readiness判定不变() -> None:
+    """``/health/ready`` 返回 200，判定里**不出现** Redis 相关失败项。
+
+    本阶段 Redis **不纳入** readiness 判定 —— 纳入时机挂账到 Phase 2
+    事件 Pub/Sub 接入（届时须另开 ADR，Spec D7）。
+    """
+    应用配置 = settings.build_app_settings(redis_url=不可用连接串)
+    app = create_app(应用配置)
+
+    async with LifespanManager(app), asgi_client(app) as 客户端:
+        响应 = await 客户端.get("/health/ready")
+
+    assert 响应.status_code == 200
+    载荷 = 响应.json()
+    assert 载荷["status"] == "ready"
+    检查项 = [项["name"] for 项 in 载荷["checks"]]
+    assert "redis" not in 检查项
+    assert 检查项 == ["configuration"]

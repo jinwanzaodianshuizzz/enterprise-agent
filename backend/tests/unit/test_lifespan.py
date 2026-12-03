@@ -15,8 +15,14 @@ import pytest
 from asgi_lifespan import LifespanManager
 
 from enterprise_agent.application.api.app import create_app
-from enterprise_agent.application.api.lifespan import AppResources, ResourceManager
+from enterprise_agent.application.api.lifespan import (
+    AppResources,
+    ResourceManager,
+    build_resources,
+    find_redis_resource,
+)
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
+from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 from .. import settings
 
@@ -53,7 +59,7 @@ async def test_lifespan正常启动与关闭() -> None:
 
     async with LifespanManager(app):
         管理器 = app.state.resources
-        assert len(管理器.started) == 2, "应用资源 + 数据库资源"
+        assert len(管理器.started) == 3, "应用资源 + 数据库资源 + Redis 资源"
         assert 管理器.started[0].started is True
 
     assert 管理器.started == ()
@@ -151,3 +157,66 @@ async def test_应用资源容器不建立外部连接() -> None:
 
     await 资源.stop()
     assert 资源.started is False
+
+
+# --------------------------------------------------------------------------------------
+# Redis 资源（Phase 0.5D-01 · EA-05D01-T05 · Issue #32）
+# --------------------------------------------------------------------------------------
+
+
+def test_资源集合登记顺序固定() -> None:
+    """登记顺序固定为 ``AppResources → DatabaseResource → RedisResource``。
+
+    释放时自动逆序 —— 读一遍 lifespan 就知道全部资源的生命周期。
+    """
+    资源集合 = build_resources(settings.build_app_settings())
+
+    assert [type(资源).__name__ for 资源 in 资源集合] == [
+        "AppResources",
+        "DatabaseResource",
+        "RedisResource",
+    ]
+
+
+def test_可从资源集合取出Redis资源() -> None:
+    """``find_redis_resource`` 与 ``find_database_resource`` 同构。"""
+    资源集合 = build_resources(settings.build_app_settings())
+
+    assert isinstance(find_redis_resource(资源集合), RedisResource)
+
+
+def test_资源集合缺少Redis资源时报错() -> None:
+    """集合里没有 Redis 资源 → 抛 ``RuntimeError``（装配异常）。"""
+    with pytest.raises(RuntimeError, match="缺少 Redis 资源"):
+        find_redis_resource([])
+
+
+@pytest.mark.asyncio
+async def test_lifespan登记Redis资源() -> None:
+    """Redis 资源在 lifespan 中登记，退出时释放（Spec D4）。"""
+    app = create_app(settings.build_app_settings())
+
+    async with LifespanManager(app):
+        Redis资源 = app.state.redis
+        assert isinstance(Redis资源, RedisResource)
+        # 未配置连接串 → 未启用，但资源本身已登记并随生命周期释放。
+        assert Redis资源.configured is False
+
+    assert Redis资源.configured is False
+
+
+@pytest.mark.asyncio
+async def test_配置连接串后Redis资源随生命周期启用与释放() -> None:
+    """配置了连接串 → lifespan 内建立客户端；退出 → 释放。
+
+    连接是**惰性**的：这里**不会**真的连 Redis（地址可以是不存在的），
+    验证的只是「建立与释放」的时序（Spec D3）。
+    """
+    app = create_app(
+        settings.build_app_settings(redis_url="redis://:s3cr3t@127.0.0.1:16379/0")
+    )
+
+    async with LifespanManager(app):
+        assert app.state.redis.configured is True
+
+    assert app.state.redis.configured is False

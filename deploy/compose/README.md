@@ -11,7 +11,7 @@
 | `compose.yaml` | 开发栈编排（项目名 `enterprise-agent-dev`） | ✅ |
 | `.env.example` | 环境变量模板（示例口令） | ✅ |
 | `.env` | **本地真实环境变量**（含真实口令） | ❌ 已被 `.gitignore` 忽略 |
-| `compose.test.yaml` | 测试专用 PostgreSQL 实例（项目名独立，端口 15432，数据在 tmpfs） | ✅ |
+| `compose.test.yaml` | 测试专用 PostgreSQL + Redis 实例（项目名独立，端口 15432 / 16379，数据在 tmpfs） | ✅ |
 
 首次使用：
 
@@ -178,8 +178,9 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 | 文件 | `compose.yaml` | `compose.test.yaml` |
 | 项目名 | `enterprise-agent-dev` | `enterprise-agent-test` |
 | PostgreSQL 端口 | 5432 | 15432 |
+| Redis 端口 | 6379 | 16379 |
 | 数据 | 命名卷，持久 | tmpfs，容器销毁即消失 |
-| 用途 | 本地开发 | 集成测试（每次跑新建临时库） |
+| 用途 | 本地开发 | 集成测试（每次跑新建临时库 / 逐用例 key 前缀） |
 
 两者项目名不同，因此 `docker compose ... down` 不会误删对方的容器与卷。
 
@@ -188,6 +189,8 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 > 后续已改为**不写 `container_name`**，容器名随项目名走（`enterprise-agent-test-postgres-test-1`），不会再出现跨项目名冲突。
 
 集成测试仍按 `backend/tests/settings.py` 的约定连接 15432 的测试实例，不受本栈影响。
+Redis 测试实例的地址与一次性口令同样只在 `backend/tests/settings.py` 中声明
+（`TEST_REDIS_URL`），测试只认 `EA_TEST_*` 前缀。
 
 ## 验证结论（本机实测，Apple Silicon / Docker Desktop）
 
@@ -199,6 +202,7 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 - 命名卷持久化有效：重启 `minio` 后其卷内对象仍在。
 - `docker compose down`（不带 `-v`）后再 `up -d`，容器重建、数据卷保留。
 - 测试栈独立：项目名 `enterprise-agent-test`，PostgreSQL 监听 127.0.0.1:15432，与开发栈 5432 互不干扰；`backend/tests/integration/database` 测试集通过。
+- 测试栈 Redis 独立：`redis-test` 监听 127.0.0.1:16379（与开发栈 6379 互不干扰），数据在 tmpfs；`backend/tests/integration/redis` 测试集（14 项）对真实实例通过。
 - `deploy/compose/.env` 被 `.gitignore` 命中（`git check-ignore -v deploy/compose/.env`），仓库内不含真实口令。
 
 **未验证 / 需注意**：

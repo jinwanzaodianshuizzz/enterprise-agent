@@ -365,8 +365,28 @@ enterprise-agent/
 `tests/unit/test_repository_contract.py`（**基于 `ast`** 的仓储契约守卫：
 无 `commit()`/`rollback()`、不吞异常、返回注解不得是 ORM 模型、不持有连接）。
 **未落地**：`app.*` 之外的 `approval.*` / `knowledge.*` 表映射、Worker 进程入口
-（`apps/agent_worker/` 等）、Redis / RabbitMQ / Milvus 客户端。
+（`apps/agent_worker/` 等）、RabbitMQ / Milvus 客户端。
 表结构变更的唯一路径仍是**版本化 SQL 脚本**（ADR-0006 / ADR-0023 D13）。
+
+**Phase 0.5D-01 已落地（Redis 客户端与基础访问能力）**：
+`infrastructure/redis/client.py`（URL 解析、连接池与客户端创建）、
+`infrastructure/redis/resource.py`（`RedisResource`，与 `DatabaseResource` 同构）、
+`application/api/lifespan.py`（`build_resources()` 登记 `RedisResource`、
+`find_redis_resource()`）、`application/api/deps.py`（`get_redis_resource` /
+`get_redis_client`）、`app.state.redis`。
+配置项：`EA_REDIS_URL`（`SecretStr`，**留空 = 未启用**）+
+`EA_REDIS_MAX_CONNECTIONS` / `EA_REDIS_SOCKET_CONNECT_TIMEOUT` /
+`EA_REDIS_SOCKET_TIMEOUT` / `EA_REDIS_HEALTH_CHECK_INTERVAL`。
+**惰性连接**（构造不建 TCP 连接）；**Redis 不是事实来源** —— 生产环境
+**不强制**配置；**Redis 不纳入 readiness 判定，绝不影响 liveness**。
+访问面**只有**原生 `redis.asyncio.Redis` 客户端与 `ping()` —— 不封装
+Key-Value 读写、不建缓存框架。Redis SDK 的 import **只允许**出现在
+`infrastructure/redis/**`（架构守卫按顶层包名前缀匹配）；业务层需要标注
+客户端类型时**经基础设施层**引用。测试资产：`compose.test.yaml` 的
+`redis-test` 实例（tmpfs、端口 16379、独立一次性口令）、
+`tests/integration/redis/`（逐用例 key 前缀、`SCAN` 清理、失败留痕）。
+**未落地**：Redis 的任何业务语义（缓存策略 / Pub/Sub 封装 / Stream / 限流）、
+RabbitMQ / Milvus / MinIO 客户端。详见 ADR-0024。
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
@@ -461,6 +481,9 @@ cd backend && uv run pytest tests/integration -q
 # 运行数据库集成测试
 cd backend && uv run pytest tests/integration/database -q
 
+# 运行 Redis 集成测试（需要 compose.test.yaml 的 redis-test 实例，本机 16379）
+cd backend && uv run pytest tests/integration/redis -q
+
 # 运行应用骨架契约测试（进程内 ASGI 调用，不依赖外部服务）
 cd backend && uv run pytest tests/integration/api -q
 
@@ -489,13 +512,14 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
   psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地），其余（redis / aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架与数据库访问基础层已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地）+ `redis`（Phase 0.5D-01 落地），其余（aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架、数据库访问基础层与 Redis 客户端已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 
 * **Marker 两轴正交**：层标记 `unit` / `integration` / `e2e` / `load`（一个用例有且只有一个）+ 类别标记 `contract` / `security` / `slow` / `database`（可零到多个叠加）。
 * **配置唯一入口**：`backend/tests/settings.py` —— 只读 `EA_TEST_*` 前缀变量，**不读** `DATABASE_URL` 等通用变量。
 * **PostgreSQL 隔离**：会话级独立临时库 + 逐用例事务回滚；失败用例（含 setup 阶段失败）保留现场并输出脱敏清理命令。护栏判定逻辑在 `backend/tests/integration/database/safety.py`（纯函数，有单元测试覆盖）。
+* **Redis 隔离**：`compose.test.yaml` 的独立 `redis-test` 实例（tmpfs、端口 16379、独立一次性口令）；**逐用例独立 key 前缀** `ea_test:<唯一 ID>:`，清理一律用 **`SCAN`** 迭代（**不用 `KEYS`** —— 会阻塞主线程）；失败用例（含 setup 阶段失败）**保留**现场并输出脱敏清理命令。夹具在 `backend/tests/integration/redis/conftest.py`。**不引入 `fakeredis`、不 mock Redis**。
 * **异步支持**：pytest-asyncio `strict` 模式 + function 级 event loop 作用域；异步夹具须用 `pytest_asyncio.fixture`。
 * **ASGI 测试能力**：`backend/tests/_support/asgi.py` 提供 `httpx.AsyncClient` + `ASGITransport` 的进程内调用封装；Phase 0.4B 已补 `app` 夹具（session 作用域，注入测试专用配置）。**不使用 `fastapi.testclient.TestClient`** —— starlette 1.10 起 `TestClient` 依赖 `httpx2`，与本仓库锁定的 `httpx` 家族分叉（见 SKILL §5.5 复核结论）。
 * **覆盖率**：统计范围限 `src/enterprise_agent`，当前无业务代码故无数据点；**不设阈值**（待有真实基线后再定）。
