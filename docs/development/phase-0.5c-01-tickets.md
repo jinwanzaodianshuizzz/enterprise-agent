@@ -19,16 +19,16 @@
 
 | 内部编号 | Issue | 标题 | 依赖（Blocked by） | 实现状态 |
 |---|---|---|---|---|
-| `EA-05C01-T01` | [#17](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/17) | ORM 映射基线：声明式 Base、公共列 Mixin 与约束命名辅助 | 无（可立即开始） | **已实现**（未提交、未关票） |
-| `EA-05C01-T02` | [#18](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/18) | 首批 13 张表 ORM 模型映射（Runtime 8 + IAM 2 + 配置 3） | #17 | **已实现**（未提交、未关票） |
-| `EA-05C01-T03` | [#19](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/19) | SQLAlchemy Async 引擎级测试夹具（快路径 + 独立库路径） | 无（可立即开始） | **已实现**（未提交、未关票） |
-| `EA-05C01-T04` | [#20](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/20) | ORM ↔ DDL 一致性守卫 | #18、#19 | **已实现**（未提交、未关票） |
-| `EA-05C01-T05` | [#21](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/21) | Runtime Repository：核心链路（session / task / run / event） | #18、#19 | **已实现**（未提交、未关票） |
-| `EA-05C01-T06` | [#22](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/22) | Runtime Repository：Worker 与投递（worker / worker_lease / checkpoint_ref / outbox） | #18、#19 | **已实现**（未提交、未关票） |
-| `EA-05C01-T07` | [#23](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/23) | IAM Repository（tenant / user，Application Layer） | #18、#19 | **已实现**（未提交、未关票） |
-| `EA-05C01-T08` | [#24](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/24) | 会话获取路径（API 依赖注入 + 组合层装配辅助） | #17 | **已实现**（未提交、未关票） |
-| `EA-05C01-T09` | [#25](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/25) | 架构守卫扩展：驱动直连与层级违规的 ast 判定 | #17、#18 | **已实现**（未提交、未关票） |
-| `EA-05C01-T10` | [#26](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/26) | 文档与 ADR-0023 同步 | #17 ~ #25 全部 | **已实现**（未提交、未关票） |
+| `EA-05C01-T01` | [#17](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/17) | ORM 映射基线：声明式 Base、公共列 Mixin 与约束命名辅助 | 无（可立即开始） | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T02` | [#18](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/18) | 首批 13 张表 ORM 模型映射（Runtime 8 + IAM 2 + 配置 3） | #17 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T03` | [#19](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/19) | SQLAlchemy Async 引擎级测试夹具（快路径 + 独立库路径） | 无（可立即开始） | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T04` | [#20](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/20) | ORM ↔ DDL 一致性守卫 | #18、#19 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T05` | [#21](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/21) | Runtime Repository：核心链路（session / task / run / event） | #18、#19 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T06` | [#22](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/22) | Runtime Repository：Worker 与投递（worker / worker_lease / checkpoint_ref / outbox） | #18、#19 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T07` | [#23](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/23) | IAM Repository（tenant / user，Application Layer） | #18、#19 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T08` | [#24](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/24) | 会话获取路径（API 依赖注入 + 组合层装配辅助） | #17 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T09` | [#25](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/25) | 架构守卫扩展：驱动直连与层级违规的 ast 判定 | #17、#18 | **已实现**（已提交 `7786e06`、未关票） |
+| `EA-05C01-T10` | [#26](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/26) | 文档与 ADR-0023 同步 | #17 ~ #25 全部 | **已实现**（已提交 `7786e06`、未关票） |
 
 > 「实现状态」记录**仓库工作区**的实际进度，与 Issue 的 open/closed 状态**独立** ——
 > 票的关闭由项目负责人决定，不由实现者代办。
