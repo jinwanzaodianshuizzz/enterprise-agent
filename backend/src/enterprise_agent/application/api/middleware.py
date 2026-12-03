@@ -8,7 +8,7 @@
 中间件顺序（starlette 的 ``add_middleware`` 是**后进先出**，
 即越晚添加的越外层）::
 
-    外层  RequestContextMiddleware（生成 / 透传 request_id）
+    外层  RequestContextMiddleware（建立 / 清理请求上下文 + 生成 / 透传 request_id）
           AccessLogMiddleware（结构化访问日志 + 耗时）
           CORSMiddleware
           UnhandledExceptionMiddleware（未预期异常 → 统一 500 信封）
@@ -20,11 +20,16 @@ from __future__ import annotations
 import logging
 import re
 import time
-import uuid
 from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.shared.request_context import (
+    RequestContext,
+    bind_request_context,
+    reset_request_context,
+)
+from enterprise_agent.shared.utils.ids import new_uuid7
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +58,36 @@ def _sanitize_request_id(value: str | None, max_length: int) -> str | None:
     return candidate
 
 
+def _extract_client_host(scope: Scope) -> str | None:
+    """取出 ASGI 作用域里的对端地址。
+
+    **只取作用域里的对端地址**，不解析 ``X-Forwarded-For`` /
+    ``X-Real-IP`` —— 代理头可被客户端任意伪造，直接采信等于把
+    「来源 IP」变成可伪造字段（Spec D10）。
+
+    当前阶段该值只作上下文信息，**不参与任何判定**（限流、审计都在范围外）。
+    """
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client:
+        host = client[0]
+        if isinstance(host, str) and host:
+            return host
+    return None
+
+
 class RequestContextMiddleware:
-    """生成 / 透传 ``request_id``，并回写到响应头。
+    """建立 / 清理请求上下文，并生成 / 透传 ``request_id``。
 
     请求 ID 是「请求入口 → 服务端日志 → 后续 Runtime 的
     ``ExecutionContext.request_id``」的串联点（Phase 0.4A 用户故事 9）。
+
+    **职责边界**（Spec「核心组件」表）：本中间件**只管上下文与标识** ——
+    不记访问日志、不处理异常语义（那分别属于
+    :class:`AccessLogMiddleware` 与错误边界）。
+
+    **双写**（Spec D8）：同一个 :class:`RequestContext` 实例同时写入
+    ``scope["state"]``（HTTP 接入层读取）与 ``contextvars``（跨层读取），
+    两者**同源同值**，不存在分叉的可能。
     """
 
     def __init__(self, app: Callable[..., Awaitable[None]], settings: Settings) -> None:
@@ -86,10 +116,22 @@ class RequestContextMiddleware:
                     incoming.decode("latin-1", errors="ignore"), self._max_length
                 )
         if request_id is None:
-            request_id = uuid.uuid4().hex
+            # 走工程统一的 UUID 入口（ADR-0015）—— UUIDv7 时间有序，
+            # request_id 天然按发生时间排序。输出格式与旧的 uuid4().hex
+            # 完全一致（32 位小写十六进制），既有校验与断言不受影响。
+            request_id = new_uuid7().hex
+
+        context = RequestContext(
+            request_id=request_id,
+            method=str(scope.get("method") or ""),
+            # ASGI 的 ``path`` 天然不含 query string —— query 常含 token。
+            path=str(scope.get("path") or ""),
+            client_host=_extract_client_host(scope),
+        )
 
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
+        state["request_context"] = context
 
         async def send_with_request_id(message: Message) -> None:
             """在响应头里回写 request_id。"""
@@ -98,7 +140,14 @@ class RequestContextMiddleware:
                 response_headers.append((self._header_name, request_id.encode("latin-1")))
             await send(message)
 
-        await self.app(scope, receive, send_with_request_id)
+        # 绑定与解绑**成对**（Spec「请求处理流程」）：无论下游正常返回还是
+        # 抛异常，``finally`` 都会执行 → 上下文不跨请求泄漏。
+        # 解绑用 token 精确还原，不是「置空」。
+        token = bind_request_context(context)
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            reset_request_context(token)
 
 
 class AccessLogMiddleware:

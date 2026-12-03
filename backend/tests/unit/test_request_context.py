@@ -1,19 +1,24 @@
-"""请求上下文载体的单元测试（Phase 0.5E-01 · EA-05E01-T01）。
+"""请求上下文载体的单元测试（Phase 0.5E-01 · EA-05E01-T01 / EA-05E01-T02）。
 
 覆盖：字段集合与不可变性、无上下文时的读取、绑定 / 解绑的 token 语义
-（嵌套精确还原）、并发任务之间的上下文隔离。
+（嵌套精确还原）、并发任务之间的上下文隔离，以及**中间件接入**侧的
+双写、清理与请求 ID 策略。
 
-**不依赖任何外部服务** —— 全部为纯逻辑断言。
+**不依赖任何外部服务** —— 全部为纯逻辑断言（直接驱动 ASGI 中间件）。
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import re
+from collections.abc import MutableMapping
 from dataclasses import FrozenInstanceError, fields
+from typing import Any
 
 import pytest
 
+from enterprise_agent.application.api.middleware import RequestContextMiddleware
 from enterprise_agent.shared.request_context import (
     RequestContext,
     bind_request_context,
@@ -22,7 +27,12 @@ from enterprise_agent.shared.request_context import (
     reset_request_context,
 )
 
+from .. import settings
+
 pytestmark = pytest.mark.unit
+
+#: 合规的请求 ID 格式 —— 32 位小写十六进制（UUIDv7 的 ``.hex``）。
+_合规ID正则 = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _构造上下文(请求标识: str = "abc-123") -> RequestContext:
@@ -219,3 +229,264 @@ async def test_并发任务的上下文互不串扰() -> None:
     # 「不串号」与「请求与上下文一一对应」。
     assert list(结果) == ["请求-001", "请求-002", "请求-003"]
     assert current_request_context() is None
+
+
+# --------------------------------------------------------------------------------------
+# 中间件接入（Phase 0.5E-01 · EA-05E01-T02）
+# --------------------------------------------------------------------------------------
+
+
+def _构造作用域(
+    *,
+    method: str = "GET",
+    path: str = "/api/v1/示例",
+    query_string: bytes = b"",
+    headers: list[tuple[bytes, bytes]] | None = None,
+    client: tuple[str, int] | None = ("10.0.0.1", 54321),
+) -> dict[str, Any]:
+    """构造一个 HTTP 作用域。
+
+    **只构造中间件真正读取的字段** —— 少即是多：多一个无关字段，
+    用例就多一处与被测行为无关的样板。
+    """
+    return {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": query_string,
+        "headers": headers or [],
+        "client": client,
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "root_path": "",
+    }
+
+
+class _下游应用:
+    """记录下游观察到的上下文，并按需抛出异常。"""
+
+    def __init__(self, *, 抛异常: bool = False) -> None:
+        self.抛异常 = 抛异常
+        self.作用域: MutableMapping[str, Any] | None = None
+        self.上下文: RequestContext | None = None
+
+    async def __call__(
+        self, scope: MutableMapping[str, Any], receive: Any, send: Any
+    ) -> None:
+        """模拟一次业务处理。"""
+        self.作用域 = scope
+        self.上下文 = current_request_context()
+        if self.抛异常:
+            raise RuntimeError("业务处理失败")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+
+async def _执行一次(
+    作用域: dict[str, Any],
+    *,
+    抛异常: bool = False,
+) -> tuple[_下游应用, list[tuple[bytes, bytes]]]:
+    """驱动中间件跑一次，返回（下游观察者, 响应头列表）。"""
+    下游 = _下游应用(抛异常=抛异常)
+    响应头: list[tuple[bytes, bytes]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            响应头.extend(message.get("headers", []))
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    中间件 = RequestContextMiddleware(下游, settings.build_app_settings())
+    await 中间件(作用域, receive, send)
+
+    return 下游, 响应头
+
+
+@pytest.mark.asyncio
+async def test_中间件双写作用域状态与上下文() -> None:
+    """``scope["state"]`` 的两个键**同源同值**（Spec D8）。
+
+    既有读取路径（``deps.get_request_id``、错误信封）读 ``request_id``，
+    跨层读取走 ``request_context`` —— 两条路径来自同一个对象，
+    不存在分叉的可能。
+    """
+    作用域 = _构造作用域()
+
+    下游, _ = await _执行一次(作用域)
+
+    状态 = 作用域["state"]
+    assert 状态["request_id"] == 状态["request_context"].request_id
+    assert 下游.上下文 is 状态["request_context"]
+
+
+@pytest.mark.asyncio
+async def test_上下文的方法路径与作用域一致且不含查询串() -> None:
+    """上下文的方法 / 路径取自 ASGI 作用域，路径**不含 query string**。
+
+    query string 常含 token —— 上下文刻意不承载它（Spec D9 / D15）。
+    """
+    作用域 = _构造作用域(
+        method="POST", path="/api/v1/查询", query_string="口令=12345".encode()
+    )
+
+    下游, _ = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.method == "POST"
+    assert 下游.上下文.path == "/api/v1/查询"
+    assert "?" not in 下游.上下文.path
+    assert "口令" not in 下游.上下文.path
+
+
+@pytest.mark.asyncio
+async def test_上下文的对端地址取自作用域() -> None:
+    """``client_host`` 只取 ASGI 作用域的对端地址（不解析代理头）。"""
+    作用域 = _构造作用域(client=("192.168.1.7", 8080))
+
+    下游, _ = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.client_host == "192.168.1.7"
+
+
+@pytest.mark.asyncio
+async def test_作用域无对端地址时上下文为None() -> None:
+    """ASGI 未提供对端地址时，``client_host`` 为 ``None`` —— 不是空串。"""
+    作用域 = _构造作用域(client=None)
+
+    下游, _ = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.client_host is None
+
+
+@pytest.mark.asyncio
+async def test_响应头回写的id与上下文一致() -> None:
+    """响应头 ``X-Request-ID`` 与上下文里的 ``request_id`` **同值**。"""
+    作用域 = _构造作用域()
+
+    下游, 响应头 = await _执行一次(作用域)
+
+    回写值 = dict(响应头)[b"x-request-id"].decode("latin-1")
+    assert 下游.上下文 is not None
+    assert 回写值 == 下游.上下文.request_id
+
+
+@pytest.mark.asyncio
+async def test_请求结束后上下文被彻底清理() -> None:
+    """正常请求结束后，调用方读回「无上下文」。
+
+    进程内 ASGI 调用与应用跑在同一 Task —— 未清理会直接污染调用方上下文，
+    该保证因此可被测试直接观测。
+    """
+    await _执行一次(_构造作用域())
+
+    assert current_request_context() is None
+    assert current_request_id() is None
+
+
+@pytest.mark.asyncio
+async def test_异常路径上下文同样被清理() -> None:
+    """异常沿栈上抛后，``finally`` 里的解绑依然执行 —— 上下文不残留。
+
+    不清理会形成串号：下一个请求读到上一个请求的 ``request_id``。
+    """
+    作用域 = _构造作用域()
+
+    with pytest.raises(RuntimeError, match="业务处理失败"):
+        await _执行一次(作用域, 抛异常=True)
+
+    assert current_request_context() is None
+    assert current_request_id() is None
+
+
+@pytest.mark.asyncio
+async def test_上游合规请求id被沿用() -> None:
+    """客户端传入的合规 ID 被原样沿用 —— 跨系统串联的既有能力不变。"""
+    作用域 = _构造作用域(headers=[(b"x-request-id", b"abc-123")])
+
+    下游, 响应头 = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.request_id == "abc-123"
+    assert dict(响应头)[b"x-request-id"] == b"abc-123"
+
+
+@pytest.mark.asyncio
+async def test_非法请求id被替换且原值不外泄(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """非法 ID 被静默替换，**原值不出现在响应头与日志中**。
+
+    原值若被回显，攻击者就能用任意内容塞进日志行（日志注入）。
+    """
+    原始值 = "坏 值 with space"
+    作用域 = _构造作用域(headers=[(b"x-request-id", 原始值.encode("utf-8"))])
+
+    with caplog.at_level("DEBUG"):
+        下游, 响应头 = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.request_id != 原始值
+    assert 原始值 not in dict(响应头)[b"x-request-id"].decode("latin-1")
+    assert 原始值 not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_超长请求id被替换() -> None:
+    """超长 ID 被丢弃并重新生成。"""
+    原始值 = "a" * 200
+    作用域 = _构造作用域(headers=[(b"x-request-id", 原始值.encode("utf-8"))])
+
+    下游, _ = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.request_id != 原始值
+    assert _合规ID正则.match(下游.上下文.request_id)
+
+
+@pytest.mark.asyncio
+async def test_生成的请求id格式合规且两次请求互不相同() -> None:
+    """生成的 ID 是 32 位小写十六进制（UUIDv7），两次请求不同。
+
+    走工程统一的 ``new_uuid7()`` 入口（ADR-0015）—— UUIDv7 时间有序，
+    排障时按 ID 排序即等于按发生时间排序。
+    """
+    第一次, _ = await _执行一次(_构造作用域())
+    第二次, _ = await _执行一次(_构造作用域())
+
+    assert 第一次.上下文 is not None and 第二次.上下文 is not None
+    assert _合规ID正则.match(第一次.上下文.request_id)
+    assert _合规ID正则.match(第二次.上下文.request_id)
+    assert 第一次.上下文.request_id != 第二次.上下文.request_id
+
+
+@pytest.mark.asyncio
+async def test_非http作用域直接透传() -> None:
+    """非 HTTP 作用域（lifespan / websocket）**不建立上下文**，直接透传。
+
+    lifespan 不经过请求上下文 —— 建立它既没有意义，也会让启动期日志
+    带上一个凭空编造的 ``request_id``。
+    """
+    作用域 = {"type": "lifespan"}
+    已透传 = False
+
+    async def 下游(scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+        nonlocal 已透传
+        已透传 = True
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "lifespan.startup"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        return None
+
+    中间件 = RequestContextMiddleware(下游, settings.build_app_settings())
+    await 中间件(作用域, receive, send)
+
+    assert 已透传
+    assert current_request_context() is None
+
