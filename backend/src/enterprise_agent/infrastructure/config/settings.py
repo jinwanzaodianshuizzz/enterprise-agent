@@ -29,8 +29,8 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from enterprise_agent.infrastructure.redaction import (
     REDACTED_MASK,
-    is_secret_field,
-    redact_secret,
+    is_secret_path,
+    redacted_view,
 )
 from enterprise_agent.infrastructure.redis.client import parse_redis_url
 
@@ -89,10 +89,15 @@ def sanitize_validation_error(
     details: list[InitErrorDetails] = []
     for err in exc.errors():
         loc = tuple(err.get("loc", ()))
-        field_name = loc[0] if loc else None
-        is_secret = not loc or (
-            isinstance(field_name, str)
-            and is_secret_field(field_name, target_model, SUPPLEMENTARY_SECRET_FIELDS)
+        # **按路径判定**，不只看首段 —— 机密字段可能位于嵌套模型里
+        # （见 :func:`is_secret_path`）。模型级错误（``loc`` 为空）的
+        # ``input`` 是整份输入，同样按机密处理。
+        #
+        # **错误类型必须一并传入** —— ``missing``（字段缺失）的 ``input``
+        # 是**父级的整个值**（含同级的机密字段明文），判定口径与其他
+        # 错误类型不同（见 :func:`is_secret_path` 的说明）。
+        is_secret = not loc or is_secret_path(
+            target_model, loc, SUPPLEMENTARY_SECRET_FIELDS, err["type"]
         )
         if is_secret:
             details.append(
@@ -377,23 +382,17 @@ class Settings(BaseSettings):
           未配置（``None``）时保持 ``None`` —— 「配没配」是有效诊断信息。
         * **非机密字段** → **原样保留** —— 整份抹掉就没有诊断价值
           （端口、日志级别、白名单都要能看见）。
+        * **嵌套模型** → 递归生成同样的视图。
 
         用于启动日志、诊断输出与错误上报。
 
         **按运行期实际类型判定**（``type(self)``）—— 派生模型新增的
         机密字段同样受保护。
+
+        实现**委托共享契约** :func:`redacted_view` —— 视图的生成规则
+        与脱敏契约同源，不会出现「判定是一套、渲染是另一套」。
         """
-        view: dict[str, Any] = {}
-        for field_name in type(self).model_fields:
-            value = getattr(self, field_name, None)
-            if is_secret_field(field_name, type(self), SUPPLEMENTARY_SECRET_FIELDS):
-                view[field_name] = redact_secret(value)
-            elif isinstance(value, list):
-                # 列表**复制一份** —— 视图不该成为改动配置的旁路
-                view[field_name] = list(value)
-            else:
-                view[field_name] = value
-        return view
+        return redacted_view(self, SUPPLEMENTARY_SECRET_FIELDS)
 
     # —— 派生属性：把「按环境不同」的判断收敛到一处 ——
 

@@ -12,18 +12,22 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
 from pydantic import BaseModel, SecretStr, ValidationError, field_validator
+from sqlalchemy.engine import make_url
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.redaction import (
     CREDENTIAL_KEYS,
     REDACTED_MASK,
     UNREDACTABLE,
+    is_secret_annotation,
     is_secret_field,
+    is_secret_path,
     redact_connection_url,
+    redacted_view,
 )
 from enterprise_agent.infrastructure.redis import client as redis_client
 
@@ -218,6 +222,206 @@ def test_每个机密字段校验失败都不回显明文(字段名: str) -> Non
     assert all(明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())
 
 
+# --------------------------------------------------------------------------------------
+# 契约三（续）：类型判定原语与路径判定
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("注解", "期望"),
+    [
+        (SecretStr, True),
+        (SecretStr | None, True),
+        (Annotated[SecretStr, "元数据"], True),
+        (list[SecretStr], True),
+        (dict[str, SecretStr], True),
+        (str, False),
+        (int | None, False),
+        (Annotated[str, "元数据"], False),
+        (list[str], False),
+        (dict[str, int], False),
+    ],
+)
+def test_类型判定原语覆盖各类注解形态(注解: Any, 期望: bool) -> None:
+    """类型驱动判定的**唯一入口** —— 各类注解形态的判定结果必须明确。
+
+    ``Annotated`` 形态单独覆盖：pydantic 会把模型字段里的 ``Annotated``
+    剥离掉，经模型字段走到的永远是「已剥离」形态 —— 只有直接判定
+    原语才测得到这一支。
+    """
+    assert is_secret_annotation(注解) is 期望
+
+
+def test_类型判定原语对无类型信息返回否() -> None:
+    """类型信息缺失时**不得**默认判为机密 —— 那会把正常字段全抹掉。"""
+    assert is_secret_annotation(None) is False
+    assert is_secret_annotation(Any) is False
+
+
+class _内层模型(BaseModel):
+    """嵌套模型 —— 机密字段位于下一层。"""
+
+    机密字段: SecretStr = SecretStr("明文")
+    普通字段: str = "普通"
+
+
+class _外层模型(BaseModel):
+    """含嵌套模型与嵌套模型列表的外层。"""
+
+    内层: _内层模型 = _内层模型()
+    条目列表: list[_内层模型] = []
+    键值表: dict[str, _内层模型] = {}
+    普通字段: str = "普通"
+
+
+@pytest.mark.parametrize(
+    ("路径", "期望"),
+    [
+        # 路径落在机密字段上 → 机密
+        (("内层", "机密字段"), True),
+        # 路径落在嵌套模型的具体非机密字段上 → 非机密
+        # （此时 ``input`` 就是那个字段的值，不含机密）
+        (("内层", "普通字段"), False),
+        # 路径在嵌套模型上终止 → 机密（``input`` 是整个嵌套模型的字典）
+        (("内层",), True),
+        # 列表元素：下标被跳过，继续在元素模型里判定
+        (("条目列表", 0, "机密字段"), True),
+        (("条目列表", 0), True),
+        (("条目列表", 0, "普通字段"), False),
+        # 字典容器：键名与字段名无从区分 → 保守判定
+        (("键值表", "任意键", "机密字段"), True),
+        (("键值表", "任意键"), True),
+        # 顶层非机密字段
+        (("普通字段",), False),
+        # 未声明的字段名 → 非机密
+        (("根本不存在的字段",), False),
+    ],
+)
+def test_路径判定沿模型树下钻(路径: tuple[Any, ...], 期望: bool) -> None:
+    """机密字段可能位于**嵌套模型**里 —— 只看路径首段会判漏。
+
+    判定结果直接决定校验异常的 ``input`` 是否脱敏 —— 判漏即泄露。
+    """
+    assert is_secret_path(_外层模型, 路径) is 期望
+
+
+def test_路径判定受补充清单影响() -> None:
+    """补充清单登记的字段同样判为机密。"""
+    assert is_secret_path(_外层模型, ("普通字段",), extra_names=("普通字段",)) is True
+
+
+class _必填内层模型(BaseModel):
+    """含**必填**字段的嵌套模型 —— 用来触发 ``missing`` 类错误。"""
+
+    机密字段: SecretStr
+    必填字段: str
+
+
+@pytest.mark.parametrize(
+    ("路径", "期望"),
+    [
+        # ``missing`` 的 ``input`` 是**父级的整个值** —— 父级含机密字段 → 机密
+        (("内层", "必填字段"), True),
+        (("条目列表", 0, "必填字段"), True),
+        (("键值表", "任意键", "必填字段"), True),
+        # 顶层缺失：``input`` 是整份输入字典 → 机密
+        (("必填字段",), True),
+    ],
+)
+def test_缺失类错误按父级判定(路径: tuple[Any, ...], 期望: bool) -> None:
+    """``missing`` 类的 ``input`` 是**父级的整个值** —— 含同级机密字段明文。
+
+    只按路径判定会把它判成「非机密」而保留原值 —— **明文随异常泄出**。
+    因此 ``missing`` 必须单独按**父级模型**判定。
+    """
+    assert is_secret_path(_外层模型, 路径, error_type="missing") is 期望
+
+
+@pytest.mark.parametrize(
+    ("路径", "期望"),
+    [
+        # 非 ``missing`` 的类型错误 —— ``input`` 只是**该字段的值**，
+        # 不含机密 → 判为非机密（保留原值，诊断信息不丢）
+        (("内层", "普通字段"), False),
+        (("普通字段",), False),
+    ],
+)
+def test_非缺失类错误仍按路径判定(路径: tuple[Any, ...], 期望: bool) -> None:
+    """``missing`` 的保守判定**不得外溢**到其他错误类型。
+
+    其他错误类型的 ``input`` 就是该字段的值 —— 一律脱敏会让
+    「哪一项配错了」这条诊断信息也一并消失。
+    """
+    assert is_secret_path(_外层模型, 路径, error_type="int_parsing") is 期望
+
+
+def test_缺失类错误的输入形态是父级整体值() -> None:
+    """钉住本模块判定逻辑所依赖的 **pydantic 行为**。
+
+    ``missing`` 的 ``input`` 是**父级的整个值**（含同级机密字段明文），
+    而类型错误的 ``input`` 只是**该字段的值**。两者形态不同 → 判定口径
+    必须不同。本用例一旦失败，说明 pydantic 行为变了，本模块的
+    ``error_type`` 分支需要重新评估。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        _必填内层模型.model_validate({"机密字段": "明文机密值"})
+
+    错误 = 异常.value.errors()[0]
+    assert 错误["type"] == "missing"
+    assert 错误["loc"] == ("必填字段",)
+    assert 错误["input"] == {"机密字段": "明文机密值"}
+
+
+class _含必填内层的配置(Settings):
+    """含必填嵌套模型的配置 —— 用来观察 ``missing`` 场景的端到端脱敏。"""
+
+    内层: _必填内层模型
+
+
+def test_缺失字段时同级机密字段明文不外泄() -> None:
+    """端到端：``missing`` 场景下异常的三种形态都不含明文。
+
+    这是本模块最容易漏的一处 —— ``missing`` 的 ``input`` 携带的是
+    **整个父级字典**，而不是缺失字段本身。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        _含必填内层的配置(内层={"机密字段": "明文机密值"})
+
+    明文 = "明文机密值"
+    assert 明文 not in str(异常.value)
+    assert 明文 not in 异常.value.json()
+    assert all(明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())
+
+
+def test_缺失字段时错误仍可定位() -> None:
+    """脱敏不得破坏**可定位性** —— ``loc`` 必须原样保留。"""
+    with pytest.raises(ValidationError) as 异常:
+        _含必填内层的配置(内层={"机密字段": "明文机密值"})
+
+    错误 = 异常.value.errors()[0]
+    assert 错误["loc"] == ("内层", "必填字段")
+    assert 错误["type"] == "missing"
+
+
+def test_两侧用户名口径差异被有意保留() -> None:
+    """数据库侧保留用户名、Redis 侧去掉用户名 —— **有意保留**的差异。
+
+    本契约统一的是「掩码形态」（``***``）与「兜底行为」（安全占位符），
+    **不是**「掩掉哪些组成部分」—— 后者由各侧的权威能力决定：
+    SQLAlchemy 的 ``hide_password=True`` 只掩码口令，
+    而 Redis 的 ACL 用户名即身份，保留它等于保留了「谁在访问」。
+    """
+    库侧 = make_url("postgresql://acluser:绝密口令@127.0.0.1:5432/db").render_as_string(
+        hide_password=True
+    )
+    assert "acluser" in 库侧
+    assert "绝密口令" not in 库侧
+
+    红侧 = redact_connection_url("redis://acluser:绝密口令@127.0.0.1:6379/0")
+    assert "acluser" not in 红侧
+    assert "绝密口令" not in 红侧
+
+
 def test_凭据型键集合只有一份共享定义() -> None:
     """连接池掩码用的键集合必须与共享定义是**同一个对象**。
 
@@ -283,6 +487,46 @@ def test_未登记的新增机密字段同样被掩码() -> None:
 
     assert 视图["新增机密字段"] == REDACTED_MASK
     assert "明文机密值" not in str(视图)
+
+
+def test_嵌套模型里的机密字段同样被掩码() -> None:
+    """嵌套里的机密字段同样是明文 —— 只处理顶层等于没处理。"""
+    配置 = _外层模型(内层=_内层模型(机密字段="嵌套明文"))
+
+    视图 = redacted_view(配置)
+
+    assert 视图["内层"]["机密字段"] == REDACTED_MASK
+    assert "嵌套明文" not in str(视图)
+
+
+def test_嵌套模型列表里的机密字段同样被掩码() -> None:
+    """列表元素里的嵌套模型同样递归处理。"""
+    配置 = _外层模型(条目列表=[_内层模型(机密字段="列表明文")])
+
+    视图 = redacted_view(配置)
+
+    assert 视图["条目列表"][0]["机密字段"] == REDACTED_MASK
+    assert "列表明文" not in str(视图)
+
+
+def test_嵌套模型字典里的机密字段同样被掩码() -> None:
+    """字典容器的值是嵌套模型 —— 同样递归处理。"""
+    配置 = _外层模型(键值表={"某键": _内层模型(机密字段="字典明文")})
+
+    视图 = redacted_view(配置)
+
+    assert 视图["键值表"]["某键"]["机密字段"] == REDACTED_MASK
+    assert "字典明文" not in str(视图)
+
+
+def test_可打印视图不返回原对象() -> None:
+    """视图是**副本** —— 不能成为改动配置的旁路。"""
+    配置 = _外层模型(条目列表=[_内层模型(机密字段="列表明文")])
+
+    视图 = redacted_view(配置)
+    视图["条目列表"].append(_内层模型())
+
+    assert len(配置.条目列表) == 1
 
 
 # --------------------------------------------------------------------------------------

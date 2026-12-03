@@ -25,13 +25,33 @@ Redis 连接串、数据库连接串、连接池 ``repr`` —— 机制各异、
 SQLAlchemy 的 ``hide_password=True``（第三方库的权威能力，其掩码形态
 本就是 ``***``），本模块只负责**兜底形态**（渲染失败时返回安全占位符
 而非抛异常）与**统一口径**。
+
+**两侧的用户名口径差异是**有意保留**的，不是分叉待修**：
+
+* **数据库侧**保留用户名 —— SQLAlchemy 的 ``hide_password=True`` 只掩码
+  口令，用户名照旧（``postgresql://acluser:***@host/db``）；
+* **Redis 侧**去掉用户名 —— ACL 用户名即身份，保留它等于保留了
+  「谁在访问」这条信息（``redis://:***@host``）。
+
+两者在 Issue #55 的验收项「数据库侧与 Redis 侧**既有的脱敏输出形态不变**」
+下**都不得改动**（数据库侧的既有形态还有既有用例锁定）。本契约统一的是
+**掩码形态**（``***``）与**兜底行为**（安全占位符），**不是**「掩掉哪些
+组成部分」—— 后者由各侧的权威能力决定。若将来要统一用户名的去留，
+需另开票并同步既有用例。
+
+**退化输入的输出形态**：旧 Redis 侧自写实现在「既无协议也无主机」时
+输出 ``://``（一个不像连接串的残缺串），本契约改为输出
+:data:`UNREDACTABLE` —— 与端口非法时的兜底行为一致。
+**既有用例未锁定该形态**（无测试断言 ``://``），且旧形态既不携带任何
+诊断信息、又不满足本模块的兜底契约。此处是**唯一**一处输出形态与
+0.5D-01 不同的地方，已在 0.5F-01 票面留痕。
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from types import UnionType
-from typing import Any, Union, get_args, get_origin
+from typing import Annotated, Any, Union, get_args, get_origin
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, SecretStr
@@ -111,6 +131,50 @@ def redact_secret(value: Any) -> str | None:
     return REDACTED_MASK
 
 
+def is_secret_annotation(annotation: Any) -> bool:
+    """判断一个类型注解是否为「机密类型」。
+
+    **这是类型驱动判定的原语** —— 公开出来有两个理由：
+
+    1. 契约的**唯一判定入口**：``is_secret_field`` / ``is_secret_path``
+       都只调用它，判定规则不会在两处漂移；
+    2. ``Annotated`` 形态需要**直接**判定才测得到 —— pydantic 会把
+       ``model_fields[...].annotation`` 里的 ``Annotated`` 剥离掉，
+       经模型字段走到的永远是「已剥离」的形态。
+
+    机密类型 = :class:`~pydantic.SecretStr` 或其子类；
+    可空形态（``SecretStr | None`` / ``Optional[SecretStr]``）同样算机密 ——
+    它的非空取值就是明文。
+
+    **``Annotated`` 形态单独处理**：``get_origin(Annotated[X, ...])`` 返回的是
+    ``Annotated`` 本身而非 ``X`` —— 被注解的类型在 ``get_args()`` 的**第一位**。
+
+    :param annotation: 类型注解。
+    """
+    if annotation is None:
+        return False
+    if isinstance(annotation, type):
+        return issubclass(annotation, SecretStr)
+    origin = get_origin(annotation)
+    if origin is None:
+        return False
+    if origin is Annotated:
+        # 被注解的类型是 ``get_args()`` 的第一位，其余是元数据
+        args = get_args(annotation)
+        return bool(args) and is_secret_annotation(args[0])
+    if origin is Union or origin is UnionType:
+        return any(is_secret_annotation(arg) for arg in get_args(annotation))
+    if isinstance(origin, type):
+        if issubclass(origin, SecretStr):
+            return True
+        # **容器里的机密同样算机密** —— ``list[SecretStr]`` /
+        # ``dict[str, SecretStr]`` 的元素取值就是明文，只看容器本身会漏判。
+        # 泛型别名的 ``origin`` 是容器类型（``list`` / ``dict`` …），
+        # 其元素类型在 ``get_args()`` 里。
+        return any(is_secret_annotation(arg) for arg in get_args(annotation))
+    return False
+
+
 def is_secret_field(
     name: str,
     model: type[BaseModel],
@@ -134,28 +198,248 @@ def is_secret_field(
     field = model.model_fields.get(name)
     if field is None:
         return False
-    return _is_secret_annotation(field.annotation)
+    return is_secret_annotation(field.annotation)
 
 
-def _is_secret_annotation(annotation: Any) -> bool:
-    """判断一个类型注解是否为「机密类型」。
+def redacted_view(
+    model: BaseModel,
+    extra_names: Iterable[str] = (),
+) -> dict[str, Any]:
+    """返回模型的**保证不含明文**的可打印视图。
 
-    机密类型 = :class:`~pydantic.SecretStr` 或其子类；
-    可空形态（``SecretStr | None`` / ``Optional[SecretStr]``）同样算机密 ——
-    它的非空取值就是明文。
+    * **机密字段**（按类型判定）→ :data:`REDACTED_MASK`；
+      未配置（``None``）时保持 ``None`` —— 「配没配」是有效诊断信息。
+    * **非机密字段** → **原样保留** —— 整份抹掉就没有诊断价值
+      （端口、日志级别、白名单都要能看见）。
+    * **嵌套模型** → **递归**生成同样的视图 —— 嵌套里的机密字段同样是
+      明文，只处理顶层等于没处理。
+
+    **列表与字典容器复制一份** —— 视图不该成为改动配置的旁路；容器里的
+    嵌套模型同样递归处理。
+
+    :param model: 待生成视图的模型实例。
+    :param extra_names: 补充清单（字段名）。
+    """
+    view: dict[str, Any] = {}
+    for field_name in type(model).model_fields:
+        value = getattr(model, field_name, None)
+        if is_secret_field(field_name, type(model), extra_names):
+            view[field_name] = redact_secret(value)
+        elif isinstance(value, BaseModel):
+            view[field_name] = redacted_view(value, extra_names)
+        elif isinstance(value, list):
+            view[field_name] = [
+                redacted_view(item, extra_names) if isinstance(item, BaseModel) else item
+                for item in value
+            ]
+        elif isinstance(value, dict):
+            view[field_name] = {
+                key: (
+                    redacted_view(item, extra_names)
+                    if isinstance(item, BaseModel)
+                    else item
+                )
+                for key, item in value.items()
+            }
+        else:
+            view[field_name] = value
+    return view
+
+
+def is_secret_path(
+    model: type[BaseModel],
+    loc: tuple[Any, ...],
+    extra_names: Iterable[str] = (),
+    error_type: str = "",
+) -> bool:
+    """判断一条错误定位路径是否**触及机密字段**。
+
+    **为什么不能只看路径首段**：机密字段可能位于**嵌套模型**里 ——
+    错误定位形如 ``("外层模型", "内层机密字段")``。只看首段会判定为
+    「非机密」，内层的明文随即随 ``input`` 泄出。
+
+    **判定规则**（沿路径逐段下钻模型树）：
+
+    * 路径落在**机密类型**的字段上 → **机密**；
+    * 路径落在**嵌套模型**上并在那里终止 → **机密**
+      —— 此时 ``input`` 是**整个嵌套模型的字典**，里面含明文
+      （实测：模型级校验失败时 ``input`` 形如
+      ``{"secret": "明文"}``）；
+    * 其余情况 → 非机密。
+
+    **``error_type`` 决定 ``input`` 的形态**（实测 pydantic 2.14.4）：
+
+    ====================  =========================  ==================
+    错误类型              ``loc``                    ``input``
+    ====================  =========================  ==================
+    ``missing``（字段缺失）  ``("内层", "普通字段")``     **整个内层字典**
+    类型错误 / 值错误        ``("内层", "普通字段")``     该字段的值
+    ====================  =========================  ==================
+
+    ``missing`` 的 ``input`` 是**父级的整个值**（内层字典里含同级的
+    机密字段），只看路径会判成「非机密」而把明文泄出 ——
+    因此 ``missing`` 单独按**父级模型**判定。
+
+    :param model: 路径根节点所属的模型类。
+    :param loc: 错误定位路径（pydantic 的 ``loc``）。
+    :param extra_names: 补充清单（字段名）。
+    :param error_type: 错误类型（pydantic 的 ``type``）；留空按非
+        ``missing`` 处理。
+    """
+    if error_type == "missing":
+        # ``input`` 是**父级的整个值** —— 判定父级模型即可。
+        parent = _model_at(model, loc[:-1])
+        return parent is not None and _contains_secret_field(parent, extra_names)
+    return _walk_loc(model, loc, extra_names, 0)
+
+
+def _model_at(
+    current: type[BaseModel],
+    loc: tuple[Any, ...],
+) -> type[BaseModel] | None:
+    """定位 ``loc`` 指向的模型类（路径终点所在的模型）。
+
+    :param current: 路径根节点所属的模型类。
+    :param loc: 错误定位路径。
+    """
+    if not loc:
+        return current
+    segment = loc[0]
+    rest = loc[1:]
+    if not isinstance(segment, str):
+        # 容器下标 —— 元素模型与上一段解析出的类型相同
+        return _model_at(current, rest)
+    field = current.model_fields.get(segment)
+    if field is None:
+        return None
+    candidates = _descent(field.annotation)
+    if not candidates:
+        return None
+    resolved = [
+        _model_at(model, rest[skips:]) for model, skips in candidates
+    ]
+    found = [model for model in resolved if model is not None]
+    if not found:
+        return None
+    # **分支歧义**（联合类型）—— 取**含机密字段**的那一枝：
+    # 判「非机密」的风险（泄露）高于判「机密」的风险（多脱敏）。
+    for model in found:
+        if _contains_secret_field(model):
+            return model
+    return found[0]
+
+
+def _walk_loc(
+    current: type[BaseModel],
+    loc: tuple[Any, ...],
+    extra_names: Iterable[str],
+    pending_skips: int,
+) -> bool:
+    """沿 ``loc`` 下钻模型树，判断是否触及机密字段。
+
+    :param current: 当前所在位置的模型类。
+    :param loc: 剩余的定位路径。
+    :param extra_names: 补充清单（字段名）。
+    :param pending_skips: 还要跳过的**容器标记段**数（容器下标 / 键）。
+    """
+    while pending_skips > 0 and loc:
+        # 容器标记段（下标 / 键）—— 它不是模型字段名，直接跳过。
+        loc = loc[1:]
+        pending_skips -= 1
+    if not loc:
+        # 路径在这一层终止 —— ``input`` 是**这一层的值**。
+        # 这一层里只要有机密字段，整个值就不能原样外泄。
+        return _contains_secret_field(current, extra_names)
+    segment = loc[0]
+    rest = loc[1:]
+    if not isinstance(segment, str):
+        # 容器下标 —— 元素模型已由上一段解析出来，跳过下标继续。
+        return _walk_loc(current, rest, extra_names, pending_skips)
+    if segment in extra_names:
+        return True
+    field = current.model_fields.get(segment)
+    if field is None:
+        # 未声明的字段名 —— 类型驱动口径下没有对应的机密类型
+        return False
+    if is_secret_annotation(field.annotation):
+        return True
+    candidates = _descent(field.annotation)
+    if not candidates:
+        # 不是模型字段 —— 路径不会再落到任何模型字段上
+        return False
+    # **分支歧义**（联合类型）—— pydantic 的错误定位里会带上分支名
+    # （``("字段", "分支A", "子字段")``），无法确定落在哪一枝。
+    # 只要任一分支判为机密就保守脱敏。
+    return any(
+        _walk_loc(model, rest, extra_names, skips) for model, skips in candidates
+    )
+
+
+def _descent(annotation: Any) -> list[tuple[type[BaseModel], int]]:
+    """解析字段注解，得到可下钻的**元素模型**与**待跳过的容器标记段数**。
+
+    **穿透容器** —— ``list[Model]`` / ``dict[str, Model]`` 这类字段的元素
+    同样是模型：pydantic 的错误定位会带上元素下标或键
+    （``("items", 0, "子字段")`` / ``("items", "键", "子字段")``），
+    必须能下钻到元素模型才判得准。
+
+    **返回列表而非单个** —— 联合类型（``A | B``）有多个候选模型，
+    调用方需要能区分「唯一候选」（可继续精确下钻）与「多候选」
+    （分支歧义，只能保守处理）。
+
+    **第二个返回值**是抵达该模型前**要跳过的容器标记段数** ——
+    每穿一层容器，路径上就多一段下标 / 键。
+
+    :param annotation: 字段注解。
     """
     if annotation is None:
-        return False
-    if isinstance(annotation, type):
-        return issubclass(annotation, SecretStr)
+        return []
     origin = get_origin(annotation)
-    if origin is None:
-        return False
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _descent(args[0]) if args else []
     if origin is Union or origin is UnionType:
-        return any(_is_secret_annotation(arg) for arg in get_args(annotation))
-    if isinstance(origin, type):
-        # ``Annotated[SecretStr, ...]`` 的 origin 即被注解的类型
-        return issubclass(origin, SecretStr)
+        found: list[tuple[type[BaseModel], int]] = []
+        for arg in get_args(annotation):
+            found.extend(_descent(arg))
+        return found
+    if origin is not None:
+        # 容器泛型 —— 元素类型里若含模型则下钻（多穿一层容器）
+        found = []
+        for arg in get_args(annotation):
+            found.extend((model, skips + 1) for model, skips in _descent(arg))
+        return found
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return [(annotation, 0)]
+    return []
+
+
+def _nested_models(annotation: Any) -> list[type[BaseModel]]:
+    """从字段注解里取出**全部**可下钻的模型类。
+
+    :param annotation: 字段注解。
+    """
+    return [model for model, _ in _descent(annotation)]
+
+
+def _contains_secret_field(
+    model: type[BaseModel],
+    extra_names: Iterable[str] = (),
+    _seen: frozenset[type[BaseModel]] = frozenset(),
+) -> bool:
+    """判断模型（含其嵌套子树）里是否**存在**机密字段。"""
+    if model in _seen:
+        # 递归模型 —— 已在访问路径上，停止展开
+        return False
+    seen = _seen | {model}
+    for field_name, field in model.model_fields.items():
+        if field_name in extra_names:
+            return True
+        if is_secret_annotation(field.annotation):
+            return True
+        for nested in _nested_models(field.annotation):
+            if _contains_secret_field(nested, extra_names, seen):
+                return True
     return False
 
 
@@ -163,7 +447,10 @@ __all__ = [
     "CREDENTIAL_KEYS",
     "REDACTED_MASK",
     "UNREDACTABLE",
+    "is_secret_annotation",
     "is_secret_field",
+    "is_secret_path",
     "redact_connection_url",
     "redact_secret",
+    "redacted_view",
 ]
