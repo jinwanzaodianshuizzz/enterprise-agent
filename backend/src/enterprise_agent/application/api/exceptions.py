@@ -106,7 +106,13 @@ class PermissionDeniedError(HttpBusinessError):
 
 
 class ResourceNotFoundError(HttpBusinessError):
-    """目标资源不存在 —— HTTP 404。"""
+    """目标资源不存在 —— HTTP 404。
+
+    **与** :class:`~enterprise_agent.shared.exceptions.ResourceNotFoundError`
+    **是不同层的类型**：本类带 HTTP 状态码，供错误信封使用；
+    跨层的业务异常在 ``shared/``，由 Repository 的 ``get_by_id`` 抛出。
+    两者**不要混用**。
+    """
 
     code = ErrorCategory.RESOURCE_NOT_FOUND.value
     category = ErrorCategory.RESOURCE_NOT_FOUND

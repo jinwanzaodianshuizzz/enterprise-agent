@@ -1,0 +1,197 @@
+"""``runtime.agent_task`` 的 Repository（Phase 0.5C-01 · EA-05C01-T05 · Issue #21）。
+
+**契约**（Spec D6）：方法接收外部传入的 ``AsyncSession``、不开事务、
+不吞异常、**不返回裸 ORM 对象**（返回 :class:`TaskRecord` 值对象）。
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
+from enterprise_agent.runtime.task.models import AgentTask, TaskStatus
+
+__all__ = ["TaskRecord", "TaskRepository"]
+
+
+@dataclass(frozen=True)
+class TaskRecord:
+    """Task 的领域值对象 —— 与 ORM 对象**解耦**。
+
+    冻结 dataclass：值语义，不随会话状态变化；上层拿到的对象
+    不会被后续的 ORM 刷新意外改写。
+    """
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    session_id: uuid.UUID
+    user_id: uuid.UUID
+    status: str
+    input_payload: dict[str, Any]
+    config_snapshot_id: uuid.UUID
+    error_code: str | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+
+
+def _to_record(obj: AgentTask) -> TaskRecord:
+    """ORM 对象 → 领域值对象。"""
+    return TaskRecord(
+        id=obj.id,
+        tenant_id=obj.tenant_id,
+        session_id=obj.session_id,
+        user_id=obj.user_id,
+        status=obj.status,
+        input_payload=obj.input_payload,
+        config_snapshot_id=obj.config_snapshot_id,
+        error_code=obj.error_code,
+        error_message=obj.error_message,
+        created_at=obj.created_at,
+        updated_at=obj.updated_at,
+        completed_at=obj.completed_at,
+    )
+
+
+class TaskRepository(Repository[AgentTask, TaskRecord]):
+    """Task 仓储。
+
+    **并发写场景走条件更新**（Spec D6）：抢占 Task 用
+    :meth:`claim_queued` —— 单条 ``UPDATE ... WHERE status = 'QUEUED'``，
+    由**受影响行数**判定成败，绝不「先查后写再判断」。
+    """
+
+    model = AgentTask
+    entity_name = "任务"
+
+    def __init__(self) -> None:
+        """构造仓储（转换函数固定为模块内的 ``_to_record``）。"""
+        super().__init__(_to_record)
+
+    async def create(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        session_id: uuid.UUID,
+        user_id: uuid.UUID,
+        input_payload: dict[str, Any],
+        config_snapshot_id: uuid.UUID,
+    ) -> TaskRecord:
+        """新建 Task。
+
+        **不提交** —— 调用方用 ``transaction()`` 划定事务边界。
+        内部 ``flush()`` 只是把 INSERT 送到数据库并回填服务端生成的列，
+        **不等于提交**。
+
+        :param session: 外部传入的会话。
+        """
+        obj = AgentTask(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            user_id=user_id,
+            input_payload=input_payload,
+            config_snapshot_id=config_snapshot_id,
+            status=TaskStatus.QUEUED.value,
+        )
+        session.add(obj)
+        await session.flush()
+        return _to_record(obj)
+
+    async def list_by_session(
+        self, session: AsyncSession, session_id: uuid.UUID
+    ) -> list[TaskRecord]:
+        """列出会话下的全部 Task（按创建时间排序）。"""
+        result = await session.execute(
+            select(AgentTask)
+            .where(AgentTask.session_id == session_id)
+            .order_by(AgentTask.created_at, AgentTask.id)
+        )
+        return [_to_record(row) for row in result.scalars().all()]
+
+    async def claim_queued(
+        self,
+        session: AsyncSession,
+        tenant_id: uuid.UUID,
+        task_id: uuid.UUID,
+        *,
+        target_status: str = TaskStatus.RUNNING.value,
+    ) -> bool:
+        """条件更新抢占一个 Task —— 由**受影响行数**判定成败。
+
+        实现是**单条** ``UPDATE ... WHERE id = ? AND status = 'QUEUED'``：
+        两个 Worker 同时抢占时，**只有一个**能让受影响行数为 ``1``，
+        另一个必然为 ``0``。这是「先查后写再判断」做不到的 ——
+        后者存在检查与写入之间的竞态窗口。
+
+        ``tenant_id`` 是**查询条件**而非可选参数：跨租户抢任务
+        在数据层就被挡住（CLAUDE.md §6.2「租户业务数据带 tenant_id」）。
+
+        :param session: 外部传入的会话。
+        :param tenant_id: 目标 Task 所属租户。
+        :param task_id: 目标 Task。
+        :param target_status: 抢占后的目标状态。
+        :return: 抢占成功返回 ``True``；已被他人抢走返回 ``False``。
+        """
+        result = await session.execute(
+            update(AgentTask)
+            .where(
+                AgentTask.id == task_id,
+                AgentTask.tenant_id == tenant_id,
+                AgentTask.status == TaskStatus.QUEUED.value,
+            )
+            .values(status=target_status)
+        )
+        return affected_rows(result) == 1
+
+    async def update_status(
+        self,
+        session: AsyncSession,
+        tenant_id: uuid.UUID,
+        task_id: uuid.UUID,
+        *,
+        from_status: str,
+        to_status: str,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        completed_at: datetime | None = None,
+    ) -> bool:
+        """条件更新任务状态 —— 由**受影响行数**判定成败。
+
+        ``tenant_id`` 同样是**查询条件**，与 :meth:`claim_queued` 口径一致。
+
+        :param session: 外部传入的会话。
+        :param tenant_id: 目标 Task 所属租户。
+        :param task_id: 目标 Task。
+        :param from_status: 期望的当前状态。
+        :param to_status: 目标状态。
+        :param error_code: 失败时的错误分类（DDL 的 ``error_code`` 取值域）。
+        :param error_message: 失败时的错误描述。
+        :param completed_at: 完成时间。
+        :return: 状态确实发生转移返回 ``True``。
+        """
+        values: dict[str, Any] = {"status": to_status}
+        if error_code is not None:
+            values["error_code"] = error_code
+        if error_message is not None:
+            values["error_message"] = error_message
+        if completed_at is not None:
+            values["completed_at"] = completed_at
+
+        result = await session.execute(
+            update(AgentTask)
+            .where(
+                AgentTask.id == task_id,
+                AgentTask.tenant_id == tenant_id,
+                AgentTask.status == from_status,
+            )
+            .values(**values)
+        )
+        return affected_rows(result) == 1

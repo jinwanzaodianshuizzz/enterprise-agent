@@ -58,4 +58,23 @@ class EnterpriseAgentError(Exception):
         self.details: dict[str, Any] = details or {}
 
 
-__all__ = ["EnterpriseAgentError"]
+class ResourceNotFoundError(EnterpriseAgentError):
+    """目标资源不存在。
+
+    **为什么在 ``shared/``**：Repository 的 ``get_by_id`` 语义（不存在即业务错误）
+    被 Runtime 层与 Application 层 IAM 仓储**共同使用** ——
+    它是真正跨层的语义，且**不带任何协议概念**（无 HTTP 状态码）。
+
+    **它让「找不到」与「数据库故障」可区分**（Spec D6）：前者抛本异常，
+    后者（连接失败、约束冲突、序列化失败等）由 SQLAlchemy / psycopg 抛出，
+    Repository **不捕获、不包装**（包装会掩盖故障类型）。
+
+    HTTP 接入层有同名的 :class:`~enterprise_agent.application.api.exceptions.ResourceNotFoundError`
+    （带状态码），两者是**不同层**的类型，不要混用。
+    """
+
+    code = ErrorCategory.RESOURCE_NOT_FOUND.value
+    category = ErrorCategory.RESOURCE_NOT_FOUND
+
+
+__all__ = ["EnterpriseAgentError", "ResourceNotFoundError"]

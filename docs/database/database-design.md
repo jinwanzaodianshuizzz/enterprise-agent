@@ -1793,3 +1793,67 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 | **合计** | **42** | |
 
 **初始 DDL 覆盖**：Phase 0.2B 的 `init_db.sql` 创建上述 42 张表中的 **41 张**；`app.skill_definition` 按 ADR-0017 六 延后至 **Phase 4**，届时通过版本化 SQL 脚本增量补建（见 §9.1）。
+
+---
+
+## 附录 C · ORM 模型 ≠ DDL
+
+Phase 0.5C-01 落地了首批 13 张表的 ORM 映射（ADR-0023）。这一节说明
+**ORM 模型与本文档描述的 DDL 是什么关系** —— 避免后续开发者误以为
+「改映射等于改表结构」。
+
+### 两者的关系
+
+| | DDL（本文档 + `scripts/sql/V*.sql`） | ORM 模型（`backend/src/enterprise_agent/**/models.py`） |
+|---|---|---|
+| **角色** | **事实来源** | DDL 的**代码化镜像** |
+| **权威性** | 表结构的唯一权威 | 必须与 DDL 一致，一致性由守卫保证 |
+| **变更方式** | **版本化 SQL 脚本**（`scripts/sql/V*.sql`） | 修改映射代码 |
+| **生效顺序** | 先改 DDL（脚本），再改映射 | 顺序不可颠倒 |
+
+**改表结构的唯一路径是版本化 SQL 脚本** —— ORM 侧**不引入 Alembic**
+（ADR-0006）、**不使用 `create_all` / `drop_all`**（CLAUDE.md §6.2）。
+`create_all` 在生产环境会静默改表；本工程的架构守卫
+（`tests/unit/test_architecture_imports.py`）已把这两者列为**失败项**。
+
+### 一致性由守卫保证
+
+`tests/integration/database/test_orm_consistency.py` 逐表逐列比对
+**ORM `MetaData`** 与**真实数据库 catalog**，采用「**约束名逐字 +
+取值域 / 类型语义归一化**」的混合口径（ADR-0023 D13）：
+
+- ORM 声明了 DDL 中**不存在**的表 / 列 / 约束 → **失败**；
+- 「DDL 有而 ORM 未映射」的表 → **不失败**（分批映射的中间状态是合法的），
+  仅在守卫输出中列出未映射表清单供人工对照。
+
+### 首批已映射的 13 张表
+
+`runtime` 8 张（`agent_session` / `agent_task` / `agent_run` / `agent_event` /
+`worker` / `worker_lease` / `outbox_event` / `execution_checkpoint_ref`）、
+`iam` 2 张（`tenant` / `user`）、`app` 3 张（`agent_config` / `config_revision` /
+`config_snapshot`）。
+
+**其余 29 张表（`iam` 5 张、`app` 9 张、`runtime` 4 张、`approval` 4 张、
+`knowledge` 7 张）尚未映射** —— 随对应业务模块落地逐张补
+（ADR-0022 D6、ADR-0023 D2）。
+
+> **口径说明**：这里的 **29** 是相对**文档定义的 42 张表**而言
+> （42 − 13 = 29）；**Phase 0.2B 初始 DDL 实际落库 41 张**
+> （`app.skill_definition` 按 ADR-0017 六 延后至 Phase 4），
+> 因此**已落库但未映射**的是 **28** 张。
+> 两者相差的正是 `app.skill_definition` —— 它**既未落库、也未映射**，
+> 不属于「待映射」清单里可立即开工的部分。
+
+### 几条容易踩的约束
+
+1. **约束名逐字对齐 DDL**：ORM 侧对所有约束**显式给出 `name=`**，
+   不依赖 `MetaData.naming_convention` 自动生成 —— 单列唯一与复合唯一
+   无法用同一个模板表达（ADR-0023 D3）。
+2. **全部业务表共享同一份 `MetaData`**：跨 Schema 外键用字符串形式声明
+   （`"iam.user.id"`），因此**每个外键目标表都必须已登记**在同一份
+   `MetaData` 中，否则 `flush` 抛 `NoReferencedTableError`。
+   装配入口是 `application/orm_registry.py` 的**显式导入清单**。
+3. **`execution_checkpoint_ref` 不承载 Graph State**：按 CLAUDE.md §5.3，
+   该表只存 Run 与 Checkpoint 的关联及执行元数据。
+4. **`fencing_token` 无服务端默认值**：由 `SELECT nextval('runtime.fencing_token_seq')`
+   显式取得（ADR-0015 的 ID 策略）。

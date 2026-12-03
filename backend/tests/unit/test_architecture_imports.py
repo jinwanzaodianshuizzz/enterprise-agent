@@ -1,0 +1,665 @@
+"""架构守卫：驱动直连与层级违规的 **AST 判定**
+（Phase 0.5C-01 · EA-05C01-T09 · Issue #25）。
+
+把两条红线变成 CI 可判定的自动化守卫：
+
+1. **业务包不得直接 import 底层存储驱动**
+   （``runtime/**`` / ``application/**`` / ``harness/**`` 不得 import
+   ``psycopg`` / ``psycopg2`` / ``asyncpg``）；
+2. **基础设施层不得反向依赖业务层**
+   （``infrastructure/**`` 不得 import ``application`` / ``runtime`` / ``harness``）。
+
+另附三条同源规则：源码中不得出现 ``create_all`` / ``drop_all``；
+依赖声明中不得出现 Alembic；动态导入必须**显式登记**。
+
+**为什么用 AST 而不是文本 grep**：文本扫描会命中注释与文档字符串 ——
+本仓库的注释全是中文，经常正当地提到 ``psycopg`` / ``create_all``
+（例如基础设施层 docstring 里解释「为什么不用 create_all」）。
+文本扫描会把这些说明判成违规，守卫就会被绕开或被人为放宽。
+
+**为什么不误伤 SQLAlchemy**：CLAUDE.md §2 已把 **ORM = SQLAlchemy Async**
+列为已确定技术栈 —— ORM 是工程内的一等公民，不是被封装的外部 SDK。
+因此业务包 import ``sqlalchemy`` 是**合规**的（Spec D10）。
+
+**``TYPE_CHECKING`` 块中的 import 同样计入**：那只是把违规推迟到类型检查期，
+运行时一样会被执行。
+
+本模块只做判定，不修改源码。
+"""
+
+from __future__ import annotations
+
+import ast
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.unit
+
+#: 业务层包名（相对 ``src/enterprise_agent/`` 的一级子包）。
+业务包 = ("runtime", "application", "harness")
+
+#: 底层存储驱动 —— 业务包**不得**直接 import。
+禁用驱动 = frozenset({"psycopg", "psycopg2", "asyncpg"})
+
+#: 基础设施层**不得**反向依赖的业务层包名。
+业务层包名 = frozenset({"application", "runtime", "harness"})
+
+#: 源码根目录（业务包 / 基础设施层）。
+源码根 = Path(__file__).resolve().parents[2] / "src" / "enterprise_agent"
+
+#: 组合层目录（进程入口）。
+组合层根 = Path(__file__).resolve().parents[2] / "apps"
+
+#: 动态导入**显式登记白名单**：``相对路径 → 允许动态导入的模块名集合``。
+#:
+#: **登记 = 可评审**：条目必须逐条写出来、说明理由。
+#: 「扫不到就算过」不构成放行 —— 未登记的动态导入一律判违规。
+#:
+#: 当前为空：源码中**没有**任何动态导入。将来出现时必须在此登记。
+动态导入白名单: dict[str, frozenset[str]] = {}
+
+
+@dataclass(frozen=True)
+class 导入记录:
+    """一条 import 语句。"""
+
+    模块: str
+    行号: int
+    类型检查期: bool
+
+
+@dataclass(frozen=True)
+class 违规记录:
+    """一条架构违规。"""
+
+    规则: str
+    位置: str
+    说明: str
+
+
+def _解析(源码: str) -> ast.Module:
+    """把源码解析成 AST。"""
+    return ast.parse(源码)
+
+
+def _是类型检查判断(节点: ast.expr) -> bool:
+    """判断一个表达式是否为 ``TYPE_CHECKING``。
+
+    覆盖两种写法：``if TYPE_CHECKING:`` 与 ``if typing.TYPE_CHECKING:``。
+    """
+    return (
+        isinstance(节点, ast.Name) and 节点.id == "TYPE_CHECKING"
+    ) or (
+        isinstance(节点, ast.Attribute) and 节点.attr == "TYPE_CHECKING"
+    )
+
+
+def _遍历导入(
+    节点: ast.AST, 类型检查期: bool, 记录: list[导入记录]
+) -> None:
+    """递归遍历 AST，收集 import 并标记是否位于 ``TYPE_CHECKING`` 块内。
+
+    **必须携带「当前处于类型检查块」的状态向下传递** ——
+    ``ast.walk`` 只遍历**后代**、不返回祖先，无法回答
+    「这个 import 是不是在 ``if TYPE_CHECKING:`` 里」。
+    """
+    if isinstance(节点, ast.If) and _是类型检查判断(节点.test):
+        # 该 if 的 body 处于类型检查期；orelse 不算（``else`` 分支是运行期路径）
+        for 子 in 节点.body:
+            _遍历导入(子, True, 记录)
+        for 子 in 节点.orelse:
+            _遍历导入(子, 类型检查期, 记录)
+        return
+
+    if isinstance(节点, ast.Import):
+        for 别名 in 节点.names:
+            记录.append(
+                导入记录(
+                    模块=别名.name,
+                    行号=节点.lineno,
+                    类型检查期=类型检查期,
+                )
+            )
+        return
+
+    if isinstance(节点, ast.ImportFrom):
+        模块 = 节点.module or ""
+        if 节点.level > 0:
+            # 相对导入：``..x`` 的目标按层级上跳拼接（够用即可，
+            # 判定只关心「是否指向业务层包」）。
+            模块 = "." * 节点.level + 模块
+        for _别名 in 节点.names:
+            记录.append(
+                导入记录(
+                    模块=模块,
+                    行号=节点.lineno,
+                    类型检查期=类型检查期,
+                )
+            )
+        return
+
+    for 子节点 in ast.iter_child_nodes(节点):
+        _遍历导入(子节点, 类型检查期, 记录)
+
+
+def 收集导入(源码: str) -> list[导入记录]:
+    """收集源码中的全部 import。
+
+    含 ``TYPE_CHECKING`` 块内的 import，并**标记**它们。
+    """
+    记录: list[导入记录] = []
+    _遍历导入(_解析(源码), False, 记录)
+    return 记录
+
+
+def 顶层模块(模块: str) -> str:
+    """取模块路径的第一段。"""
+    return 模块.lstrip(".").split(".", 1)[0]
+
+
+def 所属包(路径: Path) -> str | None:
+    """取路径所属的**一级包名**。
+
+    以 ``enterprise_agent`` 目录为界：``src/enterprise_agent/runtime/x.py``
+    → ``runtime``。取**第一个** ``enterprise_agent`` 目录，避免
+    ``tests/.../enterprise_agent/...`` 之类的路径误判。
+    """
+    段 = 路径.parts
+    for 序 in range(len(段) - 1):
+        if 段[序] == "enterprise_agent":
+            return 段[序 + 1]
+    return None
+
+
+def 是业务包文件(路径: Path) -> bool:
+    """判断文件是否位于业务包（``runtime`` / ``application`` / ``harness``）下。"""
+    return 所属包(路径) in 业务包
+
+
+def 是基础设施文件(路径: Path) -> bool:
+    """判断文件是否位于 ``infrastructure/`` 下。"""
+    return 所属包(路径) == "infrastructure"
+
+
+def 规则一_业务包不得直连驱动(路径: Path, 源码: str) -> list[违规记录]:
+    """业务包不得 import ``psycopg`` / ``psycopg2`` / ``asyncpg``。"""
+    if not 是业务包文件(路径):
+        return []
+    违规: list[违规记录] = []
+    for 记录 in 收集导入(源码):
+        if 顶层模块(记录.模块) in 禁用驱动:
+            违规.append(
+                违规记录(
+                    规则="业务包驱动直连",
+                    位置=f"{路径}:{记录.行号}",
+                    说明=f"业务包不得直接 import {记录.模块}（须走 ORM / 集成层）",
+                )
+            )
+    return 违规
+
+
+def 规则二_基础设施不得反向依赖业务层(路径: Path, 源码: str) -> list[违规记录]:
+    """``infrastructure/**`` 不得 import 任何业务层模块。"""
+    if not 是基础设施文件(路径):
+        return []
+    违规: list[违规记录] = []
+    for 记录 in 收集导入(源码):
+        if not 记录.模块.startswith("enterprise_agent."):
+            continue
+        段 = 记录.模块.split(".")
+        if len(段) > 1 and 段[1] in 业务层包名:
+            违规.append(
+                违规记录(
+                    规则="基础设施反向依赖业务层",
+                    位置=f"{路径}:{记录.行号}",
+                    说明=f"infrastructure 不得 import {记录.模块}",
+                )
+            )
+    return 违规
+
+
+def 规则三_禁止create_all与drop_all(源码: str, 位置: str) -> list[违规记录]:
+    """源码中不得出现 ``create_all`` / ``drop_all`` 调用。
+
+    表结构变更的唯一路径是**版本化 SQL 脚本**（CLAUDE.md §6.2）；
+    ``create_all`` 会在生产环境静默改表。
+    """
+    违规: list[违规记录] = []
+    for 节点 in ast.walk(_解析(源码)):
+        if not isinstance(节点, ast.Call):
+            continue
+        函数 = 节点.func
+        名字 = None
+        if isinstance(函数, ast.Attribute):
+            名字 = 函数.attr
+        elif isinstance(函数, ast.Name):
+            名字 = 函数.id
+        if 名字 in {"create_all", "drop_all"}:
+            违规.append(
+                违规记录(
+                    规则="禁止 create_all / drop_all",
+                    位置=f"{位置}:{节点.lineno}",
+                    说明=f"不得调用 {名字}() —— 表结构变更走版本化 SQL 脚本",
+                )
+            )
+    return 违规
+
+
+def _动态导入目标(节点: ast.Call) -> str | None:
+    """取出动态导入的目标模块名（非字面量则返回 ``None``）。"""
+    函数 = 节点.func
+    是导入函数 = (
+        isinstance(函数, ast.Attribute)
+        and 函数.attr in {"import_module", "__import__"}
+        and isinstance(函数.value, ast.Name)
+        and 函数.value.id in {"importlib", "__import__"}
+    ) or (isinstance(函数, ast.Name) and 函数.id == "__import__")
+    if not 是导入函数:
+        return None
+    if not 节点.args:
+        return None
+    首参 = 节点.args[0]
+    if isinstance(首参, ast.Constant) and isinstance(首参.value, str):
+        return 首参.value
+    return None
+
+
+def 规则四_动态导入必须显式登记(
+    路径: Path, 源码: str, 白名单: Mapping[str, frozenset[str]]
+) -> list[违规记录]:
+    """动态导入必须**显式登记**在白名单里。
+
+    未登记的动态导入一律判违规 —— 「扫不到就算过」不构成放行。
+    """
+    违规: list[违规记录] = []
+    允许 = 白名单.get(_相对键(路径), frozenset())
+    for 节点 in ast.walk(_解析(源码)):
+        if not isinstance(节点, ast.Call):
+            continue
+        目标 = _动态导入目标(节点)
+        if 目标 is None:
+            continue
+        if 目标 not in 允许:
+            违规.append(
+                违规记录(
+                    规则="动态导入未登记",
+                    位置=f"{路径}:{节点.lineno}",
+                    说明=f"动态导入 {目标}() 必须在守卫白名单中显式登记",
+                )
+            )
+    return 违规
+
+
+def _相对键(路径: Path) -> str:
+    """把路径转成相对 ``backend/`` 的键 —— 白名单的索引键。
+
+    不在 ``backend/`` 之下时退回绝对路径（仅临时目录场景）。
+    """
+    后端根 = Path(__file__).resolve().parents[2]
+    try:
+        return str(Path(路径).resolve().relative_to(后端根))
+    except ValueError:
+        return str(Path(路径).resolve())
+
+
+def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违规记录]:
+    """扫描目录下的全部 ``.py`` 文件，返回全部违规。"""
+    违规: list[违规记录] = []
+    for 路径 in sorted(根.rglob("*.py")):
+        源码 = 路径.read_text(encoding="utf-8")
+        违规.extend(规则一_业务包不得直连驱动(路径, 源码))
+        违规.extend(规则二_基础设施不得反向依赖业务层(路径, 源码))
+        违规.extend(规则三_禁止create_all与drop_all(源码, str(路径)))
+        违规.extend(规则四_动态导入必须显式登记(路径, 源码, 白名单))
+    return 违规
+
+
+def _写临时文件(目录: Path, 名称: str, 源码: str) -> Path:
+    """写一个临时 ``.py`` 文件并返回其路径。"""
+    路径 = 目录 / 名称
+    路径.parent.mkdir(parents=True, exist_ok=True)
+    路径.write_text(源码, encoding="utf-8")
+    return 路径
+
+
+# --------------------------------------------------------------------------------------
+# 规则一：业务包不得直连驱动
+# --------------------------------------------------------------------------------------
+
+
+def test_规则一_业务包import驱动被检出(tmp_path: Path) -> None:
+    """反例：业务包 import ``psycopg`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "bad.py",
+        "bad.py",
+        "import psycopg\n",
+    )
+
+    违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "业务包 import psycopg 未被检出"
+    assert 违规[0].规则 == "业务包驱动直连"
+    assert "psycopg" in 违规[0].说明
+    assert "bad.py" in 违规[0].位置
+
+
+def test_规则一_业务包import其他驱动同样被检出(tmp_path: Path) -> None:
+    """反例：``asyncpg`` / ``psycopg2`` 同样违规。"""
+    for 驱动 in ("psycopg2", "asyncpg"):
+        路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / "application" / "bad.py",
+            "bad.py",
+            f"import {驱动}\n",
+        )
+        违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+        assert 违规, f"{驱动} 未被检出"
+
+
+def test_规则一_业务包import_sqlalchemy不误伤(tmp_path: Path) -> None:
+    """正例：业务包 import ``sqlalchemy`` 是**合规**的（Spec D10）。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        "ok.py",
+        "from sqlalchemy import select\nfrom sqlalchemy.ext.asyncio import AsyncSession\n",
+    )
+
+    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则一_基础设施层import驱动不违规(tmp_path: Path) -> None:
+    """正例：``infrastructure/database/`` 可以 import ``psycopg``。
+
+    驱动只在基础设施层出现（SQLAlchemy 引擎由此建连），
+    业务包一律走 ORM（Issue #25 第 3 条）。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database" / "ok.py",
+        "ok.py",
+        "import psycopg\n",
+    )
+
+    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则一_TYPE_CHECKING中的驱动导入同样计入(tmp_path: Path) -> None:
+    """反例：``if TYPE_CHECKING:`` 里的驱动 import **同样**算违规。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "harness" / "bad.py",
+        "bad.py",
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import psycopg\n",
+    )
+
+    违规 = 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "TYPE_CHECKING 块中的驱动 import 未被检出"
+
+
+def test_TYPE_CHECKING标记本身正确() -> None:
+    """``类型检查期`` 标记必须**真的**区分两种 import。
+
+    这条断言独立于违规判定 —— 若标记恒为 ``False``，违规判定仍可能
+    「因为无条件收集全部 import」而侥幸成立，标记本身却失去意义。
+    """
+    源码 = (
+        "from typing import TYPE_CHECKING\n"
+        "import sqlalchemy\n"
+        "\n"
+        "if TYPE_CHECKING:\n"
+        "    import psycopg\n"
+    )
+
+    记录 = 收集导入(源码)
+    按模块 = {r.模块: r.类型检查期 for r in 记录}
+
+    assert 按模块["sqlalchemy"] is False, "普通 import 不应被标成类型检查期"
+    assert 按模块["psycopg"] is True, "TYPE_CHECKING 块内的 import 未被标记"
+
+
+def test_TYPE_CHECKING的else分支不算类型检查期() -> None:
+    """``if TYPE_CHECKING: ... else: ...`` 的 ``else`` 分支是**运行期**路径。"""
+    源码 = (
+        "from typing import TYPE_CHECKING\n"
+        "\n"
+        "if TYPE_CHECKING:\n"
+        "    import psycopg\n"
+        "else:\n"
+        "    import asyncpg\n"
+    )
+
+    记录 = {r.模块: r.类型检查期 for r in 收集导入(源码)}
+
+    assert 记录["psycopg"] is True
+    assert 记录["asyncpg"] is False, "else 分支是运行期路径，不应标成类型检查期"
+
+
+def test_规则一_注释与文档字符串提到驱动不误伤(tmp_path: Path) -> None:
+    """正例：注释 / docstring 里提到 ``psycopg`` **不**算 import。
+
+    这正是必须用 AST 而不是文本 grep 的原因。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        "ok.py",
+        '"""本模块不直接使用 psycopg —— 走 ORM。"""\n\n# 曾经用过 psycopg，后来移除\n',
+    )
+
+    assert 规则一_业务包不得直连驱动(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+# --------------------------------------------------------------------------------------
+# 规则二：基础设施不得反向依赖业务层
+# --------------------------------------------------------------------------------------
+
+
+def test_规则二_基础设施import业务层被检出(tmp_path: Path) -> None:
+    """反例：``infrastructure`` import ``runtime`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "bad.py",
+        "bad.py",
+        "from enterprise_agent.runtime.task.models import AgentTask\n",
+    )
+
+    违规 = 规则二_基础设施不得反向依赖业务层(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "基础设施反向依赖业务层未被检出"
+    assert 违规[0].规则 == "基础设施反向依赖业务层"
+    assert "enterprise_agent.runtime" in 违规[0].说明
+
+
+def test_规则二_基础设施import_shared不违规(tmp_path: Path) -> None:
+    """正例：``shared/`` 是跨层通用基础类型 —— 基础设施可以依赖。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "ok.py",
+        "ok.py",
+        "from enterprise_agent.shared.exceptions import ResourceNotFoundError\n",
+    )
+
+    assert 规则二_基础设施不得反向依赖业务层(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则二_业务包import业务层不违规(tmp_path: Path) -> None:
+    """正例：业务层之间的依赖方向由 §3 规定，**不在本守卫范围**。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "application" / "ok.py",
+        "ok.py",
+        "from enterprise_agent.runtime.ports import SomePort\n",
+    )
+
+    assert 规则二_基础设施不得反向依赖业务层(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+# --------------------------------------------------------------------------------------
+# 规则三：禁止 create_all / drop_all
+# --------------------------------------------------------------------------------------
+
+
+def test_规则三_create_all被检出() -> None:
+    """反例：``metadata.create_all()`` → 检出。"""
+    违规 = 规则三_禁止create_all与drop_all("metadata.create_all(engine)\n", "x.py")
+
+    assert 违规
+    assert "create_all" in 违规[0].说明
+
+
+def test_规则三_drop_all被检出() -> None:
+    """反例：``metadata.drop_all()`` → 检出。"""
+    违规 = 规则三_禁止create_all与drop_all("Base.metadata.drop_all(bind=engine)\n", "x.py")
+
+    assert 违规
+
+
+def test_规则三_文档字符串提到create_all不误伤() -> None:
+    """正例：docstring 里解释「为什么不用 create_all」**不**算调用。"""
+    源码 = '"""不使用 create_all —— 表结构变更走版本化 SQL 脚本。"""\n'
+
+    assert 规则三_禁止create_all与drop_all(源码, "x.py") == []
+
+
+# --------------------------------------------------------------------------------------
+# 规则四：动态导入必须显式登记
+# --------------------------------------------------------------------------------------
+
+
+def test_规则四_未登记的动态导入被检出(tmp_path: Path) -> None:
+    """反例：未登记的 ``importlib.import_module()`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "dyn.py",
+        "dyn.py",
+        "import importlib\n\n模块 = importlib.import_module('os')\n",
+    )
+
+    违规 = 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), {})
+
+    assert 违规, "未登记的动态导入未被检出"
+    assert "os" in 违规[0].说明
+
+
+def test_规则四_已登记的动态导入放行(tmp_path: Path) -> None:
+    """正例：白名单登记过的动态导入放行。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "dyn.py",
+        "dyn.py",
+        "import importlib\n\n模块 = importlib.import_module('os')\n",
+    )
+    白名单 = {_相对键(路径): frozenset({"os"})}
+
+    assert 规则四_动态导入必须显式登记(路径, 路径.read_text(encoding="utf-8"), 白名单) == []
+
+
+# --------------------------------------------------------------------------------------
+# 依赖声明：不得出现 Alembic
+# --------------------------------------------------------------------------------------
+
+
+def _收集依赖声明(数据: dict[str, object]) -> list[str]:
+    """收集 ``pyproject.toml`` 中的全部依赖字符串。
+
+    依赖组里允许出现 ``{ include-group = "..." }`` 表 —— 那不是依赖声明本身，
+    递归展开即可（展开后的内容仍在同一组内）。
+    """
+    声明: list[str] = []
+
+    def 展开(条目: list[object]) -> None:
+        for 项 in 条目:
+            if isinstance(项, str):
+                声明.append(项)
+            elif isinstance(项, dict):
+                嵌套 = 项.get("include-group")
+                if isinstance(嵌套, str):
+                    子组 = 数据.get("dependency-groups", {})
+                    子条目 = 子组.get(嵌套, []) if isinstance(子组, dict) else []
+                    if isinstance(子条目, list):
+                        展开(子条目)
+
+    项目 = 数据.get("project", {})
+    if isinstance(项目, dict):
+        生产依赖 = 项目.get("dependencies", [])
+        if isinstance(生产依赖, list):
+            展开(生产依赖)
+
+    组集合 = 数据.get("dependency-groups", {})
+    if isinstance(组集合, dict):
+        for 组 in 组集合.values():
+            if isinstance(组, list):
+                展开(组)
+
+    return 声明
+
+
+def test_依赖声明中不得出现Alembic() -> None:
+    """依赖声明里出现 ``alembic`` → 失败（ADR-0006：开发期不引入迁移框架）。"""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    数据 = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+
+    声明 = _收集依赖声明(数据)
+
+    违规 = [项 for 项 in 声明 if "alembic" in 项.lower()]
+    assert not 违规, f"依赖声明中不得出现 Alembic: {违规}"
+
+
+# --------------------------------------------------------------------------------------
+# 真实源码树回归哨兵
+# --------------------------------------------------------------------------------------
+
+
+def test_真实源码树无架构违规() -> None:
+    """对**真实源码树**跑一遍全量判定 —— 作为回归哨兵。"""
+    违规 = 扫描目录(源码根, 动态导入白名单)
+
+    assert 违规 == [], "架构违规:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+def test_真实组合层无架构违规() -> None:
+    """组合层（``apps/``）同样不得出现 ``create_all`` / 未登记的动态导入。"""
+    违规 = 扫描目录(组合层根, 动态导入白名单)
+
+    assert 违规 == [], "架构违规:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+def test_扫描目录能检出注入的违规(tmp_path: Path) -> None:
+    """**扫描函数本身**的有效性：注入违规后必须被扫出来。
+
+    没有这一条，「真实源码树无违规」可能只是**扫描器没生效**的空断言。
+    """
+    _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime",
+        "bad.py",
+        "import psycopg\n\nBase.metadata.create_all(engine)\n",
+    )
+
+    违规 = 扫描目录(tmp_path, {})
+
+    规则集 = {项.规则 for 项 in 违规}
+    assert "业务包驱动直连" in 规则集
+    assert "禁止 create_all / drop_all" in 规则集
+
+
+def test_白名单登记项与真实源码一致() -> None:
+    """白名单条目必须**对得上真实源码** —— 陈旧条目同样算失败。
+
+    否则白名单会随着重构不断积累「早已不存在的许可」。
+    """
+    实际动态导入: dict[str, set[str]] = {}
+    for 根 in (源码根, 组合层根):
+        for 路径 in sorted(根.rglob("*.py")):
+            源码 = 路径.read_text(encoding="utf-8")
+            for 节点 in ast.walk(_解析(源码)):
+                if isinstance(节点, ast.Call):
+                    目标 = _动态导入目标(节点)
+                    if 目标 is not None:
+                        实际动态导入.setdefault(_相对键(路径), set()).add(目标)
+
+    陈旧 = {
+        键: sorted(允许 - 实际动态导入.get(键, set()))
+        for 键, 允许 in 动态导入白名单.items()
+        if 允许 - 实际动态导入.get(键, set())
+    }
+    assert not 陈旧, f"白名单中存在陈旧条目: {陈旧}"

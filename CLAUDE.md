@@ -348,6 +348,26 @@ enterprise-agent/
 直接拒绝启动。写路径走 `transaction()`，读路径走 `read_session()`（**绝不隐式提交**）。
 本阶段**不建 ORM 模型集** —— 只映射业务实际触碰的表（见 ADR-0022）。
 
+**Phase 0.5C-01 已落地（ORM 映射基线、业务层 Repository 与数据库测试守卫）**：
+`infrastructure/database/orm.py`（声明式 `Base`、公共列 Mixin、约束显式命名辅助）、
+首批 13 张表的 ORM 模型（`runtime/` 8 张 + `application/iam/` 2 张 + `application/config/` 3 张）、
+业务层 Repository（`runtime/<子包>/repository.py`、`application/iam/repository.py`）、
+`application/orm_registry.py`（**显式导入清单**式的模型装配入口）、
+`application/api/deps.py`（`get_session_factory` 只交出会话工厂、**不开会话**）、
+`apps/assembly.py`（组合层装配辅助 `DatabaseSessionProvider`）。
+**约束显式命名**（不依赖 `naming_convention`）；**全部业务表共享同一份 `MetaData`**，
+跨 Schema 外键用字符串形式声明。Repository **不开事务、不提交、不吞异常、不返回 ORM 对象**；
+并发写走条件更新并断言受影响行数。测试资产：`tests/integration/database/orm_fixtures.py`
+（快路径 `db_engine`/`db_session` + 独立库 `initialized_database`）、
+`orm_guard.py`（ORM ↔ DDL 混合比对守卫）、`tests/unit/test_orm_guard.py`、
+`tests/unit/test_architecture_imports.py`（**基于 `ast`** 的架构守卫：
+驱动直连 / 层级违规 / `create_all` / Alembic / 动态导入白名单）、
+`tests/unit/test_repository_contract.py`（**基于 `ast`** 的仓储契约守卫：
+无 `commit()`/`rollback()`、不吞异常、返回注解不得是 ORM 模型、不持有连接）。
+**未落地**：`app.*` 之外的 `approval.*` / `knowledge.*` 表映射、Worker 进程入口
+（`apps/agent_worker/` 等）、Redis / RabbitMQ / Milvus 客户端。
+表结构变更的唯一路径仍是**版本化 SQL 脚本**（ADR-0006 / ADR-0023 D13）。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：

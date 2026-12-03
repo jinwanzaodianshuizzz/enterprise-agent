@@ -1,0 +1,146 @@
+"""``runtime.outbox_event`` 的 Repository
+（Phase 0.5C-01 · EA-05C01-T06 · Issue #22）。
+
+**核心用途**：让「写 Task 状态」与「写 Outbox 事件」落在**同一个事务**内
+（CLAUDE.md §4.13 Outbox Pattern）。本仓储**不开事务** —— 事务边界由调用方
+用 ``transaction()`` 划定，这正是同事务写入得以成立的前提。
+
+**契约**（Spec D6）：方法接收外部传入的 ``AsyncSession``、不开事务、
+不吞异常、**不返回裸 ORM 对象**。
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
+from enterprise_agent.runtime.outbox.models import OutboxEvent, OutboxStatus
+
+__all__ = ["OutboxEventRecord", "OutboxRepository"]
+
+
+@dataclass(frozen=True)
+class OutboxEventRecord:
+    """Outbox 事件的领域值对象。"""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    aggregate_type: str
+    aggregate_id: uuid.UUID
+    event_type: str
+    routing_key: str
+    payload: dict[str, Any]
+    status: str
+    publish_attempt: int
+    last_error: str | None
+    published_at: datetime | None
+    created_at: datetime
+
+
+def _to_record(obj: OutboxEvent) -> OutboxEventRecord:
+    """ORM 对象 → 领域值对象。"""
+    return OutboxEventRecord(
+        id=obj.id,
+        tenant_id=obj.tenant_id,
+        aggregate_type=obj.aggregate_type,
+        aggregate_id=obj.aggregate_id,
+        event_type=obj.event_type,
+        routing_key=obj.routing_key,
+        payload=obj.payload,
+        status=obj.status,
+        publish_attempt=obj.publish_attempt,
+        last_error=obj.last_error,
+        published_at=obj.published_at,
+        created_at=obj.created_at,
+    )
+
+
+class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
+    """Outbox 事件仓储。"""
+
+    model = OutboxEvent
+    entity_name = "Outbox 事件"
+
+    def __init__(self) -> None:
+        """构造仓储（转换函数固定为模块内的 ``_to_record``）。"""
+        super().__init__(_to_record)
+
+    async def append(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        aggregate_type: str,
+        aggregate_id: uuid.UUID,
+        event_type: str,
+        routing_key: str,
+        payload: dict[str, Any],
+    ) -> OutboxEventRecord:
+        """登记一条待投递事件（**不提交**）。
+
+        调用方与「写 Task 状态」共用同一个 ``transaction()``，
+        即得 Outbox 的原子性保证。
+        """
+        obj = OutboxEvent(
+            tenant_id=tenant_id,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            event_type=event_type,
+            routing_key=routing_key,
+            payload=payload,
+            status=OutboxStatus.PENDING.value,
+        )
+        session.add(obj)
+        await session.flush()
+        return _to_record(obj)
+
+    async def list_pending(
+        self, session: AsyncSession, *, limit: int = 100
+    ) -> list[OutboxEventRecord]:
+        """列出待投递事件（按创建时间排序）。"""
+        result = await session.execute(
+            select(OutboxEvent)
+            .where(OutboxEvent.status == OutboxStatus.PENDING.value)
+            .order_by(OutboxEvent.created_at)
+            .limit(limit)
+        )
+        return [_to_record(row) for row in result.scalars().all()]
+
+    async def mark_published(
+        self, session: AsyncSession, event_id: uuid.UUID, *, published_at: datetime
+    ) -> bool:
+        """标记为已投递 —— **条件更新**，由**受影响行数**判定成败。
+
+        条件是「当前仍是 ``PENDING``」—— 多个投递器并发取同一事件时，
+        只有一个能成功标记。
+        """
+        result = await session.execute(
+            update(OutboxEvent)
+            .where(OutboxEvent.id == event_id, OutboxEvent.status == OutboxStatus.PENDING.value)
+            .values(status=OutboxStatus.PUBLISHED.value, published_at=published_at)
+        )
+        return affected_rows(result) == 1
+
+    async def mark_failed(
+        self, session: AsyncSession, event_id: uuid.UUID, *, last_error: str
+    ) -> bool:
+        """标记投递失败 —— **条件更新**（当前仍是 ``PENDING``）。
+
+        **不实现**重试调度与补偿逻辑（属投递器职责，本阶段只提供数据访问）。
+        """
+        result = await session.execute(
+            update(OutboxEvent)
+            .where(OutboxEvent.id == event_id, OutboxEvent.status == OutboxStatus.PENDING.value)
+            .values(
+                status=OutboxStatus.FAILED.value,
+                last_error=last_error,
+                publish_attempt=OutboxEvent.publish_attempt + 1,
+            )
+        )
+        return affected_rows(result) == 1
