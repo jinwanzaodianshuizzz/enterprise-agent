@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 from pydantic import BaseModel, SecretStr, ValidationError, field_validator
 
@@ -152,6 +154,68 @@ def test_现有配置模型的机密字段判定与实际一致() -> None:
     assert is_secret_field("database_url", Settings) is True
     assert is_secret_field("redis_url", Settings) is True
     assert is_secret_field("log_level", Settings) is False
+
+
+#: 各机密字段的**合法**取值样本 —— 用于断言「已配置」形态。
+_机密字段样本: dict[str, str] = {
+    "database_url": "postgresql://tester:绝密口令@127.0.0.1:5432/db",
+    "redis_url": "redis://:绝密口令@127.0.0.1:6379/0",
+}
+
+#: 各机密字段的**非法**取值样本 —— 用于断言校验失败路径不回显明文。
+_机密字段非法样本: dict[str, str] = {
+    "database_url": "mysql://tester:绝密口令@127.0.0.1:3306/db",
+    "redis_url": "http://tester:绝密口令@127.0.0.1:6379/0",
+}
+
+
+def _全部机密字段名() -> list[str]:
+    """列出模型里**全部**机密字段（按类型判定，不靠任何清单）。"""
+    return [
+        字段名
+        for 字段名 in Settings.model_fields
+        if is_secret_field(字段名, Settings)
+    ]
+
+
+@pytest.mark.parametrize("字段名", _全部机密字段名())
+def test_每个机密字段在可打印视图里都是掩码(字段名: str) -> None:
+    """**逐个**机密字段断言 —— 漏掉一个就是一处泄露点。
+
+    字段名从模型**自动枚举**得出 —— 新增机密字段无需在本测试登记：
+    枚举是自动的，漏登记的字段不会被静默放过（只会因缺少样本而报错，
+    那正是「新增字段忘了纳入守护」的信号）。
+    """
+    配置 = Settings(**cast(Any, {字段名: _机密字段样本[字段名]}))
+
+    视图 = 配置.redacted()
+
+    assert 视图[字段名] == REDACTED_MASK
+    assert "绝密口令" not in str(视图)
+
+
+@pytest.mark.parametrize("字段名", _全部机密字段名())
+def test_每个机密字段未配置时保持None(字段名: str) -> None:
+    """未配置 ≠ 已脱敏 —— 抹成同一个形态会丢掉「配没配」这条信息。"""
+    视图 = Settings().redacted()
+
+    assert 视图[字段名] is None
+
+
+@pytest.mark.parametrize("字段名", _全部机密字段名())
+def test_每个机密字段校验失败都不回显明文(字段名: str) -> None:
+    """**逐个**机密字段的校验失败路径都不得回显输入值。
+
+    异常文本 / 错误明细 / 序列化三种形态逐一断言 —— 日志实际记录的
+    是后两者，只断言 ``str(exc)`` 会漏掉真正的泄露点。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(**cast(Any, {字段名: _机密字段非法样本[字段名]}))
+
+    明文 = "绝密口令"
+    assert 明文 not in str(异常.value)
+    assert 明文 not in 异常.value.json()
+    assert all(明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())
 
 
 def test_凭据型键集合只有一份共享定义() -> None:
