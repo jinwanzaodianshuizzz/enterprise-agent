@@ -476,6 +476,43 @@ pydantic 校验器集中求值，错误消息补「（环境变量 `EA_XXX`）�
 阶段规格与票面见 `docs/development/phase-0.5f-01-configuration-management.md`
 与 `docs/development/phase-0.5f-01-tickets.md`。
 
+**Phase 0.6-01 已落地（基础设施资源生命周期管理）**：
+`infrastructure/lifecycle.py`（`ManagedResource` 协议 + `ResourceState`
+三态 `DISABLED`/`ACTIVE`/`RELEASED` + `ResourceManager` 编排器 ——
+**由应用层下沉**，`application/api/lifespan.py` 已删除，应用层只保留
+FastAPI 装配职责）、`infrastructure/resource_sets.py`
+（**唯一构建入口** `build_resources(role, settings)`；`api` = PG + Redis、
+`worker` = 只含 PG，**Worker 不顺带建 Redis**）、
+`infrastructure/future_contracts.py`（RabbitMQ / Milvus / MinIO 三类
+**未来资源接入契约** —— 只定义不实现，**不引入 SDK 依赖**）。
+**装配顺序**：按角色取资源 → `start_all()` **成功后才挂** `app.state` →
+关闭时逆序 `stop` 并**清空** `app.state.database` / `app.state.redis`
+（**保留** `app.state.resources` 编排器登记 —— 依赖注入据此区分
+「已释放」503 与「从未装配」500）。
+**依赖注入语义**：`DISABLED` / `RELEASED` 统一 **503**
+（`DEPENDENCY_UNAVAILABLE`）且**理由文本可区分**；装配异常落 500；
+错误信息**不含**堆栈、连接串、口令。
+**就绪探针**：反映**资源状态**（内存态，**零远端 IO** —— 沿用
+ADR-0024 D7 立场）；**未启用**的可选资源**不**作为不就绪的硬条件；
+只有**失败**的资源出现在 `checks` 里；liveness 恒定成功。
+**架构守卫**：`tests/unit/test_architecture_imports.py` 规则五**数据化**
+为 **SDK 归属表**（越位 import 与未登记 SDK 均判失败），预留条目
+**由未来资源契约派生**（单一来源，二者一一对应由断言守住）；
+规则八「连接池参数不得硬编码」。
+**测试资产**：`tests/unit/test_lifespan.py`（扩展）、
+`tests/unit/test_future_resource_contracts.py`（未来契约 + 依赖/配置项
+清单未变断言）、`tests/integration/api/test_resource_dependency.py`
+（503 语义与理由可区分）、`tests/integration/api/test_readiness_resource_state.py`
+（就绪反映状态）、`tests/integration/lifecycle/`（**真实** PG + **真实** Redis：
+lifespan 启停、服务端连接数归零、多实例隔离 —— 释放断言查**服务端**
+`pg_stat_activity` / `connected_clients`，不只看标志位）。
+**未落地**：RabbitMQ / Milvus / MinIO 客户端与其依赖、配置项、测试栈实例；
+Redis 业务语义（缓存 / Pub/Sub / Stream / 限流）；Worker 进程入口
+（属 Phase 2 —— 届时只需新增角色构建函数，不改编排器）。
+本阶段**不新增 ADR**（均为 ADR-0020 / 0021 / 0022 / 0024 的具体化补齐）。
+阶段规格与票面见 `docs/development/phase-0.6-01-infrastructure-lifecycle.md`
+与 `docs/development/phase-0.6-01-tickets.md`。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：
@@ -600,7 +637,7 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
   psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地）+ `redis`（Phase 0.5D-01 落地），其余（aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架、数据库访问基础层、Redis 客户端与统一请求上下文/中间件已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地）+ `redis`（Phase 0.5D-01 落地），其余（aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架、数据库访问基础层、Redis 客户端、统一请求上下文/中间件、统一配置管理与基础设施资源生命周期管理已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 

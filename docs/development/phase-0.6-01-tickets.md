@@ -21,21 +21,25 @@
 
 | 内部编号 | Issue | 标题 | 阻塞于（Blocked by） | 实现状态 |
 |---|---|---|---|---|
-| `EA-0601-T01` | [#63](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/63) | 生命周期契约下沉到基础设施层（协议与编排器迁层 + 显式实现） | 无（可立即开始） | 待实施 |
-| `EA-0601-T02` | [#64](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/64) | 资源状态三态与生命周期语义收敛（未启用/已启用/已释放 + 幂等启动） | #63 | 待实施 |
-| `EA-0601-T03` | [#65](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/65) | 角色化资源集合与占位资源退场（API 角色 / Worker 类角色） | #63 | 待实施 |
-| `EA-0601-T04` | [#66](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/66) | FastAPI lifespan 集成与依赖注入不可用语义（503 / 理由可区分） | #64、#65 | 待实施 |
-| `EA-0601-T05` | [#67](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/67) | 就绪探针反映资源状态（零远端 IO） | #64、#66 | 待实施 |
-| `EA-0601-T06` | [#68](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/68) | 架构守卫：SDK 归属表与连接池参数单一来源 | 无（可立即开始） | 待实施 |
-| `EA-0601-T07` | [#69](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/69) | 生命周期集成测试（真实依赖 + lifespan + 多实例隔离） | #66、#67 | 待实施 |
-| `EA-0601-T08` | [#70](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/70) | 未来基础设施（RabbitMQ / Milvus / MinIO）接入契约固化（不实现客户端） | #63 | 待实施 |
-| `EA-0601-T09` | [#71](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/71) | 阶段文档与索引同步（规格回写 / 票据索引 / CLAUDE.md） | #63 ~ #70 全部 | 待实施 |
+| `EA-0601-T01` | [#63](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/63) | 生命周期契约下沉到基础设施层（协议与编排器迁层 + 显式实现） | 无（可立即开始） | **已实现**（`6dc25c6`） |
+| `EA-0601-T02` | [#64](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/64) | 资源状态三态与生命周期语义收敛（未启用/已启用/已释放 + 幂等启动） | #63 | **已实现**（`32ea6bb`） |
+| `EA-0601-T03` | [#65](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/65) | 角色化资源集合与占位资源退场（API 角色 / Worker 类角色） | #63 | **已实现**（`9ce02d0`） |
+| `EA-0601-T04` | [#66](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/66) | FastAPI lifespan 集成与依赖注入不可用语义（503 / 理由可区分） | #64、#65 | **已实现**（`0576aa5`） |
+| `EA-0601-T05` | [#67](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/67) | 就绪探针反映资源状态（零远端 IO） | #64、#66 | **已实现**（`e16d328`） |
+| `EA-0601-T06` | [#68](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/68) | 架构守卫：SDK 归属表与连接池参数单一来源 | 无（可立即开始） | **已实现**（`1127228`） |
+| `EA-0601-T07` | [#69](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/69) | 生命周期集成测试（真实依赖 + lifespan + 多实例隔离） | #66、#67 | **已实现**（`1522b0a`） |
+| `EA-0601-T08` | [#70](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/70) | 未来基础设施（RabbitMQ / Milvus / MinIO）接入契约固化（不实现客户端） | #63 | **已实现**（`edbdb32`） |
+| `EA-0601-T09` | [#71](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/71) | 阶段文档与索引同步（规格回写 / 票据索引 / CLAUDE.md） | #63 ~ #70 全部 | **已实现**（本次提交） |
 
 > 「实现状态」记录**仓库工作区**的实际进度，与 Issue 的 open/closed 状态**独立** ——
 > 票的关闭由项目负责人决定，不由实现者代办。
 >
 > 全部 9 张票标签为 `ready-for-agent`（规格已定案，票面已拆分完毕）。
 > 阻塞边使用 GitHub **原生 issue 依赖**，可直接在 issue 页面上看到。
+>
+> **全部 9 张票已在工作区实现**（按依赖顺序实施，每票单独提交）；
+> 实际落地的模块、实际执行的测试与结果见规格文档末尾的
+> [「实施结果（回写）」](./phase-0.6-01-infrastructure-lifecycle.md#实施结果回写)。
 
 ---
 
@@ -189,5 +193,5 @@
 | 健康路由就绪判定 | `EA-0601-T05` | #67 |
 | 架构守卫 SDK 归属表 + 池参数判定 | `EA-0601-T06` | #68 |
 | 生命周期集成测试与 lifespan 应用夹具 | `EA-0601-T07` | #69 |
-| 未来资源接入契约（基础设施层契约模块内） | `EA-0601-T08` | #70 |
+| 未来资源接入契约（基础设施层 `future_contracts.py`） | `EA-0601-T08` | #70 |
 | 规格文档实施结果段 / 本页 / `CLAUDE.md` | `EA-0601-T09` | #71 |

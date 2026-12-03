@@ -1,6 +1,6 @@
 # Phase 0.6-01 —— 基础设施资源生命周期管理 Spec
 
-> 状态：规格已定稿，待拆票实施。
+> 状态：**已实施**（工单 #63 ~ #71 全部落地；实际测试结果见文末「实施结果（回写）」）。
 > 关联阶段：Phase 0.5B（数据库访问基础层）、Phase 0.5D-01（Redis 客户端）、Phase 0.5E-01（请求上下文）、Phase 0.5F-01（统一配置管理）。
 > 关联 ADR：ADR-0020（应用骨架）、ADR-0021（错误信封与探针）、ADR-0022（数据库访问基础层）、ADR-0024（Redis 客户端基线）。
 > 本阶段**不新增 ADR**：本规格中的决策均为既有 ADR 的具体化与补齐；后续若涉及「基础设施层反向依赖」等结构性调整，按 `docs/adr/README.md` 的编号约定另行记录。
@@ -537,3 +537,69 @@ ManagedResource:
 - **与既有 ADR 的一致性**：惰性连接原则沿用 ADR-0022 D3 / ADR-0024 D3；liveness 零依赖沿用 ADR-0021 D1 与 ADR-0024 D7；错误信封与 503 语义沿用 ADR-0021 D2；配置唯一入口沿用 ADR-0020 / Phase 0.5F-01。**与既有 ADR 无冲突**。
 - **回写约定**：实施完成后，按既有阶段文档惯例在本文件末尾追加「实施结果（回写）」小节，记录实际落地的模块、实际执行的测试与其结果。
 - **下一阶段衔接**：Phase 0.6-01 落地后，Phase 2（Runtime 与异步执行）可以直接复用「角色 → 资源集合」机制新增 `agent_worker` 角色，只需新增一个构建函数，不需要改动编排器。
+
+---
+
+## 实施结果（回写）
+
+> 本段由实施者回写，如实记录**实际跑了什么**、**结果如何**、**未跑什么**
+> （`CLAUDE.md` §6.4：未实际执行的测试必须写明「未跑」，不得写成「通过」）。
+
+### 落地产物
+
+| 层 | 产物 |
+|---|---|
+| 基础设施 · 生命周期 | `infrastructure/lifecycle.py`（`ManagedResource` 协议 + `ResourceState` 三态 + `ResourceManager` 编排器）—— **由应用层下沉**（原 `application/api/lifespan.py` 已删除，应用层只保留 FastAPI 装配职责） |
+| 基础设施 · 资源集合 | `infrastructure/resource_sets.py`（`build_resources(role, settings)` 唯一入口；`api` / `worker` 两个角色；`find_database_resource` / `find_redis_resource`） |
+| 基础设施 · 资源实现 | `database/resource.py`、`redis/resource.py` 改为**显式继承** `ManagedResource`；`start()` 幂等、`stop()` 幂等且先清引用、状态三态 |
+| 基础设施 · 未来契约 | `infrastructure/future_contracts.py`（`ResourceContract` 契约表：RabbitMQ / Milvus / MinIO 三类接入契约，**只定义不实现**） |
+| 接入层 · 应用工厂 | `application/api/app.py` 的 lifespan：按角色取资源 → `start_all()` **成功后才挂** `app.state` → 关闭时逆序 `stop` 并**清空** `app.state.database` / `app.state.redis`（**保留** `app.state.resources`） |
+| 接入层 · 依赖注入 | `application/api/deps.py`：`DISABLED` / `RELEASED` 统一落 **503**（`DEPENDENCY_UNAVAILABLE`）且**理由文本可区分**；装配异常落 500 |
+| 接入层 · 健康探针 | `application/api/routers/health.py`：readiness 反映**资源状态**（内存态，**零远端 IO**）；只有**失败**的资源出现在 `checks` 里；liveness 不变 |
+| 组合层 | `apps/assembly.py` 的 `DatabaseSessionProvider` 改为只请求 **Worker 角色**资源（只含 PostgreSQL，**不顺带建 Redis**） |
+| 架构守卫 | `tests/unit/test_architecture_imports.py` 规则五**数据化**：SDK 归属表；预留条目**由未来资源契约派生**（单一来源）；新增规则八「连接池参数不得硬编码」 |
+| 测试资产 | `tests/unit/test_lifespan.py`（扩展）、`tests/unit/test_future_resource_contracts.py`（新增）、`tests/integration/api/test_resource_dependency.py`（新增）、`tests/integration/api/test_readiness_resource_state.py`（新增）、`tests/integration/lifecycle/`（新增包：真实 PG + 真实 Redis 生命周期与多实例隔离） |
+
+**未落地**（按规格 §10 的范围约束刻意不做）：RabbitMQ / Milvus / MinIO 客户端、
+其 SDK 依赖、其配置项与 `.env.example` 条目、测试栈实例；Redis 业务语义
+（缓存 / Pub/Sub / Stream / 限流）；Worker 进程入口；数据库结构变更。
+
+### 实际执行的测试
+
+| 命令 | 结果 |
+|---|---|
+| `uv run pytest tests/unit/test_lifespan.py tests/unit/test_architecture_imports.py tests/unit/test_future_resource_contracts.py -q --no-cov` | **118 passed** |
+| `uv run pytest tests/integration/api/test_resource_dependency.py tests/integration/api/test_readiness_resource_state.py tests/integration/lifecycle -q --no-cov` | **20 passed**（`tests/integration/lifecycle/` 对**真实** PostgreSQL 与**真实** Redis 测试实例） |
+| `uv run pytest tests/unit tests/integration -q --no-cov` | **1912 passed, 7 skipped**（7 项 skip 均为既有项：4 项 ORM CHECK 约束断言、3 项「未授权在非本机实例执行破坏性脚本」，与本阶段无关） |
+| `uv run ruff check .` | 通过 |
+| `uv run mypy` | 通过（148 个源文件无告警） |
+
+**未跑**：`pytest tests/` 全目录（含 `tests/e2e/` 与 `tests/load/` —— 这两个目录
+当前**只有空 `__init__.py`，无对应用例**）；`pytest --cov` 全量覆盖率报告
+（本阶段无新增覆盖率阈值要求）。
+
+### 与规格的偏差（均已在票面内裁决并落档）
+
+| # | 规格写法 | 实际落地 | 原因 |
+|---|---|---|---|
+| 1 | §7.4 注：「实施要点：现有代码的 `app.state` 赋值在 `start_all()` **之前**……本阶段需要调整顺序」 | **已按规格调整**为「先 `start_all()` 成功、后挂 `app.state`」 | —（无偏差，照规格实施） |
+| 2 | §5.3：「资源释放后，`app.state` 上对应的引用被清空」 | 引用**被清空**（`app.state.database` / `app.state.redis` 置 `None`），但**编排器登记 `app.state.resources` 保留** | 二者**必须并存**才满足 §6.3：清空引用是「不再交出半开客户端」，保留登记才能让访问器区分「已释放」（503）与「从未装配」（500）。二者不矛盾 |
+| 3 | §8.2 I2：「退出后引擎已 `dispose`（再取会话失败）」 | 断言改为**服务端连接数归零**（`pg_stat_activity`），**不**断言「旧引擎连不上」 | SQLAlchemy 的 `dispose()` 只是归还并清空池，**引擎对象仍能再次建连**（SQLAlchemy 既定语义）——「旧引擎连不上」不是本工程能承诺的性质。能承诺的是「资源不再交出会话工厂」+「连接真的被释放」，两者都断言了 |
+| 4 | §8.2 I3：「退出后客户端已关闭（再 `ping` 抛连接错误）」 | 断言改为**服务端 `connected_clients` 回到基线** | redis-py 6.4 的 `disconnect()` **不**清空 `_available_connections` 列表，客户端对象再次 `ping()` 会**重连**而非抛错 —— 同样是「本地句柄状态 ≠ 连接真的没了」，以服务端计数为准 |
+| 5 | §8.2 I4：「释放 A 不影响 B」 | 测试改为「乙在外、甲在内」的**嵌套** lifespan | 同一应用实例的 lifespan **不可重入**：重复进入会再建一套资源、退出时释放旧的，得到的是假生命周期轨迹。故改为嵌套，释放内层（甲）后验证外层（乙）照常可用 |
+| 6 | §6.2 守卫边界：「新增基础设施时必须先在归属表中登记 —— 依赖未落地前该条目**留空**即可」 | 预留条目**由 `future_contracts.py` 派生**（`已落地=False`） | 「留空」与「派生」择一即可满足「必须先登记」；派生保证契约改了归属路径而守卫表**不会漂移**，并新增一条断言校验二者一一对应（SDK 名**与**归属路径都校验） |
+| 7 | §4.2「未来资源的接入契约」：写在规格表格里 | 固化为**代码里的契约表** `infrastructure/future_contracts.py` | 票 #70 的实施目标就是「从文档里的约定变成仓库里可执行的扩展点」—— 文档不被评审门禁拦住，代码可以 |
+| 8 | §5.2 角色表列出 `agent_worker` / `tool_worker` / `rag_worker` / `scheduler` / `maintenance_worker` | 只落地 `api` 与 `worker` **两个**角色 | 规格 §5.2 自身写明 Worker 角色「**待 Phase 2 决策**」—— Phase 2 只需新增构建函数，不改编排器。`worker` 角色是这些 Worker 的**共同最小集**（只含 PG） |
+
+### 遗留 / 挂账
+
+- **`app.state.resources` 保留**：编排器登记在应用关闭后仍留着（这是 §6.3 区分
+  503 / 500 的依据），但**资源本体已释放** —— 登记是「曾建立过」的记录，
+  不是可用的句柄。
+- **就绪报告只列失败项**：readiness 的 `checks` 数组里，只有**已释放**的资源
+  会作为 `failed` 出现；`ACTIVE` 资源不出现（保持 Phase 0.5D-01 探针契约
+  「`checks == ["configuration"]`」不变）。**未启用**的可选资源**不**作为
+  不就绪的硬条件。
+- **`worker` 角色尚未有进程入口**：`apps/agent_worker/` 等属 Phase 2。
+- **`EA_ALLOW_REMOTE_HOSTS` 的 CIDR / 网段粒度**仍挂账（沿自 Phase 0.5F-01，
+  与本阶段无关）。
