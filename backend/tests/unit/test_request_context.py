@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import re
 from collections.abc import MutableMapping
 from dataclasses import FrozenInstanceError, fields
@@ -19,6 +20,7 @@ from typing import Any
 import pytest
 
 from enterprise_agent.application.api.middleware import RequestContextMiddleware
+from enterprise_agent.infrastructure.logging.request_id import RequestIdFilter
 from enterprise_agent.shared.request_context import (
     RequestContext,
     bind_request_context,
@@ -489,4 +491,86 @@ async def test_非http作用域直接透传() -> None:
 
     assert 已透传
     assert current_request_context() is None
+
+
+# --------------------------------------------------------------------------------------
+# 日志关联过滤器（Phase 0.5E-01 · EA-05E01-T03）
+# --------------------------------------------------------------------------------------
+
+
+def _构造日志记录(**额外字段: Any) -> logging.LogRecord:
+    """构造一条日志记录，可选带上额外字段（模拟 ``extra=`` 用法）。"""
+    记录 = logging.LogRecord(
+        name="test.业务",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="业务日志",
+        args=(),
+        exc_info=None,
+    )
+    for 键, 值 in 额外字段.items():
+        setattr(记录, 键, 值)
+    return 记录
+
+
+def test_过滤器为记录补写当前上下文的请求id() -> None:
+    """上下文存在且记录**没有** ``request_id`` 时，Filter 补写当前上下文的值。
+
+    这是「任意层级日志自动带上 request_id」的核心行为 —— 业务代码只写
+    ``logger.info(...)``，不需要手工拼接请求标识。
+    """
+    记录 = _构造日志记录()
+
+    token = bind_request_context(_构造上下文("请求-001"))
+    try:
+        assert RequestIdFilter().filter(记录) is True
+    finally:
+        reset_request_context(token)
+
+    assert getattr(记录, "request_id", None) == "请求-001"
+
+
+def test_过滤器不覆盖记录自带的请求id() -> None:
+    """记录**已自带** ``request_id``（既有 ``extra=`` 用法）时不被覆盖。
+
+    显式值优先 —— 访问日志由 ``AccessLogMiddleware`` 用 ``extra=`` 显式携带
+    ``request_id``，语义与上下文一致，被覆盖反而会掩盖调用方的意图。
+    """
+    记录 = _构造日志记录(request_id="显式值-001")
+
+    token = bind_request_context(_构造上下文("上下文值-002"))
+    try:
+        RequestIdFilter().filter(记录)
+    finally:
+        reset_request_context(token)
+
+    assert getattr(记录, "request_id", None) == "显式值-001"
+
+
+def test_无上下文时过滤器不写请求id字段() -> None:
+    """上下文中无请求时，记录**不带** ``request_id`` 字段（不写空值）。
+
+    进程启动 / 关闭期的日志若带一个空的 ``request_id``，只会在集中检索里
+    制造噪声字段 —— 宁可不写。
+    """
+    记录 = _构造日志记录()
+
+    assert RequestIdFilter().filter(记录) is True
+
+    assert not hasattr(记录, "request_id")
+
+
+def test_过滤器补写的值与上下文同源() -> None:
+    """Filter 写入的值就是上下文里的 ``request_id`` —— 与响应头、错误信封同源。"""
+    上下文 = _构造上下文("同源-003")
+    记录 = _构造日志记录()
+
+    token = bind_request_context(上下文)
+    try:
+        RequestIdFilter().filter(记录)
+    finally:
+        reset_request_context(token)
+
+    assert getattr(记录, "request_id", None) == 上下文.request_id
 
