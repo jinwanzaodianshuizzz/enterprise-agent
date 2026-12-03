@@ -25,21 +25,21 @@
 
 | 内部编号 | Issue | 标题 | 依赖（Blocked by） | 实现状态 |
 |---|---|---|---|---|
-| `EA-05E01-T01` | [#39](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/39) | 跨层请求上下文载体（`shared/request_context.py`） | 无（可立即开始） | **已实现**（已提交 `e27fc8a`、未关票） |
-| `EA-05E01-T02` | [#40](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/40) | 请求上下文接入中间件（建立 / 双写 / 清理 + `new_uuid7()`） | #39 | **已实现**（已提交 `3e8a05c`、未关票） |
-| `EA-05E01-T03` | [#41](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/41) | 日志与 Request ID 自动关联（`RequestIdFilter`） | #39、#40 | **已实现**（已提交 `cd8416c`、未关票） |
-| `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | **已实现**（已提交 `b1d3eab`、未关票） |
-| `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | **已实现**（已提交 `6ddf907`、未关票） |
-| `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | **已实现**（已提交 `d9d5dc5` + 补充 `4684ac3`、未关票） |
-| `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | **已实现**（已提交 `3a5501f` + 复核 `6d648c0`、未关票） |
+| `EA-05E01-T01` | [#39](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/39) | 跨层请求上下文载体（`shared/request_context.py`） | 无（可立即开始） | **已实现并关票**（`e27fc8a`） |
+| `EA-05E01-T02` | [#40](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/40) | 请求上下文接入中间件（建立 / 双写 / 清理 + `new_uuid7()`） | #39 | **已实现并关票**（`3e8a05c` + 复核 `23840ca`） |
+| `EA-05E01-T03` | [#41](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/41) | 日志与 Request ID 自动关联（`RequestIdFilter`） | #39、#40 | **已实现并关票**（`cd8416c`） |
+| `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | **已实现并关票**（`b1d3eab` + 复核 `4684ac3`） |
+| `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | **已实现并关票**（`6ddf907`） |
+| `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | **已实现并关票**（`d9d5dc5` + 复核 `4684ac3` / `23840ca`） |
+| `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | **已实现并关票**（`3a5501f` + 复核 `6d648c0` / `23840ca`） |
 
-> 全部 7 张票的标签为 `ready-for-agent`（规格与拆分结果已确认并开工）。
-> **票的关闭由项目负责人决定**，不由实现者代办。
+> 7 张子票 + 1 张父票均已关闭（父票 #38 承载规格，标题已改为「已实施」）。
 > 依赖边已用 GitHub **原生 blocked-by** 表达 —— 前置票未关闭时，后续票在前沿
 > 视图中不可领取。
 
-**当前前沿**：#39 ~ #45 均已实现（未关票）—— **Phase 0.5E-01 全部 7 张票的代码
-与文档已就位**，等待项目负责人确认与关票。
+**当前前沿**：#38 ~ #45 **全部已关票**（2026-12-03）—— **Phase 0.5E-01 的代码、
+文档与验收证据全部就位**；阶段收尾复核（两组独立核验 + 变异验证）修掉四处问题后
+关闭。下一阶段：Phase 1 工程基础与核心 Agent（含最小聊天前端）。
 
 **落地说明**：本阶段**不新增 ADR**（规格 D18）；实现分布在
 `shared/request_context.py`、`shared/exceptions/logging_markers.py`、
@@ -48,7 +48,7 @@
 [`phase-0.5e-01-request-context-and-middleware.md`](./phase-0.5e-01-request-context-and-middleware.md)
 的规格与 `CLAUDE.md` §7 的阶段落地描述。
 
-> 票的**关闭**由项目负责人决定，不由实现者代办。
+> 票的**关闭**由项目负责人决定，不由实现者代办（本次已由负责人确认并关闭）。
 >
 > **「实现状态」列的同步节奏**：每张票交付后即更新对应行（记录提交号），
 > 避免「代码已实现、票面仍写未开工」；规格状态行与 `CLAUDE.md` §7 的阶段
