@@ -495,15 +495,26 @@ pytest tests/integration/api/                     # 既有 + 新增：HTTP 行�
 
 - 端到端证据来自**进程内 ASGI 调用**（`tests/integration/api/test_request_context.py`）——
   覆盖 T1~T11、T15、T16 与 A4 的跨切面部分。
-- **A7 的「uvicorn 那条重复记录被丢弃」只有单元层证据** —— 进程内 ASGI 调用
-  **不经过** uvicorn 的 `run_asgi`，因此该条只能由
-  `tests/unit/test_request_context.py` 的过滤器用例直接判定（单元层）；
-  端到端只覆盖「应用层只记一条」。两层证据不可互相替代。
+- **A7 的「uvicorn 那条重复记录被丢弃」现已有**进程级**证据** ——
+  `tests/integration/api/test_uvicorn_real_server.py` 起**真实 uvicorn 进程**
+  （`port=0` 由 OS 分配），以三个观测点区分「生成 / 分发 / 传播」：
+  探针过滤器（插在去重过滤器**之前**）证明 uvicorn **确实生成**了那条记录；
+  `uvicorn.error` 记录器**自身的 Handler** 证明它**未被分发**；根记录器
+  Handler 证明它**未传播到根**。
+  - **为什么必须有这一层**：去重过滤器挂在**记录器**上，返回 `False` 时
+    `Logger.handle` 直接跳过 `callHandlers` —— 记录**根本到不了任何 Handler**。
+    因此「记录器自身的 Handler 是否被调用」才是去重是否生效的**单点判别**；
+    只看根收集器会与「压根没生成」混在一起，判别力为零。
+  - **竞态**：uvicorn 那条记录在**响应发出之后**才产生，因此断言前必须先
+    确认「已生成」，否则「没收到」可能只是「还没写下来」—— 假绿。
+  - 该文件**超出 T06 原票面「不起真实端口」的声明**（只增测试、不改生产代码），
+    已在票面 §一 与 §三 显式登记（见 T06 行）。
 - **未跑**：全量集成（`tests/integration/`，含 database / redis 子目录）——
   需要外部 PostgreSQL / Redis 测试实例，本阶段不触碰这两条路径，无回归面；
   **评测集**不存在。
   （阶段收尾复核时**全量单元已跑**：591 passed / 4 skipped，skip 为
-  Phase 0.5C-01 遗留的 CHECK 约束跳过，与本阶段无关。）
+  Phase 0.5C-01 遗留的 CHECK 约束跳过，与本阶段无关。**复核后补跑**：
+  单元 597 passed / 4 skipped，集成 API 36 passed。）
 
 ---
 

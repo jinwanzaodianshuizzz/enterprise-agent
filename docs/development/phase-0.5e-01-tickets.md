@@ -30,8 +30,8 @@
 | `EA-05E01-T03` | [#41](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/41) | 日志与 Request ID 自动关联（`RequestIdFilter`） | #39、#40 | **已实现**（已提交 `cd8416c`、未关票） |
 | `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | **已实现**（已提交 `b1d3eab`、未关票） |
 | `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | **已实现**（已提交 `6ddf907`、未关票） |
-| `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | **已实现**（已提交 `d9d5dc5`、未关票） |
-| `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | **已实现**（提交：即本票 T07 的提交；未关票） |
+| `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | **已实现**（已提交 `d9d5dc5` + 补充 `4684ac3`、未关票） |
+| `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | **已实现**（已提交 `3a5501f` + 复核 `6d648c0`、未关票） |
 
 > 全部 7 张票的标签为 `ready-for-agent`（规格与拆分结果已确认并开工）。
 > **票的关闭由项目负责人决定**，不由实现者代办。
@@ -53,6 +53,14 @@
 > **「实现状态」列的同步节奏**：每张票交付后即更新对应行（记录提交号），
 > 避免「代码已实现、票面仍写未开工」；规格状态行与 `CLAUDE.md` §7 的阶段
 > 落地描述留给 T07 统一收尾。
+>
+> **T06 的范围补充声明**：T06 原票面「明确不包含」写的是「**不起真实端口**」。
+> 阶段复核时为补齐 A7 的**进程级**证据，新增了
+> `backend/tests/integration/api/test_uvicorn_real_server.py`（`4684ac3`）——
+> 它**起真实 uvicorn 进程**（`port=0` 由操作系统分配，不与任何固定端口冲突），
+> 并**还原**进程级日志全局状态。
+> 这是**超出票面声明范围**的补充，因此在此**显式登记**（只增测试、
+> 不改生产代码、不引入新依赖）。
 
 ---
 
@@ -468,6 +476,10 @@ uv run ruff check .    → All checks passed!
 uv run mypy            → Success: no issues found in 135 source files
 ```
 
+> **计数订正**（复核后）：以上是 **T07 交付时点**的实测值。随后新增了
+> `test_uvicorn_real_server.py`（`4684ac3`）与 `test_middleware_contracts.py`
+> （见「复核后补跑」小节），计数随之变化 —— 引述时**以最新实测为准**。
+
 **未跑**：全量单元 / 全量集成 / 评测集 —— 本阶段不触碰数据库、Redis、
 RabbitMQ 路径，无回归面（沿用规格「必跑测试集」的判断）。
 
@@ -483,11 +495,36 @@ uv run mypy                           → Success: no issues found in 135 source
 4 个 skip 是 `tests/unit/test_orm_models.py` 里 Phase 0.5C-01 遗留的
 「CHECK 约束无 IN 形式」跳过，与本阶段无关。
 
+**复核后补跑**（补齐 A7 的进程级证据、补 A9/A11/D10 三处缺失守护、
+修空白 ID 偏差与一个正则缺陷之后）：
+
+```text
+uv run pytest tests/unit -q           → 597 passed, 4 skipped
+uv run pytest tests/integration/api -q → 36 passed
+uv run ruff check .                   → All checks passed!
+uv run mypy                           → Success: no issues found in 137 source files
+```
+
 **仍未跑**：全量集成（`tests/integration/`，含 database / redis 子目录）——
 需要外部 PostgreSQL / Redis 测试实例，本阶段不触碰这两条路径，无回归面；
 **评测集**不存在。
 
-复核结论：本阶段代码与文档一致；本阶段改动的 14 个文件全部在 D17 的最小
+**复核发现的缺口与处置**（三项，均已修）：
+
+1. **空白 ID 偏差**（规格 D2 / A3）：原实现先 ``value.strip()`` 再校验 ——
+   ``" abc "`` 会被裁成 ``"abc"`` **沿用**，既不是「丢弃替换」也不是「原样沿用」，
+   是规格未定义的第三种行为；且不同 HTTP 客户端（是否自动去 OWS）会得到不同的
+   ``request_id``。→ **改为一律不裁剪**：含**任何**空白整体非法。
+2. **正则缺陷（安全）**：``^[A-Za-z0-9_-]+$`` 中的 ``$`` 在 Python 里匹配
+   「末尾**或末尾换行之前**」—— ``"abc-123\n"`` 会被判为**匹配**！一个带换行的
+   客户端可控值就能进入响应头与日志 —— **日志注入**。→ 改用 ``\Z``。
+3. **三处「有编号无守护」**：A9（访问日志不含 query string）、A11（中间件注册
+   顺序）、D10（``client_host`` 不采信代理头）此前**只有实现、没有断言** ——
+   改了代码测试不会红。→ 新增 `tests/integration/api/test_middleware_contracts.py`
+   补上守护，并逐条做**变异验证**（顺序反转 / 访问日志记 query string /
+   采信代理头 三种变异均会变红）。
+
+复核结论：本阶段代码与文档一致；本阶段改动的 15 个文件全部在 D17 的最小
 改动清单范围内（`shared/request_context.py`、`shared/exceptions/`、
 `infrastructure/logging/`、`application/api/middleware.py`、
 `application/api/errors.py` 及对应测试），`application/api/app.py`、
@@ -578,6 +615,8 @@ uv run mypy                           → Success: no issues found in 135 source
 | `backend/src/enterprise_agent/application/api/errors.py` | `EA-05E01-T04` | #42 |
 | `backend/tests/unit/test_architecture_imports.py` | `EA-05E01-T05` | #43 |
 | `backend/tests/integration/api/test_request_context.py` | `EA-05E01-T06` | #44 |
+| `backend/tests/integration/api/test_uvicorn_real_server.py` | `EA-05E01-T06`（补充） | #44 |
+| `backend/tests/integration/api/test_middleware_contracts.py` | `EA-05E01-T06`（补充） | #44 |
 
 约定：
 
@@ -598,8 +637,9 @@ uv run mypy                           → Success: no issues found in 135 source
 4. **T04** —— 两处刻意的行为修正（去重 / 脱敏），触及本阶段唯一的安全
    红线（口令进日志）。**已实现 `b1d3eab`**
 5. **T05** / **T06** —— 可并行：前者是静态守卫，后者是跨切面端到端验收。
-   **T05 已实现 `6ddf907`；T06 已实现 `d9d5dc5`**
-6. **T07** —— 收尾同步文档。**已实现**（提交：即本票 T07 的提交）
+   **T05 已实现 `6ddf907`；T06 已实现 `d9d5dc5`**（复核后补 `4684ac3`：
+   真实 uvicorn 进程级去重验收）
+6. **T07** —— 收尾同步文档。**已实现 `3a5501f`**（复核 `6d648c0`）
 
 ---
 
@@ -609,6 +649,18 @@ uv run mypy                           → Success: no issues found in 135 source
 |---|---|---|---|
 | 1 | `uvicorn.error` 记录器上 Filter 的**挂载位置**（记录器级 vs handler 级） | T04 | 规格已定「挂在 `uvicorn.error` 记录器上」。实现时注意 `configure_logging` 会清空该记录器的 handler 并置 `propagate=True`，因此**记录器级** Filter 是让 uvicorn 自己的 `logger.error(...)` 生效的唯一位置；T04 验收标准已写明。**已落地**：记录器级，`configure_logging` 幂等挂载（先摘旧再挂新）。 |
 | 2 | 异常「已记录」标记的**载体形态**（异常对象属性 / 弱引用集合 / 其他） | T04 | 规格只要求「跨层标记」，未规定形态。实现时选**不引入内存泄漏**的形态（异常对象属性最简），并在票内说明取舍。**已落地**：异常对象私有属性 `_enterprise_agent_logged`。取舍 —— **内置异常实例不支持弱引用**（`weakref.ref(RuntimeError())` 抛 `TypeError`），弱引用集合方案不成立；异常实例自带 `__dict__`，属性标记最简且不引入任何生命周期管理（标记随实例走，实例回收即消失）。 |
-| 3 | 异常去重的**端到端可观测性** | T04、T06 | 进程内 ASGI 调用**不经过** uvicorn 的 `run_asgi`，因此「uvicorn 那条重复记录被丢弃」只能在**单元层**用过滤器直接判定（T14）；T06 的端到端断言只能覆盖「应用层只记一条」。报告须如实区分这两层。**已落地**：T06 的 `test_T7_同一异常只记录一条` 覆盖「应用层只记一条」；「uvicorn 那条被丢弃」仍只有单元层证据。 |
+| 3 | 异常去重的**端到端可观测性** | T04、T06 | 进程内 ASGI 调用**不经过** uvicorn 的 `run_asgi`，因此「uvicorn 那条重复记录被丢弃」**在进程内接缝下**只能由单元层过滤器用例直接判定（T14）；T06 的端到端断言只能覆盖「应用层只记一条」。报告须如实区分这两层。**已落地（补跑后）**：除 T06 的 `test_T7_同一异常只记录一条`（应用层只记一条）外，**新增真实 uvicorn 进程级证据** —— `tests/integration/api/test_uvicorn_real_server.py`（提交 `4684ac3`）起真实服务（`port=0` 由 OS 分配），以三观测点区分「生成 / 分发 / 传播」。**注意**：该文件**超出 T06 原票面「不起真实端口」的声明**（只增测试、不改生产代码），已在本页 §一 T06 行与规格「验收证据的层次区分」显式登记。 |
 | 4 | `shared/exceptions/` 里标记原语的**模块落位** | T04 | 规格写「`shared/exceptions/`（增量）」。允许在该包内新增子模块或并入 `__init__.py`，但必须保持 `shared/` 内**不定义 Protocol / ABC**（D7）。**已落地**：新增子模块 `shared/exceptions/logging_markers.py`，`__init__.py` 只做导出（沿用包内既有「只放跨层基类 + 导出」的写法）。 |
 | 5 | 是否需要为「上下文缺失」提供**兜底日志字段** | T01、T03 | 规格明确「无上下文时不写该字段，不写空值」—— 已定，实现时不得改。 |
+
+### 阶段复核后新增登记的遗留观察（Phase 1+，非本阶段范围）
+
+以下两项在阶段复核时登记，**本阶段不做**、**无测试守护**，需在后续阶段处理：
+
+| # | 事项 | 建议处理阶段 | 说明 |
+|---|---|---|---|
+| 6 | 健康探针请求同样产生访问日志 —— 探针高频时是噪声 | Phase 1+ | 属**日志策略**调整（是否排除探针路径），不在本模块范围。决策点：排除探针路径 vs 降低探针路径的日志级别 —— 后者更保守，不丢日志。 |
+| 7 | `AccessLogMiddleware` 不记录响应体大小 | Phase 1+ | 排障时偶有不便。属日志策略范畴。注意与红线 14 保持距离：记录**大小**（字节数）不记录**内容**。 |
+
+> 这两项与规格文档「四、遗留观察（本次不处理）」一一对应 —— 那里是**规格侧**
+> 的登记，这里是**票面侧**的登记，两处保持同步。

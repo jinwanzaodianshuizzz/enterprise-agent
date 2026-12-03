@@ -40,22 +40,34 @@ Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 
 #: 合规的请求 ID 字符集 —— 只允许字母、数字、下划线与连字符。
-_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+#:
+#: **必须用 ``\Z`` 而不是 ``$``**：Python 的 ``$``（未开 ``MULTILINE``）匹配的是
+#: 「字符串末尾**或末尾换行之前**」—— ``"abc-123\n"`` 会被判为**匹配**！
+#: 那样一个带换行的客户端可控值就能进入响应头与日志 —— **日志注入**。
+#: ``\Z`` 只匹配真正的字符串末尾。
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+\Z")
 
 
 def _sanitize_request_id(value: str | None, max_length: int) -> str | None:
     """校验客户端传入的请求 ID。
 
     客户端可控的值必须**先校验再使用** —— 否则日志注入与超长值都会成问题。
+
+    **不裁剪空白**：规格 D2 定的字符集是 ``^[A-Za-z0-9_-]+$`` —— **不含空白**；
+    A3 要求「含空白的 ID **丢弃并替换**为新生成值」。因此**首尾空白同样算非法**
+    （``" abc "`` 整体非法，而不是裁成 ``"abc"`` 后沿用）。
+
+    这里**不做 strip** 的另一个理由：裁剪会让「非法值」与「合法值」产生
+    两套解释 —— 同一个客户端请求，换一个 HTTP 客户端（是否自动去 OWS）
+    就得到不同的 request_id，行为不可预期。
     """
     if not value:
         return None
-    candidate = value.strip()
-    if not candidate or len(candidate) > max_length:
+    if len(value) > max_length:
         return None
-    if not _REQUEST_ID_PATTERN.match(candidate):
+    if not _REQUEST_ID_PATTERN.match(value):
         return None
-    return candidate
+    return value
 
 
 def _extract_client_host(scope: Scope) -> str | None:

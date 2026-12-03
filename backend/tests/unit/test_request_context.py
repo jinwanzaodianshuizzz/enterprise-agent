@@ -129,6 +129,34 @@ def test_解绑后读回无上下文() -> None:
     assert current_request_id() is None
 
 
+def test_在嵌套调用深度内读到同一实例() -> None:
+    """上下文在**任意调用深度**都读得到 —— 不限于绑定的那一栈帧。
+
+    ``ContextVar`` 沿调用栈向下传播，因此服务层 / 工具层（在若干层调用之下）
+    都能读到同一个实例。这条断言把「跨层可读」从「语义靠约定」变成
+    「有测试守着」。
+
+    **与「同一栈帧读取」的区别**：同栈帧读取只能证明「变量被设了」，
+    证明不了「它会传播下去」—— 若换成普通全局变量，这两种写法都会通过。
+    """
+
+    def 第三层() -> RequestContext | None:
+        return current_request_context()
+
+    def 第二层() -> RequestContext | None:
+        return 第三层()
+
+    def 第一层() -> RequestContext | None:
+        return 第二层()
+
+    上下文 = _构造上下文()
+    token = bind_request_context(上下文)
+    try:
+        assert 第一层() is 上下文
+    finally:
+        reset_request_context(token)
+
+
 # --------------------------------------------------------------------------------------
 # token 语义
 # --------------------------------------------------------------------------------------
@@ -452,6 +480,37 @@ async def test_超长请求id被替换() -> None:
     assert 下游.上下文 is not None
     assert 下游.上下文.request_id != 原始值
     assert _合规ID正则.match(下游.上下文.request_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "原始值",
+    [
+        pytest.param(" abc-123", id="首部空白"),
+        pytest.param("abc-123 ", id="尾部空白"),
+        pytest.param(" abc-123 ", id="首尾空白"),
+        pytest.param("\tabc-123", id="制表符"),
+        pytest.param("abc-123\n", id="换行"),
+    ],
+)
+async def test_含空白的请求id被整体丢弃并替换(原始值: str) -> None:
+    """**含任何空白**的 ID 整体非法 —— 不裁剪、不沿用。
+
+    规格 D2 定的字符集 ``^[A-Za-z0-9_-]+$`` 不含空白；A3 要求「含空白的 ID
+    **丢弃并替换**为新生成值」。因此 ``" abc-123 "`` 必须被**整体**丢弃 ——
+    不能裁成 ``"abc-123"`` 后沿用（那会让同一个请求在不同 HTTP 客户端下
+    得到不同的 request_id，行为不可预期）。
+    """
+    作用域 = _构造作用域(headers=[(b"x-request-id", 原始值.encode("utf-8"))])
+
+    下游, 响应头 = await _执行一次(作用域)
+
+    assert 下游.上下文 is not None
+    assert 下游.上下文.request_id != 原始值
+    # 关键：不能是「裁剪后的值」—— 那等于沿用了客户端可控内容。
+    assert 下游.上下文.request_id != 原始值.strip()
+    assert _合规ID正则.match(下游.上下文.request_id)
+    assert dict(响应头)[b"x-request-id"].decode("latin-1") == 下游.上下文.request_id
 
 
 @pytest.mark.asyncio

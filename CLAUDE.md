@@ -401,14 +401,23 @@ RabbitMQ / Milvus / MinIO 客户端。详见 ADR-0024。
 （`AlreadyLoggedExceptionFilter`：丢弃应用层已记录过的那条 uvicorn 重复异常记录，
 **未经过错误边界的异常照常保留**）、`application/api/middleware.py`
 （`RequestContextMiddleware` 建立 / 双写 / 清理上下文 —— `scope["state"]` 与
-`ContextVar` 同源同值；ID 生成切 `new_uuid7()`；非法 / 超长上游 ID 静默替换且
-**不回显**）、`application/api/errors.py`（校验失败日志改用既有字段级明细，
+`ContextVar` 同源同值；ID 生成切 `new_uuid7()`；非法 / 超长 / **含空白**上游 ID
+**整体丢弃并替换**且**不回显** —— 含任何空白都算非法，**不裁剪后沿用**）、
+`application/api/errors.py`（校验失败日志改用既有字段级明细，
 **不回显用户原值**；未预期异常记录后打「已记录」标记并**照旧上抛**）。
 **不变量**：中间件注册顺序与职责边界不变；响应头 `X-Request-ID`、CORS
 `expose_headers`、上游合规 ID 沿用行为不变；`deps.get_request_id` 与错误信封
 `request_id` 语义不变；无新增依赖 / 配置项 / 表结构变更。
-**未落地**：认证与租户上下文、独立 Trace ID、SSE 请求上下文、限流与审计
+**不落地**：认证与租户上下文、独立 Trace ID、SSE 请求上下文、限流与审计
 （属 Phase 1+）。本阶段**不新增 ADR**（与 ADR-0015 / 0020 / 0021 方向一致）。
+**测试资产**：`tests/unit/test_request_context.py`（上下文载体 / 中间件 /
+Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程内 ASGI
+端到端契约）、`tests/integration/api/test_uvicorn_real_server.py`（**真实 uvicorn
+进程**下验收异常去重 —— 起真实端口，`port=0` 由 OS 分配）、
+`tests/integration/api/test_middleware_contracts.py`（中间件注册顺序 / 访问日志
+不含 query string / 不采信代理头）。
+**遗留观察**（Phase 1+，无守护）：健康探针请求同样产生访问日志（噪声）；
+`AccessLogMiddleware` 不记录响应体大小。
 阶段规格与票面见 `docs/development/phase-0.5e-01-request-context-and-middleware.md`
 与 `docs/development/phase-0.5e-01-tickets.md`。
 
