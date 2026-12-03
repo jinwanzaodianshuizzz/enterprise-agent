@@ -2,6 +2,13 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-03
+- **修订**：2026-12-03 —— **Phase 0.5F-01**（Issue #55）统一脱敏契约：
+  D5-3 的掩码形态由 `<已脱敏>` 改为 `***`（与连接串脱敏、连接池键级掩码同形）；
+  机密字段判定由**字段名清单**改为**类型驱动**（`SecretStr` 即自动受保护）；
+  D5-6 的凭据型键集合下沉为**共享定义**
+  （`infrastructure/redaction.CREDENTIAL_KEYS`）。详见
+  [Phase 0.5F-01 规格](../development/phase-0.5f-01-configuration-management.md) D6
+  与 D5-7。
 - **来源**：Phase 0.5D-01 规格
   （[phase-0.5d-01-redis-client.md](../development/phase-0.5d-01-redis-client.md)）
   D1 / D2 / D3 / D4 / D7 五项裁决；工单 #28 ~ #36
@@ -185,10 +192,11 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
 |---|---|---|
 | D5-1 | **业务层如何标注客户端类型** | 业务包不得直接 `import redis`（架构守卫，见 Issue #35）。因此 `infrastructure/redis/client.py` **重新导出** `Redis`（登记在 `__all__`），业务层写 `from enterprise_agent.infrastructure.redis.client import Redis` —— 模块路径顶层是 `enterprise_agent`，不构成「直接依赖 Redis SDK」。业务包因此**没有**自己连 Redis 的路径 |
 | D5-2 | **ACL 用户名形态** | `redis://user:口令@host` **明确拒绝**（配置错误）—— 与其静默丢弃用户名凭据，不如在启动阶段暴露。本工程只使用口令认证 |
-| D5-3 | **校验失败时的错误文本** | `Settings` 开启 `hide_input_in_errors=True`：pydantic 默认会把 `input_value` 写进 `ValidationError` 文本，那会让**明文口令**随异常栈进日志（`CLAUDE.md` §4 红线 11 / 14）。该开关同时关闭了 `EA_DATABASE_URL` 的同类泄露。**但该开关只影响 `str(异常)`** —— `exc.errors()` / `exc.json()` 仍带明文 `input`，而这正是异常处理器与日志实际记录的形态。因此 `Settings` 另有 `model_validator(mode="wrap")` 把整轮校验错误经 `sanitize_validation_error()` 重建：机密字段（`database_url` / `redis_url`）与模型级错误的 `input` 换成 `<已脱敏>`、`ctx` 一并丢弃（`ctx` 可能夹带原始值）；**其余字段的 `type` / `loc` / `msg` / `input` / `ctx` 原样保留** —— 例如 `greater_than_equal` 的阈值 `ctx`（`{"ge": 1}`）是有效诊断信息，不该因脱敏而丢失；**异常类型仍是 `ValidationError`** |
+| D5-3 | **校验失败时的错误文本** | `Settings` 开启 `hide_input_in_errors=True`：pydantic 默认会把 `input_value` 写进 `ValidationError` 文本，那会让**明文口令**随异常栈进日志（`CLAUDE.md` §4 红线 11 / 14）。该开关同时关闭了 `EA_DATABASE_URL` 的同类泄露。**但该开关只影响 `str(异常)`** —— `exc.errors()` / `exc.json()` 仍带明文 `input`，而这正是异常处理器与日志实际记录的形态。因此 `Settings` 另有 `model_validator(mode="wrap")` 把整轮校验错误经 `sanitize_validation_error()` 重建：机密字段与模型级错误的 `input` 换成掩码 `***`、`ctx` 一并丢弃（`ctx` 可能夹带原始值）；**其余字段的 `type` / `loc` / `msg` / `input` / `ctx` 原样保留** —— 例如 `greater_than_equal` 的阈值 `ctx`（`{"ge": 1}`）是有效诊断信息，不该因脱敏而丢失；**异常类型仍是 `ValidationError`** |
 | D5-6 | **端点 / 连接串 / 连接池的 repr 脱敏** | redis-py 的 `Redis.__repr__` 内嵌 `ConnectionPool.__repr__`，而后者**把 `connection_kwargs` 原样拼进字符串** —— 实测输出含 `password=明文口令`。一次 `logger.debug("pool=%s", pool)` 就能把口令写进日志（`CLAUDE.md` §4 红线 11 / 14）。因此：`RedisEndpoint` 自定义 `__repr__`（口令以 `***` 占位）；连接池改用 `RedactedConnectionPool` 子类（**只覆写 `__repr__`，不代理任何 redis-py API** —— 不是「客户端包装类」，不违反 D3）；`RedisResource` 另提供 `redacted_url()` 显式诊断出口（与 `DatabaseResource.redacted_url()` 同口径）。掩码按**键集合**（`password` / `username` / `ssl_password` / `credential_provider`）而非单个字面量 —— `connection_kwargs` 是 redis-py 的**可扩展**字典，只认字面量 `'password'` 等于把「新增一个凭据参数」变成「新增一处明文泄露点」，而池的 `repr` 是这条防线上唯一可打印的形态。口令**仍留在 `connection_kwargs` 里**（AUTH 需要它）—— 脱敏只保证「可打印形态」不含明文，不改变连接行为 |
 | D5-4 | **测试实例隔离** | `compose.test.yaml` 增独立 `redis-test` 实例（`redis:7-alpine`、tmpfs 数据目录、宿主机端口 16379、独立一次性口令）；每用例独立 key 前缀 `ea_test:<唯一 ID>:`，清理一律用 **`SCAN`** 迭代（`KEYS` 会阻塞 Redis 主线程）；用例失败时**保留**现场并打印脱敏清理命令 |
 | D5-5 | **Redis 客户端的 import 归属** | 只允许出现在 `infrastructure/redis/**`；架构守卫按**顶层包名前缀**匹配（`import redis` / `import redis.asyncio` / `from redis.asyncio import Redis` 一律命中），`TYPE_CHECKING` 块同样计入。**覆盖范围是全部被扫描位置**（业务包 / `shared/` / 其它基础设施子包 / 组合层 `apps/`）—— 归属是**唯一**的，不是「业务包豁免、其它位置随便」 |
+| D5-7 | **脱敏契约的单一来源**（Phase 0.5F-01 补充） | 本 ADR 确立的三处脱敏（校验异常、连接串、连接池 ``repr``）此前**各写各的**，掩码形态不一致（`<已脱敏>` vs `***`）。Phase 0.5F-01 裁决：**脱敏契约下沉为一份共享定义**（`infrastructure/redaction.py`）—— 掩码 `***`、兜底串 `<无法脱敏的连接串>`、凭据型键集合 `CREDENTIAL_KEYS` 各只有**一份**；Redis 侧调用共享契约，不再自写第二套。**机密字段判定改为类型驱动**：字段类型是 `SecretStr` 即自动受保护，**无需登记**（新增机密字段忘记登记，从「必然泄露」降为「不可能」）。模块放在 `infrastructure/` 的**根下** —— 配置层、Redis 客户端、数据库资源三处**同层**依赖它，避免子包之间的反向依赖与循环导入 |
 
 ### D6 —— 挂账项（不在本阶段实现）
 

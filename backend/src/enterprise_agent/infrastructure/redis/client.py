@@ -41,7 +41,6 @@ from redis.asyncio.connection import SSLConnection
 from enterprise_agent.infrastructure.redaction import (
     CREDENTIAL_KEYS,
     REDACTED_MASK,
-    redact_url,
 )
 
 if TYPE_CHECKING:
@@ -66,10 +65,10 @@ MAX_REDIS_DB_INDEX = 15
 
 #: 连接参数里**可能承载凭据**的键 —— ``repr`` 时一律以 ``***`` 占位。
 #:
-#: **本别名指向共享定义**（见
-#: :data:`enterprise_agent.infrastructure.redaction.CREDENTIAL_KEYS`）——
-#: 键集合只有**一份**，两处各列一份就等于「新增一个凭据参数只改了一处」
-#: = 一处新的明文泄露点。
+#: **本模块直接使用共享定义**
+#: :data:`enterprise_agent.infrastructure.redaction.CREDENTIAL_KEYS`，
+#: 不另设别名 —— 键集合只有**一份**，两处各列一份就等于「新增一个凭据
+#: 参数只改了一处」= 一处新的明文泄露点。
 #:
 #: **为什么按「键集合」而不是单个字面量**：``connection_kwargs`` 是
 #: redis-py 的**可扩展**字典 —— 除 ``password`` 外还有 ``username`` /
@@ -77,7 +76,6 @@ MAX_REDIS_DB_INDEX = 15
 #: 只按字面量 ``'password'`` 掩码，等于把「新增一个凭据参数」变成
 #: 「新增一处明文泄露点」——而池的 ``repr`` 是这条防线上**唯一**的
 #: 可打印形态防线。
-敏感连接参数 = CREDENTIAL_KEYS
 
 
 class RedisConfigurationError(ValueError):
@@ -105,7 +103,8 @@ class RedactedConnectionPool(ConnectionPool):
     **口令仍在 ``connection_kwargs`` 里**（AUTH 需要它）—— 本类只保证
     **可打印形态**不含明文，不改变连接行为。
 
-    **掩码按「键集合」而非单个字面量** —— 见 :data:`敏感连接参数`：
+    **掩码按「键集合」而非单个字面量** —— 见
+    :data:`enterprise_agent.infrastructure.redaction.CREDENTIAL_KEYS`：
     只认 ``'password'`` 的话，将来往连接参数里加任何一个凭据型字段
     （``username`` / ``ssl_password`` / ``credential_provider``），
     都会变成一处新的明文泄露点。
@@ -114,7 +113,7 @@ class RedactedConnectionPool(ConnectionPool):
     def __repr__(self) -> str:
         """返回**不含明文凭据**的表示。"""
         pieces = ", ".join(
-            f"{key}={REDACTED_MASK if key in 敏感连接参数 and value else value!r}"
+            f"{key}={REDACTED_MASK if key in CREDENTIAL_KEYS and value else value!r}"
             for key, value in self.connection_kwargs.items()
         )
         return f"<{self.__class__.__module__}.{self.__class__.__name__}({pieces})>"
@@ -337,28 +336,6 @@ def create_redis_client(settings: Settings) -> tuple[RedactedConnectionPool, Red
     return pool, client
 
 
-def redact_redis_url(url: str) -> str:
-    """返回**脱敏**后的连接串（口令以 ``***`` 代替）。
-
-    只用于日志与诊断输出，绝不返回含明文口令的连接串
-    （``CLAUDE.md`` §4 红线 11 / 14）—— 与
-    :meth:`enterprise_agent.infrastructure.database.resource.DatabaseResource.redacted_url`
-    同口径。
-
-    **本函数是共享契约的薄封装**：实现见
-    :func:`enterprise_agent.infrastructure.redaction.redact_url`——
-    脱敏口径只有一份，Redis 侧与配置侧、数据库侧共用
-    （Phase 0.5F-01 · EA-05F01-T01）。
-
-    **兜底串是本函数的契约**：任何无法安全脱敏的输入都返回
-    ``<无法脱敏的连接串>``，**不抛裸异常** —— 这是「安全诊断出口」，
-    调用方不该因为一个写错的端口就拿到 ``ValueError``。
-
-    :param url: 原始连接串。
-    """
-    return redact_url(url)
-
-
 __all__ = [
     "ALLOWED_REDIS_SCHEMES",
     "DEFAULT_REDIS_PORT",
@@ -370,5 +347,4 @@ __all__ = [
     "create_connection_pool",
     "create_redis_client",
     "parse_redis_url",
-    "redact_redis_url",
 ]

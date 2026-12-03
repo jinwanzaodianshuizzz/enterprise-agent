@@ -55,7 +55,7 @@ UNREDACTABLE = "<无法脱敏的连接串>"
 CREDENTIAL_KEYS = frozenset({"password", "username", "ssl_password", "credential_provider"})
 
 
-def redact_url(url: str) -> str:
+def redact_connection_url(url: str) -> str:
     """返回**脱敏**后的连接串（凭据以 ``***`` 代替）。
 
     **契约**：掩码形态为 :data:`REDACTED_MASK`；无法安全脱敏时返回
@@ -65,7 +65,9 @@ def redact_url(url: str) -> str:
     ``ValueError``，更不该拿到含明文口令的原文。
 
     **保留的诊断信息**：协议、主机、端口、路径 —— 脱敏只动凭据，
-    剩下的信息才是排障要用的。
+    剩下的信息才是排障要用的。**query 与参数段一律丢弃** ——
+    query 里可能夹带凭据（``?password=...``），且本工程的连接参数
+    一律用独立配置项表达（ADR-0024 D2）。
 
     :param url: 原始连接串。
     """
@@ -96,7 +98,7 @@ def redact_url(url: str) -> str:
     return f"{parts.scheme}://{host}{port}{path}"
 
 
-def redact_secret(value: SecretStr | None) -> str | None:
+def redact_secret(value: Any) -> str | None:
     """把机密值统一成掩码；未配置（``None``）时保持 ``None``。
 
     **未配置与已配置但已脱敏是两回事** —— 抹成同一个形态会丢掉
@@ -162,6 +164,6 @@ __all__ = [
     "REDACTED_MASK",
     "UNREDACTABLE",
     "is_secret_field",
+    "redact_connection_url",
     "redact_secret",
-    "redact_url",
 ]

@@ -57,10 +57,12 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 |---|---|---|
 | 1 | 配置校验异常路径（`settings.py`） | 重建 `ValidationError`，把机密字段的 `input` 换成 `<已脱敏>`、`ctx` 丢弃 |
 | 2 | 数据库资源（`database/resource.py`） | 委托 SQLAlchemy 的 `url.render_as_string(hide_password=True)` |
-| 3 | Redis 资源（`redis/client.py` 的 `redact_redis_url`） | 自写 `urlsplit` 拆解 + 口令替换 `***`，无法安全脱敏时返回 `<无法脱敏的连接串>` |
+| 3 | Redis 资源（`redis/client.py` 的 `redact_redis_url`，Phase 0.5F-01 后下沉为共享契约） | 自写 `urlsplit` 拆解 + 口令替换 `***`，无法安全脱敏时返回 `<无法脱敏的连接串>` |
 | 4 | Redis 连接池（`redis/client.py` 的 `RedactedConnectionPool.__repr__`） | 按**凭据型键集合**（`password` / `username` / `ssl_password` / `credential_provider`）掩码 `connection_kwargs` |
 
 其中 2 是第三方库的权威能力、4 是键级掩码，**机制不同、语义也不同**；1 与 3 才是本仓库自写的两套。
+
+> **实施后现状（EA-05F01-T01 · Issue #55）**：现状三已改造 —— 1 与 3 **共用一份脱敏契约**（`infrastructure/redaction.py`：掩码 `***`、兜底串 `<无法脱敏的连接串>`），机密字段判定改为**类型驱动**；4 的凭据型键集合下沉为**共享定义** `CREDENTIAL_KEYS`；2 保留委托 SQLAlchemy，但渲染失败时改为返回安全占位符而非抛异常。详见 D6 与 ADR-0024 D5-7。
 
 ### 现状四：环境差异**没有**矩阵，只有分散的派生属性
 

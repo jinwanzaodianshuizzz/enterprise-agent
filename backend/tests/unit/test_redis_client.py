@@ -16,11 +16,11 @@ from pydantic import ValidationError
 from redis.asyncio.connection import Connection, SSLConnection
 
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.redaction import redact_connection_url
 from enterprise_agent.infrastructure.redis.client import (
     RedisConfigurationError,
     create_redis_client,
     parse_redis_url,
-    redact_redis_url,
 )
 
 pytestmark = pytest.mark.unit
@@ -247,7 +247,7 @@ def test_端点repr在无口令时不加占位() -> None:
 
 def test_连接串脱敏() -> None:
     """脱敏后的连接串**不含明文口令**，但保留主机 / 端口 / 库号。"""
-    脱敏 = redact_redis_url("redis://:绝密口令@127.0.0.1:16379/2")
+    脱敏 = redact_connection_url("redis://:绝密口令@127.0.0.1:16379/2")
 
     assert "绝密口令" not in 脱敏
     assert "127.0.0.1" in 脱敏
@@ -258,14 +258,14 @@ def test_连接串脱敏() -> None:
 
 def test_无口令连接串的脱敏() -> None:
     """无口令的连接串脱敏后仍可用（不含多余的 ``@``）。"""
-    脱敏 = redact_redis_url("redis://127.0.0.1:16379/0")
+    脱敏 = redact_connection_url("redis://127.0.0.1:16379/0")
 
     assert 脱敏 == "redis://127.0.0.1:16379/0"
 
 
 def test_IPv6地址的脱敏() -> None:
     """IPv6 字面量加方括号 —— 否则拼出来的连接串是坏的。"""
-    脱敏 = redact_redis_url("redis://:绝密口令@[::1]:16379/0")
+    脱敏 = redact_connection_url("redis://:绝密口令@[::1]:16379/0")
 
     assert "绝密口令" not in 脱敏
     assert "[::1]" in 脱敏
@@ -282,13 +282,13 @@ def test_非法端口的脱敏返回兜底串() -> None:
     这是「安全诊断出口」：调用方不该因为一个写错的端口就拿到异常，
     更不该拿到含明文口令的原文。
     """
-    assert redact_redis_url("redis://:绝密口令@127.0.0.1:99999/0") == "<无法脱敏的连接串>"
-    assert redact_redis_url("redis://:绝密口令@127.0.0.1:notaport/0") == "<无法脱敏的连接串>"
+    assert redact_connection_url("redis://:绝密口令@127.0.0.1:99999/0") == "<无法脱敏的连接串>"
+    assert redact_connection_url("redis://:绝密口令@127.0.0.1:notaport/0") == "<无法脱敏的连接串>"
 
 
 def test_非法端口的脱敏不泄露口令() -> None:
     """兜底路径**不回显原文** —— 原文可能带口令。"""
-    脱敏 = redact_redis_url("redis://:绝密口令@127.0.0.1:99999/0")
+    脱敏 = redact_connection_url("redis://:绝密口令@127.0.0.1:99999/0")
 
     assert "绝密口令" not in 脱敏
 

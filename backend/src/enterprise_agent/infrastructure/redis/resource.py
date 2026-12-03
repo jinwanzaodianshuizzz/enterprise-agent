@@ -26,10 +26,10 @@ import logging
 from redis.asyncio import Redis
 
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.redaction import redact_connection_url
 from enterprise_agent.infrastructure.redis.client import (
     RedactedConnectionPool,
     create_redis_client,
-    redact_redis_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,7 @@ class RedisResource:
         raw = self._settings.redis_url
         if raw is None:
             return None
-        return redact_redis_url(raw.get_secret_value())
+        return redact_connection_url(raw.get_secret_value())
 
     @property
     def configured(self) -> bool:

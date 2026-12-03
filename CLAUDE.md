@@ -322,7 +322,7 @@ enterprise-agent/
 │   │   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
 │   │   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
 │   │   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
-│   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability
+│   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability / redaction
 │   │   └── shared/       enums / exceptions / schemas / utils
 │   └── tests/         unit / integration / e2e / load
 ├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端）

@@ -27,7 +27,11 @@ from pydantic import Field, SecretStr, ValidationError, field_validator, model_v
 from pydantic_core import InitErrorDetails, PydanticCustomError
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from enterprise_agent.infrastructure.redaction import REDACTED_MASK, is_secret_field
+from enterprise_agent.infrastructure.redaction import (
+    REDACTED_MASK,
+    is_secret_field,
+    redact_secret,
+)
 from enterprise_agent.infrastructure.redis.client import parse_redis_url
 
 #: 默认允许的前端来源 —— 开发环境前端地址（Vue dev server）。
@@ -383,7 +387,7 @@ class Settings(BaseSettings):
         for field_name in type(self).model_fields:
             value = getattr(self, field_name, None)
             if is_secret_field(field_name, type(self), SUPPLEMENTARY_SECRET_FIELDS):
-                view[field_name] = REDACTED_MASK if value is not None else None
+                view[field_name] = redact_secret(value)
             elif isinstance(value, list):
                 # 列表**复制一份** —— 视图不该成为改动配置的旁路
                 view[field_name] = list(value)

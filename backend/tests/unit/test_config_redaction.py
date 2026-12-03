@@ -21,9 +21,9 @@ from enterprise_agent.infrastructure.redaction import (
     REDACTED_MASK,
     UNREDACTABLE,
     is_secret_field,
-    redact_url,
+    redact_connection_url,
 )
-from enterprise_agent.infrastructure.redis.client import 敏感连接参数
+from enterprise_agent.infrastructure.redis import client as redis_client
 
 pytestmark = [pytest.mark.unit, pytest.mark.security]
 
@@ -34,7 +34,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.security]
 
 
 def test_连接串口令被掩码() -> None:
-    脱敏 = redact_url("postgresql://tester:超长口令@127.0.0.1:5432/enterprise_agent")
+    脱敏 = redact_connection_url("postgresql://tester:超长口令@127.0.0.1:5432/enterprise_agent")
 
     assert "超长口令" not in 脱敏
     assert REDACTED_MASK in 脱敏
@@ -44,12 +44,12 @@ def test_连接串口令被掩码() -> None:
 
 
 def test_无凭据的连接串保持原样() -> None:
-    assert redact_url("redis://127.0.0.1:16379/0") == "redis://127.0.0.1:16379/0"
+    assert redact_connection_url("redis://127.0.0.1:16379/0") == "redis://127.0.0.1:16379/0"
 
 
 def test_口令中的百分号编码不会残留() -> None:
     """口令被 URL 编码后仍不得以任何形态出现。"""
-    脱敏 = redact_url("redis://:p%40ss%3Aword@127.0.0.1:16379/0")
+    脱敏 = redact_connection_url("redis://:p%40ss%3Aword@127.0.0.1:16379/0")
 
     assert "p%40ss" not in 脱敏
     assert "p@ss" not in 脱敏
@@ -57,7 +57,7 @@ def test_口令中的百分号编码不会残留() -> None:
 
 
 def test_IPv6地址的脱敏保留方括号() -> None:
-    脱敏 = redact_url("redis://:绝密口令@[::1]:16379/0")
+    脱敏 = redact_connection_url("redis://:绝密口令@[::1]:16379/0")
 
     assert "绝密口令" not in 脱敏
     assert "[::1]" in 脱敏
@@ -66,7 +66,7 @@ def test_IPv6地址的脱敏保留方括号() -> None:
 
 def test_用户名同样不外泄() -> None:
     """用户名本身也是凭据 —— 不得出现在可打印形态里。"""
-    脱敏 = redact_url("redis://acluser:绝密口令@127.0.0.1:16379/0")
+    脱敏 = redact_connection_url("redis://acluser:绝密口令@127.0.0.1:16379/0")
 
     assert "acluser" not in 脱敏
     assert "绝密口令" not in 脱敏
@@ -85,15 +85,15 @@ def test_用户名同样不外泄() -> None:
     ],
 )
 def test_非法端口返回兜底串且不泄露口令(非法连接串: str) -> None:
-    脱敏 = redact_url(非法连接串)
+    脱敏 = redact_connection_url(非法连接串)
 
     assert 脱敏 == UNREDACTABLE
     assert "绝密口令" not in 脱敏
 
 
 def test_空串返回空串() -> None:
-    assert redact_url("") == ""
-    assert redact_url("   ") == ""
+    assert redact_connection_url("") == ""
+    assert redact_connection_url("   ") == ""
 
 
 def test_不是连接串的输入不回显原文() -> None:
@@ -101,7 +101,7 @@ def test_不是连接串的输入不回显原文() -> None:
 
     原文完全可能长得像口令（「回显即等于没脱敏」）。
     """
-    脱敏 = redact_url("绝密口令")
+    脱敏 = redact_connection_url("绝密口令")
 
     assert 脱敏 == UNREDACTABLE
     assert "绝密口令" not in 脱敏
@@ -110,7 +110,7 @@ def test_不是连接串的输入不回显原文() -> None:
 def test_脱敏函数永不抛异常() -> None:
     """脱敏出口用于诊断 —— 任何输入都不能让它自己抛出裸异常。"""
     for 候选 in ("", "   ", "://", "redis://", "redis://:@", "not a url at all", "a" * 500):
-        脱敏 = redact_url(候选)
+        脱敏 = redact_connection_url(候选)
         assert isinstance(脱敏, str)
 
 
@@ -158,8 +158,11 @@ def test_凭据型键集合只有一份共享定义() -> None:
     """连接池掩码用的键集合必须与共享定义是**同一个对象**。
 
     两处各列一份 → 将来新增凭据型参数只改了一处 = 一处新的泄露点。
+
+    经 ``__dict__`` 取值而非直接属性访问 —— 连接层**不**把该集合
+    作为自己的公开 API 再导出一次（那等于又开了一个可被另立定义的口子）。
     """
-    assert 敏感连接参数 is CREDENTIAL_KEYS
+    assert redis_client.__dict__["CREDENTIAL_KEYS"] is CREDENTIAL_KEYS
 
 
 # --------------------------------------------------------------------------------------
