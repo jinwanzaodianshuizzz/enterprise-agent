@@ -67,6 +67,33 @@ class RedisConfigurationError(ValueError):
     """
 
 
+class RedactedConnectionPool(ConnectionPool):
+    """连接池 —— ``repr()`` **不泄露口令**。
+
+    **为什么需要它**：redis-py 的 ``ConnectionPool.__repr__`` 直接把
+    ``connection_kwargs`` 拼进字符串，而连接参数里含**明文口令** ——
+    实测 ``repr(pool)`` 输出 ``...password=明文口令...``，
+    ``repr(client)`` 又内嵌 ``repr(pool)``，同样泄露。
+    一次 ``logger.debug("pool=%s", pool)`` 就能把口令写进日志
+    （``CLAUDE.md`` §4 红线 11 / 14）。
+
+    **它不是客户端包装类**：不代理任何 redis-py API，只是把
+    ``__repr__`` 换成脱敏版本 —— 与 ``DatabaseResource.redacted_url()``
+    同构的「安全诊断出口」。
+
+    **口令仍在 ``connection_kwargs`` 里**（AUTH 需要它）—— 本类只保证
+    **可打印形态**不含明文，不改变连接行为。
+    """
+
+    def __repr__(self) -> str:
+        """返回**不含明文口令**的表示。"""
+        pieces = ", ".join(
+            f"{key}={'***' if key == 'password' and value else value!r}"
+            for key, value in self.connection_kwargs.items()
+        )
+        return f"<{self.__class__.__module__}.{self.__class__.__name__}({pieces})>"
+
+
 @dataclass(frozen=True)
 class RedisEndpoint:
     """从 ``EA_REDIS_URL`` 拆出的连接端点。
@@ -164,11 +191,16 @@ def _parse_db_index(path: str) -> int:
     return index
 
 
-def create_connection_pool(endpoint: RedisEndpoint, settings: Settings) -> ConnectionPool:
+def create_connection_pool(
+    endpoint: RedisEndpoint, settings: Settings
+) -> RedactedConnectionPool:
     """按端点与连接参数创建**惰性**连接池。
 
     **不会建立任何 TCP 连接** —— 真正的连接在第一次执行命令时才发生
     （Spec D3）。
+
+    返回 :class:`RedactedConnectionPool`（脱敏 repr 的子类）——
+    见该类 docstring 的理由。
 
     :param endpoint: 连接端点。
     :param settings: 进程配置（连接池大小与超时参数）。
@@ -190,10 +222,10 @@ def create_connection_pool(endpoint: RedisEndpoint, settings: Settings) -> Conne
         # TLS 走 redis-py 的 SSLConnection —— ``ssl=True`` 不是连接类的合法参数。
         # 客户端证书 / CA 参数属未决项（见工单索引「拆分阶段的未决项」第 1 条）。
         connection_kwargs["connection_class"] = SSLConnection
-    return ConnectionPool(**connection_kwargs)
+    return RedactedConnectionPool(**connection_kwargs)
 
 
-def create_redis_client(settings: Settings) -> tuple[ConnectionPool, Redis]:
+def create_redis_client(settings: Settings) -> tuple[RedactedConnectionPool, Redis]:
     """创建连接池与异步客户端。
 
     **不会建立任何 TCP 连接**（惰性连接，Spec D3）。返回值是
@@ -247,6 +279,7 @@ __all__ = [
     "ALLOWED_REDIS_SCHEMES",
     "DEFAULT_REDIS_PORT",
     "MAX_REDIS_DB_INDEX",
+    "RedactedConnectionPool",
     "Redis",
     "RedisConfigurationError",
     "RedisEndpoint",

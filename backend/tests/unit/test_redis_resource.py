@@ -80,12 +80,16 @@ async def test_释放幂等() -> None:
 
 @pytest.mark.asyncio
 async def test_释放后客户端不可用() -> None:
-    """释放后取客户端抛错 —— 资源状态与实际对象一致。"""
+    """释放后取客户端抛错 —— 资源状态与实际对象一致。
+
+    错误文案说的是**实际状态**：「已释放」而不是「未配置」——
+    把「资源被停掉」误判成「没配 Redis」会让排障走错方向。
+    """
     资源 = RedisResource(Settings(redis_url="redis://:s3cr3t@127.0.0.1:16379/0"))
     await 资源.start()
     await 资源.stop()
 
-    with pytest.raises(RuntimeError, match="未配置 EA_REDIS_URL"):
+    with pytest.raises(RuntimeError, match="已释放"):
         _ = 资源.client
 
 

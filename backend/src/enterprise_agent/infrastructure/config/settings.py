@@ -58,13 +58,14 @@ def sanitize_validation_error(exc: ValidationError) -> ValidationError:
     记录的恰恰是这两个形态。实测：连接串校验失败时，
     ``exc.errors()[0]["input"]`` 是完整的 ``redis://:明文口令@host/db``。
 
-    **改写方式**：用 ``ValidationError.from_exception_data`` 重建一份错误，
-    只保留 ``type`` / ``loc`` / ``msg``，机密字段的 ``input`` 换成
-    :data:`REDACTED_INPUT`；其余字段的 ``input`` 原样保留
-    （例如 ``redis_max_connections`` 的越界值仍是有效的诊断信息）。
+    **改写方式**：用 ``ValidationError.from_exception_data`` 重建一份错误。
 
-    字段级错误（``loc`` 指向机密字段）与模型级错误（``loc`` 为空，
-    ``input`` 是整份输入字典）都按机密处理。
+    * **机密字段**（``loc`` 指向 :data:`SECRET_FIELDS`）与**模型级错误**
+      （``loc`` 为空，``input`` 是整份输入字典）：``input`` 换成
+      :data:`REDACTED_INPUT`，``ctx`` 一并丢弃（``ctx`` 里可能夹带原始值）。
+    * **其余字段**：``type`` / ``loc`` / ``msg`` / ``ctx`` / ``url``
+      **原样保留** —— 例如 ``greater_than_equal`` 的阈值 ``ctx``
+      （``{"ge": 1}``）是有效的诊断信息，不该因为脱敏而丢失。
 
     :param exc: 原始校验错误。
     :return: 输入值已脱敏的等价错误。
@@ -73,13 +74,23 @@ def sanitize_validation_error(exc: ValidationError) -> ValidationError:
     for err in exc.errors():
         loc = tuple(err.get("loc", ()))
         is_secret = not loc or loc[0] in SECRET_FIELDS
-        details.append(
-            InitErrorDetails(
-                type=PydanticCustomError(err["type"], err["msg"]),
-                loc=loc,
-                input=REDACTED_INPUT if is_secret else err.get("input"),
+        if is_secret:
+            details.append(
+                InitErrorDetails(
+                    type=PydanticCustomError(err["type"], err["msg"]),
+                    loc=loc,
+                    input=REDACTED_INPUT,
+                )
             )
-        )
+        else:
+            details.append(
+                InitErrorDetails(
+                    type=err["type"],
+                    loc=loc,
+                    input=err.get("input"),
+                    ctx=err.get("ctx") or {},
+                )
+            )
     return ValidationError.from_exception_data(exc.title, details)
 
 

@@ -172,3 +172,17 @@ def test_非机密字段的输入值不被脱敏() -> None:
     assert len(错误列表) == 1
     assert 错误列表[0]["loc"] == ("redis_max_connections",)
     assert 错误列表[0]["input"] == 0
+
+
+def test_脱敏不丢失非机密字段的上下文() -> None:
+    """非机密字段的 ``ctx``（阈值等）**不因脱敏而丢失**。
+
+    重建错误时若把全部错误都压成自定义错误类型，``ctx`` 会一起消失 ——
+    那会让「输入应 ≥ 1」这类阈值信息不可查，诊断价值受损。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(redis_max_connections=0)
+
+    错误 = 异常.value.errors()[0]
+    assert 错误["type"] == "greater_than_equal"
+    assert 错误.get("ctx") == {"ge": 1}

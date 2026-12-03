@@ -92,7 +92,7 @@ Phase 0.5C-01 之后，本工程对 PostgreSQL 已有完整通路（异步引擎
 * **URL 解析**用 `urllib.parse.urlsplit` + `unquote` 拆出 host / port / db / password（口令做百分号解码）；**不使用 `Redis.from_url()`** —— 显式拆解后由我们自己组装连接参数，理由有二：
   1. 口令不出现在任何以连接串形式流转的对象里（`from_url` 会把整条 URL 存进连接池的 kwargs）；
   2. scheme / 端口 / db 的合法性校验可以在**配置层**一次性做完，与 D2 的校验口径一致。
-* **连接池**：`redis.asyncio.ConnectionPool`，参数为 `host` / `port` / `password` / `db` / `max_connections` / `socket_connect_timeout` / `socket_timeout` / `health_check_interval` / `decode_responses=True` / `ssl`（仅 `rediss://` 时为真）。
+* **连接池**：`redis.asyncio.ConnectionPool`，参数为 `host` / `port` / `password` / `db` / `max_connections` / `socket_connect_timeout` / `socket_timeout` / `health_check_interval` / `decode_responses=True` / `ssl`（仅 `rediss://` 时为真）。**实现用 `RedactedConnectionPool` 子类**（只覆写 `__repr__`，口令以 `***` 占位）—— 理由见 D5 的「诊断出口」条目。
 * **`decode_responses=True` 显式声明**（不依赖版本默认值）：返回 `str` 而非 `bytes`，与 FastAPI JSON 响应与前端直接消费一致。**已知取舍**：后续若要存二进制值需显式 `encode` —— 该约束在模块 docstring 中写明。
 * **惰性连接**：创建池与客户端**不建立 TCP 连接**，第一次执行命令时才连接（与 ADR-0022 D3 对数据库的裁决同构：基础设施故障不被放大成接入层故障）。
 * **不建 `RedisClient` 抽象**：本阶段不出现任何自定义客户端包装类。
@@ -114,6 +114,7 @@ Phase 0.5C-01 之后，本工程对 PostgreSQL 已有完整通路（异步引擎
 * `RedisResource.ping()` → 一次 `PING`，返回布尔；
 * `RedisResource.configured` → 是否已启用。
 * **明确不封装**：Key-Value 读写助手、序列化策略、缓存装饰器、key 前缀管理器（业务前缀）、Lua 脚本封装、重试与熔断。redis-py 的客户端 API 本身就是接口 —— **这一层一旦建立就会长期存在，代价远高于收益**。
+* **诊断出口（非业务能力）**：`RedisResource.redacted_url()` → **脱敏**后的连接串（口令以 `***` 代替）。它不属于上面的最小集，只用于「日志里要说明连的是哪个 Redis」这一诊断场景 —— redis-py 的 `Redis.__repr__` 内嵌连接池的 `repr()`，而原生 `ConnectionPool.__repr__` **明文打印口令**（实测输出 `password=明文口令`），因此本工程改用 `RedactedConnectionPool`（只覆写 `__repr__`，不代理任何 API），并额外提供 `redacted_url()` 作为显式出口（与 `DatabaseResource.redacted_url()` 同构）。
 
 ### D6 —— 目录结构与依赖声明
 
@@ -277,12 +278,13 @@ backend/src/enterprise_agent/infrastructure/redis/
 | `uv run ruff check .` | 通过 |
 | `uv run mypy` | 通过（128 个源文件无告警） |
 
-**代码审查后的修补轮**（Standards 轴发现的凭据外泄与释放顺序问题）：
+**代码审查后的修补轮**（Standards 轴发现的凭据外泄与释放顺序问题，
+以及 Spec 轴发现的用例覆盖与 repr 泄露问题）：
 
 | 命令 | 结果 |
 |---|---|
-| `uv run pytest tests/unit -q` | **504 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
-| `uv run pytest tests/integration/redis -q` | **14 passed**（对**真实** Redis 测试实例）—— 只跑与本次修补直接相关的 Redis 集成段 |
+| `uv run pytest tests/unit -q` | **507 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
+| `uv run pytest tests/integration/redis -q` | **17 passed**（对**真实** Redis 测试实例）—— 只跑与本次修补直接相关的 Redis 集成段 |
 | `uv run ruff check .` | 通过 |
 | `uv run mypy` | 通过（128 个源文件无告警） |
 
@@ -297,9 +299,12 @@ Redis 用例会**直接失败**（不跳过），并给出可操作的启动命�
 
 见工单索引页「裁决留痕」：业务层经基础设施层引用客户端类型（#33 × #35 的
 工单冲突）、`hide_input_in_errors` 关闭口令回显（并追加 `sanitize_validation_error`
-处理 `errors()` / `json()` 形态）、redis-py 客户端 repr 含明文口令的脱敏出口、
-`stop()` 的 `try/finally` 释放顺序、`rediss://` 的
-`connection_class=SSLConnection` 表达、ACL 用户名形态明确拒绝，
+处理 `errors()` / `json()` 形态）、redis-py 客户端 / 连接池 repr 含明文口令的
+脱敏出口（`RedactedConnectionPool` + `redacted_url()`）、`stop()` 的 `try/finally`
+释放顺序、故障场景补齐超时用例与探针文本脱敏断言、错误口令用例改为按 URL
+结构替换、失败留痕补 `pytest_sessionfinish` 汇总、客户端不可用文案区分
+「未配置」与「已释放」、`rediss://` 的 `connection_class=SSLConnection` 表达、
+ACL 用户名形态明确拒绝，
 以及两项**接受为既定取舍**的判断（URL 双次解析、依赖注入的 `RuntimeError` 口径）。
 
 ### 未做 / 未跑

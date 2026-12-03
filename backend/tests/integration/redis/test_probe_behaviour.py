@@ -75,3 +75,21 @@ async def test_redis不可用时readiness判定不变() -> None:
     检查项 = [项["name"] for 项 in 载荷["checks"]]
     assert "redis" not in 检查项
     assert 检查项 == ["configuration"]
+
+
+@pytest.mark.asyncio
+async def test_探针响应文本不含口令() -> None:
+    """探针响应**文本**里**不出现口令**（Issue #34 验收标准）。
+
+    以带口令的 Redis 配置启动 —— 探针响应里既不该有 Redis 相关信息，
+    更不该有口令（响应体会被前端与日志消费）。
+    """
+    应用配置 = settings.build_app_settings(redis_url=不可用连接串)
+    app = create_app(应用配置)
+
+    async with LifespanManager(app), asgi_client(app) as 客户端:
+        存活响应 = await 客户端.get("/health/live")
+        就绪响应 = await 客户端.get("/health/ready")
+
+    for 响应 in (存活响应, 就绪响应):
+        assert "某口令" not in 响应.text

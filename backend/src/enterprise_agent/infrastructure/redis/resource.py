@@ -21,10 +21,14 @@
 
 from __future__ import annotations
 
-from redis.asyncio import ConnectionPool, Redis
+from redis.asyncio import Redis
 
 from enterprise_agent.infrastructure.config.settings import Settings
-from enterprise_agent.infrastructure.redis.client import create_redis_client, redact_redis_url
+from enterprise_agent.infrastructure.redis.client import (
+    RedactedConnectionPool,
+    create_redis_client,
+    redact_redis_url,
+)
 
 
 class RedisResource:
@@ -36,10 +40,10 @@ class RedisResource:
     * ``stop()`` —— 先 ``client.aclose()`` 再 ``pool.disconnect()``。
       必须幂等。
 
-    **不要把客户端对象写进日志**：redis-py 的 ``Redis`` / ``ConnectionPool``
-    的 ``repr()`` **含明文口令**（连接参数直接进 repr）。本资源自身不定义
-    ``__repr__``，因此默认表示是安全的；需要诊断信息时用
-    ``ping()`` 与 :attr:`configured`，不要 ``repr(client)``。
+    **不要把客户端对象写进日志**：redis-py 的 ``Redis.__repr__`` 内嵌
+    连接池的 ``repr()``。本工程用的连接池是 :class:`RedactedConnectionPool`
+    —— 口令以 ``***`` 占位，不泄露明文；即便如此，仍建议用
+    :meth:`redacted_url` 与 :attr:`configured` 取诊断信息。
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -48,8 +52,10 @@ class RedisResource:
         :param settings: 进程配置。
         """
         self._settings = settings
-        self._pool: ConnectionPool | None = None
+        self._pool: RedactedConnectionPool | None = None
         self._client: Redis | None = None
+        #: 是否曾经成功建立过客户端 —— 区分「未配置」与「已释放」。
+        self._started = False
 
     async def start(self) -> None:
         """建立连接池与客户端。
@@ -64,6 +70,7 @@ class RedisResource:
         pool, client = create_redis_client(self._settings)
         self._pool = pool
         self._client = client
+        self._started = True
 
     async def stop(self) -> None:
         """释放连接池与客户端。
@@ -116,8 +123,18 @@ class RedisResource:
         未启用时抛错 —— 调用方应先看 :attr:`configured`。
         """
         if self._client is None:
-            raise RuntimeError("Redis 客户端不可用：未配置 EA_REDIS_URL")
+            raise RuntimeError(self._unavailable_reason())
         return self._client
+
+    def _unavailable_reason(self) -> str:
+        """返回客户端不可用的**准确原因**。
+
+        「未配置」与「已释放」是**不同的状态** —— 错误文案必须说清是哪一种，
+        否则排障时会把「资源被停掉」误判成「没配 Redis」。
+        """
+        if self._started:
+            return "Redis 客户端不可用：资源已释放（stop() 已调用）"
+        return "Redis 客户端不可用：未配置 EA_REDIS_URL"
 
     async def ping(self) -> bool:
         """一次 ``PING``，返回是否成功。

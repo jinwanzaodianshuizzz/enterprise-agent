@@ -36,6 +36,13 @@ KEY_PREFIX = "ea_test:"
 #: 失败用例集合（由 ``pytest_runtest_makereport`` 填充）。
 FAILED_TESTS: set[str] = set()
 
+#: 因失败而被保留下来、未自动删除的 key 前缀。
+#:
+#: 单独记一份，是为了让 ``pytest_sessionfinish`` 在会话结束时统一汇总 ——
+#: 只靠夹具里的 ``print()``，输出会被 pytest 捕获，只在失败报告里可见；
+#: 走 terminal reporter 才能保证**一定**被看到（与数据库夹具同构）。
+RETAINED_PREFIXES: list[str] = []
+
 
 # --------------------------------------------------------------------------------------
 # 失败现场保留
@@ -54,6 +61,33 @@ def pytest_runtest_makereport(item, call):  # type: ignore[no-untyped-def]
     if report.when in ("setup", "call") and report.failed:
         FAILED_TESTS.add(item.nodeid)
     return report
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:  # type: ignore[no-untyped-def]
+    """会话结束时汇总被保留的 key 前缀与清理方式。
+
+    **为什么要有这一步**：夹具里的 ``print()`` 输出会被 pytest 捕获，
+    只在失败报告里可见；而 **setup 阶段失败**时，``redis_prefixes`` 夹具的
+    ``finally`` 根本不会执行（它依赖的 ``redis_client`` 已先失败），
+    现场清单无处可查。走 terminal reporter 保证**一定**被看到
+    （与数据库夹具同构）。
+    """
+    if not RETAINED_PREFIXES:
+        return
+    reporter = session.config.pluginmanager.getplugin("terminalreporter")
+    message = [
+        "以下 Redis key 前缀因存在失败用例被保留（未自动删除），可手动查看或清理：",
+    ]
+    for 前缀 in RETAINED_PREFIXES:
+        message.append(f"  - {前缀}")
+        message.append(
+            "      docker compose -f deploy/compose/compose.test.yaml exec -T redis-test "
+            f"redis-cli --scan --pattern '{前缀}*' | xargs -r redis-cli DEL"
+        )
+    if reporter is not None:
+        reporter.write_sep("=", "保留的测试现场")
+        for line in message:
+            reporter.write_line(line)
 
 
 # --------------------------------------------------------------------------------------
@@ -151,6 +185,10 @@ def _打印保留现场(前缀集合: list[str]) -> None:
 
     失败现场是排查缺陷的唯一证据 —— 绝不自动删除（测试规范 §11.2）。
     清理命令里不出现口令：``redis-cli`` 在容器内已带 ``REDISCLI_AUTH``。
+
+    同时登记到 :data:`RETAINED_PREFIXES` —— 由 ``pytest_sessionfinish``
+    在会话结束时汇总输出（夹具里的 ``print()`` 会被 pytest 捕获，
+    不保证被看到）。
     """
     for 前缀 in 前缀集合:
         print(f"保留的 Redis key 前缀: {前缀}")
@@ -159,6 +197,7 @@ def _打印保留现场(前缀集合: list[str]) -> None:
             "docker compose -f deploy/compose/compose.test.yaml exec -T redis-test "
             f"redis-cli --scan --pattern '{前缀}*' | xargs -r redis-cli DEL"
         )
+        RETAINED_PREFIXES.append(前缀)
 
 
 @pytest.fixture

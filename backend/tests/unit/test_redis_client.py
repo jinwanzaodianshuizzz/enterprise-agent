@@ -155,6 +155,33 @@ def test_无口令连接串的脱敏() -> None:
     assert 脱敏 == "redis://127.0.0.1:16379/0"
 
 
+def test_连接池repr不含口令() -> None:
+    """连接池的 ``repr()`` **不含明文口令**。
+
+    redis-py 原生的 ``ConnectionPool.__repr__`` 直接把 ``connection_kwargs``
+    拼进字符串 —— 实测输出含 ``password=明文口令``；
+    ``Redis.__repr__`` 又内嵌池的 repr，同样泄露。
+    """
+    配置 = Settings(redis_url="redis://:绝密口令@127.0.0.1:16379/0")
+
+    连接池, 客户端 = create_redis_client(配置)
+
+    assert "绝密口令" not in repr(连接池)
+    assert "***" in repr(连接池)
+    assert "绝密口令" not in repr(客户端)
+
+
+def test_连接池repr保留非机密参数() -> None:
+    """脱敏只动口令 —— 主机 / 端口 / 库号等诊断信息仍在。"""
+    配置 = Settings(redis_url="redis://:绝密口令@127.0.0.1:16379/2")
+
+    连接池, _ = create_redis_client(配置)
+
+    表示 = repr(连接池)
+    assert "127.0.0.1" in 表示
+    assert "16379" in 表示
+
+
 # --------------------------------------------------------------------------------------
 # 连接池与客户端
 # --------------------------------------------------------------------------------------
