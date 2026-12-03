@@ -471,6 +471,29 @@ uv run mypy            → Success: no issues found in 135 source files
 **未跑**：全量单元 / 全量集成 / 评测集 —— 本阶段不触碰数据库、Redis、
 RabbitMQ 路径，无回归面（沿用规格「必跑测试集」的判断）。
 
+**阶段收尾复核**（全部 7 张票实现完成后执行的一次性回归）：
+
+```text
+uv run pytest tests/unit -q          → 591 passed, 4 skipped
+uv run pytest tests/integration/api -q → 28 passed
+uv run ruff check .                   → All checks passed!
+uv run mypy                           → Success: no issues found in 135 source files
+```
+
+4 个 skip 是 `tests/unit/test_orm_models.py` 里 Phase 0.5C-01 遗留的
+「CHECK 约束无 IN 形式」跳过，与本阶段无关。
+
+**仍未跑**：全量集成（`tests/integration/`，含 database / redis 子目录）——
+需要外部 PostgreSQL / Redis 测试实例，本阶段不触碰这两条路径，无回归面；
+**评测集**不存在。
+
+复核结论：本阶段代码与文档一致；本阶段改动的 14 个文件全部在 D17 的最小
+改动清单范围内（`shared/request_context.py`、`shared/exceptions/`、
+`infrastructure/logging/`、`application/api/middleware.py`、
+`application/api/errors.py` 及对应测试），`application/api/app.py`、
+`application/api/deps.py`、`pyproject.toml`、`uv.lock`、SQL 脚本**均未改动**
+（A11 / A12 成立）。
+
 ---
 
 ## 四、规格 → Ticket 覆盖对照

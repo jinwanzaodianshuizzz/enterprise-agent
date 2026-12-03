@@ -499,8 +499,11 @@ pytest tests/integration/api/                     # 既有 + 新增：HTTP 行�
   **不经过** uvicorn 的 `run_asgi`，因此该条只能由
   `tests/unit/test_request_context.py` 的过滤器用例直接判定（单元层）；
   端到端只覆盖「应用层只记一条」。两层证据不可互相替代。
-- **未跑**：全量单元 / 全量集成 / 评测集（本阶段不触碰数据库、Redis、
-  RabbitMQ 路径，无回归面）。
+- **未跑**：全量集成（`tests/integration/`，含 database / redis 子目录）——
+  需要外部 PostgreSQL / Redis 测试实例，本阶段不触碰这两条路径，无回归面；
+  **评测集**不存在。
+  （阶段收尾复核时**全量单元已跑**：591 passed / 4 skipped，skip 为
+  Phase 0.5C-01 遗留的 CHECK 约束跳过，与本阶段无关。）
 
 ---
 
