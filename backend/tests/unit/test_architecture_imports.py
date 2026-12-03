@@ -31,6 +31,14 @@
 **``TYPE_CHECKING`` 块中的 import 同样计入**：那只是把违规推迟到类型检查期，
 运行时一样会被执行。
 
+**第六条规则（``shared/`` 不得越层依赖）**：``shared/`` 是分层图上**最底层**的
+通用基础类型层 —— 它不得 import ``application`` / ``runtime`` / ``harness`` /
+``infrastructure`` 中的任何一层（规格 D7）。本阶段的请求上下文载体
+（``shared/request_context.py``）与异常日志标记原语
+（``shared/exceptions/logging_markers.py``）都是「被接入层写、被基础设施层读」
+的跨层件，**靠 ``shared/`` 位于所有层之下才成立** —— 一旦反向依赖，
+基础设施层就会经由 ``shared/`` 反向依赖接入层。
+
 本模块只做判定，不修改源码。
 """
 
@@ -66,6 +74,13 @@ Redis归属路径段 = ("infrastructure", "redis")
 #: 基础设施层**不得**反向依赖的业务层包名。
 业务层包名 = frozenset({"application", "runtime", "harness"})
 
+#: ``shared/`` **不得**依赖的上层包名（规则六）。
+#:
+#: ``shared/`` 是分层图上**最底层**的通用基础类型层（规格 D7）——
+#: 任何对具体层的依赖都是**越层**（向上）。``application`` / ``infrastructure``
+#: 是规格点名的两个反例；``runtime`` / ``harness`` 同理。
+上层包名 = frozenset({"application", "runtime", "harness", "infrastructure"})
+
 #: 源码根目录（业务包 / 基础设施层）。
 源码根 = Path(__file__).resolve().parents[2] / "src" / "enterprise_agent"
 
@@ -88,6 +103,9 @@ class 导入记录:
     模块: str
     行号: int
     类型检查期: bool
+    #: 相对导入的层级数（``from .x`` 为 1、``from ..x`` 为 2……）；
+    #: **绝对导入为 0**。用于把相对导入解析回它真正指向的包。
+    相对层级: int = 0
 
 
 @dataclass(frozen=True)
@@ -156,6 +174,7 @@ def _遍历导入(
                     模块=模块,
                     行号=节点.lineno,
                     类型检查期=类型检查期,
+                    相对层级=节点.level,
                 )
             )
         return
@@ -289,6 +308,68 @@ def 规则二_基础设施不得反向依赖业务层(路径: Path, 源码: str)
                     说明=f"infrastructure 不得 import {记录.模块}",
                 )
             )
+    return 违规
+
+
+def _导入目标一级包(路径: Path, 记录: 导入记录) -> str | None:
+    """解析一条 import 的目标落在 ``enterprise_agent`` 之下的**哪一级包**。
+
+    返回一级包名（如 ``application``）；目标不在 ``enterprise_agent`` 包内
+    （标准库 / 第三方）或无法解析时返回 ``None``。
+
+    **相对导入也要解析**：``from ...application.api import x`` 指向的是
+    接入层，但模块路径字符串里只有点号 —— 不解析就会漏判。
+    """
+    if 记录.相对层级 == 0:
+        段 = 记录.模块.split(".")
+        if len(段) < 2 or 段[0] != "enterprise_agent":
+            return None
+        return 段[1]
+
+    # 相对导入：以「文件所在包」为起点按层级上跳。
+    所在包 = 归属路径段(路径)  # 例如 ("shared", "exceptions")
+    上跳 = 记录.相对层级 - 1
+    基准 = 所在包[: len(所在包) - 上跳] if 上跳 < len(所在包) else ()
+    目标段 = tuple(段 for 段 in 记录.模块.split(".") if 段)
+    if not 目标段:
+        return None
+    全段 = 基准 + 目标段
+    if 全段 and 全段[0] == "enterprise_agent":
+        全段 = 全段[1:]
+    return 全段[0] if 全段 else None
+
+
+def 规则六_shared不得越层依赖(路径: Path, 源码: str) -> list[违规记录]:
+    """``shared/`` 不得 import 任何**上层**包（规格 D7）。
+
+    **为什么需要这条规则**：``shared/`` 是**最底层**的通用基础类型层。
+    本阶段的两个跨层件 —— ``shared/request_context.py``（被接入层写、
+    被基础设施层读）与 ``shared/exceptions/logging_markers.py``（异常
+    「已记录」标记）—— 正是靠 ``shared/`` 位于所有层**之下**才成立的。
+    一旦 ``shared/`` import ``application/``，基础设施层就会经由 ``shared/``
+    反向依赖接入层，依赖方向被反转。
+
+    **判定口径**：目标落在 ``enterprise_agent`` 之下的
+    :data:`上层包名` 即违规；``shared/`` 内部互引、标准库与第三方**不违规**。
+    相对导入按其**真实目标**判定。
+    """
+    if 所属包(路径) != "shared":
+        return []
+    违规: list[违规记录] = []
+    for 记录 in 收集导入(源码):
+        目标 = _导入目标一级包(路径, 记录)
+        if 目标 is None or 目标 not in 上层包名:
+            continue
+        违规.append(
+            违规记录(
+                规则="shared 越层依赖",
+                位置=f"{路径}:{记录.行号}",
+                说明=(
+                    f"shared/ 是最底层，不得依赖上层包 {目标}"
+                    f"（此处 import {记录.模块}）—— 跨层通用件必须留在 shared/"
+                ),
+            )
+        )
     return 违规
 
 
@@ -450,6 +531,7 @@ def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违
         违规.extend(规则三_禁止create_all与drop_all(源码, str(路径)))
         违规.extend(规则四_动态导入必须显式登记(路径, 源码, 白名单))
         违规.extend(规则五_Redis归属唯一(路径, 源码))
+        违规.extend(规则六_shared不得越层依赖(路径, 源码))
     return 违规
 
 
@@ -593,7 +675,7 @@ def test_规则五_业务包经基础设施层引用Redis类型不违规(tmp_pat
     的模块路径顶层是 ``enterprise_agent`` —— 业务包没有直接依赖 Redis SDK。
     """
     路径 = _写临时文件(
-        tmp_path / "enterprise_agent" / "application" / "ok.py",
+        tmp_path / "enterprise_agent" / "application",
         "ok.py",
         "from enterprise_agent.infrastructure.redis.client import Redis\n",
     )
@@ -609,7 +691,7 @@ def test_规则五_shared包import_redis被检出(tmp_path: Path) -> None:
     :class:`RedactedConnectionPool` 的 ``repr`` 脱敏 —— 明文口令进日志。
     """
     路径 = _写临时文件(
-        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        tmp_path / "enterprise_agent" / "shared",
         "bad.py",
         "import redis.asyncio\n",
     )
@@ -653,7 +735,7 @@ def test_规则五_其它基础设施子包import_redis被检出(tmp_path: Path)
 def test_规则五_TYPE_CHECKING中的redis导入同样计入(tmp_path: Path) -> None:
     """反例：``if TYPE_CHECKING:`` 里的 redis import **同样**算违规。"""
     路径 = _写临时文件(
-        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        tmp_path / "enterprise_agent" / "shared",
         "bad.py",
         "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import redis\n",
     )
@@ -664,7 +746,7 @@ def test_规则五_TYPE_CHECKING中的redis导入同样计入(tmp_path: Path) ->
 def test_规则五_提到redis的注释不误伤(tmp_path: Path) -> None:
     """正例：注释 / docstring 里提到 ``redis`` **不**算 import。"""
     路径 = _写临时文件(
-        tmp_path / "enterprise_agent" / "shared" / "ok.py",
+        tmp_path / "enterprise_agent" / "shared",
         "ok.py",
         '"""本模块不直接使用 redis —— 走基础设施层。"""\n\n# 曾经用过 redis，后来移除\n',
     )
@@ -758,7 +840,7 @@ def test_规则二_基础设施import_shared不违规(tmp_path: Path) -> None:
 def test_规则二_业务包import业务层不违规(tmp_path: Path) -> None:
     """正例：业务层之间的依赖方向由 §3 规定，**不在本守卫范围**。"""
     路径 = _写临时文件(
-        tmp_path / "enterprise_agent" / "application" / "ok.py",
+        tmp_path / "enterprise_agent" / "application",
         "ok.py",
         "from enterprise_agent.runtime.ports import SomePort\n",
     )
@@ -972,6 +1054,163 @@ def test_扫描目录能检出注入的违规(tmp_path: Path) -> None:
     规则集 = {项.规则 for 项 in 违规}
     assert "业务包驱动直连" in 规则集
     assert "禁止 create_all / drop_all" in 规则集
+
+
+# --------------------------------------------------------------------------------------
+# 规则六：shared/ 不得越层依赖（Phase 0.5E-01 · EA-05E01-T05 · Issue #43）
+# --------------------------------------------------------------------------------------
+
+
+def test_规则六_shared_import接入层被检出(tmp_path: Path) -> None:
+    """反例：``shared/`` import ``application/``（接入层）→ 检出。
+
+    **为什么必须守卫**：``shared/`` 是**最底层**的通用基础类型层。
+    本阶段的请求上下文载体（``shared/request_context.py``）与异常日志标记
+    原语（``shared/exceptions/logging_markers.py``）都是「被接入层写、
+    被基础设施层读」的跨层件 —— 一旦 ``shared/`` 反过来 import
+    ``application/``，基础设施层就会经由 ``shared/`` 反向依赖接入层，
+    依赖方向被反转（规格 D7）。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared",
+        "bad.py",
+        "from enterprise_agent.application.api.deps import get_settings\n",
+    )
+
+    违规 = 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "shared import application 未被检出"
+    assert 违规[0].规则 == "shared 越层依赖"
+    assert "application" in 违规[0].说明
+    assert "bad.py" in 违规[0].位置
+
+
+def test_规则六_shared_import基础设施层被检出(tmp_path: Path) -> None:
+    """反例：``shared/`` import ``infrastructure/`` → 检出。
+
+    反向依赖成立与否与「谁读谁」无关：``shared/`` 位于基础设施层**之下**，
+    向下依赖任何具体层都是越层。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared",
+        "bad.py",
+        "from enterprise_agent.infrastructure.config.settings import Settings\n",
+    )
+
+    违规 = 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "shared import infrastructure 未被检出"
+
+
+def test_规则六_shared_import业务层同样被检出(tmp_path: Path) -> None:
+    """反例：``shared/`` import ``runtime/`` / ``harness/`` → 检出。
+
+    ``shared/`` 在分层图上低于全部业务层 —— 依赖它们同样是越层。
+    """
+    for 上层 in ("runtime", "harness"):
+        路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / "shared" / "bad.py",
+            "bad.py",
+            f"from enterprise_agent.{上层}.ports import SomePort\n",
+        )
+        违规 = 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8"))
+        assert 违规, f"shared import {上层} 未被检出"
+
+
+def test_规则六_shared的相对导入同样被检出(tmp_path: Path) -> None:
+    """反例：``shared/`` 内的**相对**导入指向接入层 → 检出。
+
+    相对导入必须一并判定 —— 只认绝对导入的守卫能被 ``from ...application``
+    一行绕过。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "exceptions",
+        "bad.py",
+        "from ...application.api.deps import get_settings\n",
+    )
+
+    违规 = 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "shared 的相对导入未被检出"
+
+
+def test_规则六_shared导入自身与标准库不违规(tmp_path: Path) -> None:
+    """正例：``shared/`` import 标准库 / ``shared.utils`` / ``shared.enums``
+    **不违规**。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared",
+        "ok.py",
+        "import contextvars\n"
+        "from dataclasses import dataclass\n"
+        "from enterprise_agent.shared.enums import ErrorCategory\n"
+        "from enterprise_agent.shared.utils.ids import new_uuid7\n",
+    )
+
+    assert 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则六_shared的相对导入指向自身不违规(tmp_path: Path) -> None:
+    """正例：``shared/`` 内的相对导入指向 ``shared/`` 自身 → 不违规。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "exceptions",
+        "ok.py",
+        "from ..enums import ErrorCategory\nfrom .logging_markers import mark_exception_logged\n",
+    )
+
+    assert 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则六_基础设施读取shared不违规(tmp_path: Path) -> None:
+    """正例：``infrastructure/logging/`` 读 ``shared/request_context.py``
+    **不违规** —— 基础设施 → shared 是**合法的下行依赖**（规格 D7）。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "logging",
+        "ok.py",
+        "from enterprise_agent.shared.request_context import current_request_id\n",
+    )
+
+    assert 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则六_非shared文件不参与本规则(tmp_path: Path) -> None:
+    """正例：本规则只管 ``shared/`` —— 其它层的依赖方向由其它规则判定。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "application",
+        "ok.py",
+        "from enterprise_agent.infrastructure.config.settings import Settings\n",
+    )
+
+    assert 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则六_真实源码树无越层依赖() -> None:
+    """真实源码树里的 ``shared/`` **不得**越层依赖（回归哨兵）。"""
+    违规 = [
+        项
+        for 路径 in sorted(源码根.rglob("*.py"))
+        if 所属包(路径) == "shared"
+        for 项 in 规则六_shared不得越层依赖(路径, 路径.read_text(encoding="utf-8"))
+    ]
+
+    assert 违规 == [], "shared 越层依赖:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+def test_规则六_扫描目录能检出注入的shared越层依赖(tmp_path: Path) -> None:
+    """**扫描函数本身**的有效性：注入 ``shared/`` 越层依赖后必须被扫出来。
+
+    没有这一条，「真实源码树无越层依赖」可能只是**扫描器没生效**的空断言。
+    """
+    _写临时文件(
+        tmp_path / "enterprise_agent" / "shared",
+        "bad.py",
+        "from enterprise_agent.application.api.deps import get_settings\n",
+    )
+
+    违规 = 扫描目录(tmp_path, {})
+
+    assert "shared 越层依赖" in {项.规则 for 项 in 违规}
 
 
 def test_白名单登记项与真实源码一致() -> None:
