@@ -19,6 +19,7 @@ from enterprise_agent.infrastructure.redis.client import (
     RedisConfigurationError,
     create_redis_client,
     parse_redis_url,
+    redact_redis_url,
 )
 
 pytestmark = pytest.mark.unit
@@ -115,6 +116,43 @@ def test_异常信息不含口令() -> None:
         parse_redis_url("redis://:绝密口令@127.0.0.1:6379/99")
 
     assert "绝密口令" not in str(异常.value)
+
+
+def test_端点repr不含口令() -> None:
+    """端点对象的 ``repr()`` **不含明文口令**。
+
+    端点对象会被写进日志与异常上下文 —— ``repr`` 带口令即违反
+    ``CLAUDE.md`` §4 红线 11 / 14。口令以 ``***`` 占位。
+    """
+    端点 = parse_redis_url("redis://:绝密口令@127.0.0.1:6379/0")
+
+    assert "绝密口令" not in repr(端点)
+    assert "***" in repr(端点)
+
+
+def test_端点repr在无口令时不加占位() -> None:
+    """无口令时 ``repr`` 不出现 ``***`` —— 占位只表示「有口令」。"""
+    端点 = parse_redis_url("redis://127.0.0.1:6379/0")
+
+    assert "***" not in repr(端点)
+
+
+def test_连接串脱敏() -> None:
+    """脱敏后的连接串**不含明文口令**，但保留主机 / 端口 / 库号。"""
+    脱敏 = redact_redis_url("redis://:绝密口令@127.0.0.1:16379/2")
+
+    assert "绝密口令" not in 脱敏
+    assert "127.0.0.1" in 脱敏
+    assert "16379" in 脱敏
+    assert "/2" in 脱敏
+    assert "***" in 脱敏
+
+
+def test_无口令连接串的脱敏() -> None:
+    """无口令的连接串脱敏后仍可用（不含多余的 ``@``）。"""
+    脱敏 = redact_redis_url("redis://127.0.0.1:16379/0")
+
+    assert 脱敏 == "redis://127.0.0.1:16379/0"
 
 
 # --------------------------------------------------------------------------------------

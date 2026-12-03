@@ -277,6 +277,18 @@ backend/src/enterprise_agent/infrastructure/redis/
 | `uv run ruff check .` | 通过 |
 | `uv run mypy` | 通过（128 个源文件无告警） |
 
+**代码审查后的修补轮**（Standards 轴发现的凭据外泄与释放顺序问题）：
+
+| 命令 | 结果 |
+|---|---|
+| `uv run pytest tests/unit -q` | **504 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
+| `uv run pytest tests/integration/redis -q` | **14 passed**（对**真实** Redis 测试实例）—— 只跑与本次修补直接相关的 Redis 集成段 |
+| `uv run ruff check .` | 通过 |
+| `uv run mypy` | 通过（128 个源文件无告警） |
+
+> 修补轮**未重跑** `tests/integration` 全量（数据库段与本轮改动无关），
+> 也**未跑** `pytest tests/` 全目录（含 e2e / load 层）。
+
 集成测试依赖 `deploy/compose/compose.test.yaml` 起的独立实例
 （`docker compose -f deploy/compose/compose.test.yaml up -d`）；未起实例时
 Redis 用例会**直接失败**（不跳过），并给出可操作的启动命令。
@@ -284,8 +296,11 @@ Redis 用例会**直接失败**（不跳过），并给出可操作的启动命�
 ### 与规格的偏差（均已裁决并落档）
 
 见工单索引页「裁决留痕」：业务层经基础设施层引用客户端类型（#33 × #35 的
-工单冲突）、`hide_input_in_errors` 关闭口令回显、`rediss://` 的
-`connection_class=SSLConnection` 表达、ACL 用户名形态明确拒绝。
+工单冲突）、`hide_input_in_errors` 关闭口令回显（并追加 `sanitize_validation_error`
+处理 `errors()` / `json()` 形态）、redis-py 客户端 repr 含明文口令的脱敏出口、
+`stop()` 的 `try/finally` 释放顺序、`rediss://` 的
+`connection_class=SSLConnection` 表达、ACL 用户名形态明确拒绝，
+以及两项**接受为既定取舍**的判断（URL 双次解析、依赖注入的 `RuntimeError` 口径）。
 
 ### 未做 / 未跑
 

@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import json
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from enterprise_agent.infrastructure.redis.client import parse_redis_url
@@ -35,6 +36,51 @@ DEFAULT_CORS_ORIGINS: list[str] = ["http://localhost:5173"]
 #: ``postgres://`` 是历史写法，一并接受（规范化在
 #: :mod:`enterprise_agent.infrastructure.database.engine` 中完成）。
 ALLOWED_DATABASE_DIALECTS = frozenset({"postgresql", "postgres", "postgresql+psycopg"})
+
+#: **不得回显输入值**的字段 —— 连接串整体按机密承载（``CLAUDE.md`` §4 红线 11 / 14）。
+#:
+#: pydantic 的 ``hide_input_in_errors=True`` **只影响 ``str(异常)``**；
+#: ``ValidationError.errors()`` / ``.json()`` 仍带原始 ``input``，
+#: 而这两者才是异常处理器实际记录与序列化用的形态。
+#: 因此在 :meth:`Settings._sanitize_validation_error` 里统一改写。
+SECRET_FIELDS = frozenset({"database_url", "redis_url"})
+
+#: 脱敏后的输入值占位符。
+REDACTED_INPUT = "<已脱敏>"
+
+
+def sanitize_validation_error(exc: ValidationError) -> ValidationError:
+    """把校验错误里的**机密输入值**换成占位符。
+
+    **为什么需要它**：pydantic 的 ``hide_input_in_errors=True`` 只让
+    ``str(exc)`` 不回显 ``input_value``；但 ``exc.errors()`` 与
+    ``exc.json()`` 仍带**明文连接串**（含口令）—— 而异常处理器与日志
+    记录的恰恰是这两个形态。实测：连接串校验失败时，
+    ``exc.errors()[0]["input"]`` 是完整的 ``redis://:明文口令@host/db``。
+
+    **改写方式**：用 ``ValidationError.from_exception_data`` 重建一份错误，
+    只保留 ``type`` / ``loc`` / ``msg``，机密字段的 ``input`` 换成
+    :data:`REDACTED_INPUT`；其余字段的 ``input`` 原样保留
+    （例如 ``redis_max_connections`` 的越界值仍是有效的诊断信息）。
+
+    字段级错误（``loc`` 指向机密字段）与模型级错误（``loc`` 为空，
+    ``input`` 是整份输入字典）都按机密处理。
+
+    :param exc: 原始校验错误。
+    :return: 输入值已脱敏的等价错误。
+    """
+    details: list[InitErrorDetails] = []
+    for err in exc.errors():
+        loc = tuple(err.get("loc", ()))
+        is_secret = not loc or loc[0] in SECRET_FIELDS
+        details.append(
+            InitErrorDetails(
+                type=PydanticCustomError(err["type"], err["msg"]),
+                loc=loc,
+                input=REDACTED_INPUT if is_secret else err.get("input"),
+            )
+        )
+    return ValidationError.from_exception_data(exc.title, details)
 
 
 class Environment(StrEnum):
@@ -270,6 +316,24 @@ class Settings(BaseSettings):
         if self.is_production and self.database_url is None:
             raise ValueError("生产环境必须配置 EA_DATABASE_URL（ADR-0022 D2）")
         return self
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _sanitize_validation_error(cls, data: Any, handler: Any) -> Settings:
+        """校验失败时**脱敏机密字段的输入值**。
+
+        **为什么需要这一层**：``model_config`` 的 ``hide_input_in_errors=True``
+        只影响 ``str(异常)``；``ValidationError.errors()`` / ``.json()``
+        仍带明文连接串（含口令）—— 而异常处理器与日志记录的恰恰是这两个形态。
+
+        本校验器捕获整轮校验抛出的 :class:`ValidationError`，
+        经 :func:`sanitize_validation_error` 重建一份脱敏版本再抛出：
+        **异常类型不变**（仍是 ``ValidationError``），调用方无需感知差异。
+        """
+        try:
+            return cast(Settings, handler(data))
+        except ValidationError as exc:
+            raise sanitize_validation_error(exc) from None
 
     # —— 派生属性：把「按环境不同」的判断收敛到一处 ——
 

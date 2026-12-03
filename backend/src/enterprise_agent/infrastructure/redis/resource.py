@@ -24,7 +24,7 @@ from __future__ import annotations
 from redis.asyncio import ConnectionPool, Redis
 
 from enterprise_agent.infrastructure.config.settings import Settings
-from enterprise_agent.infrastructure.redis.client import create_redis_client
+from enterprise_agent.infrastructure.redis.client import create_redis_client, redact_redis_url
 
 
 class RedisResource:
@@ -34,7 +34,12 @@ class RedisResource:
       redis-py 的连接池是惰性的，首次执行命令时才真正连库
       （Spec D3：Redis 故障不在启动阶段被放大成接入层故障）。
     * ``stop()`` —— 先 ``client.aclose()`` 再 ``pool.disconnect()``。
-      必须幂等且不抛异常。
+      必须幂等。
+
+    **不要把客户端对象写进日志**：redis-py 的 ``Redis`` / ``ConnectionPool``
+    的 ``repr()`` **含明文口令**（连接参数直接进 repr）。本资源自身不定义
+    ``__repr__``，因此默认表示是安全的；需要诊断信息时用
+    ``ping()`` 与 :attr:`configured`，不要 ``repr(client)``。
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -61,19 +66,40 @@ class RedisResource:
         self._client = client
 
     async def stop(self) -> None:
-        """释放连接池与客户端。幂等 —— 重复调用不抛异常。
+        """释放连接池与客户端。
+
+        **幂等**：重复调用不抛异常 —— 首次调用后即把内部引用置空，
+        后续调用是空操作。
 
         释放顺序与 redis-py 的所有权约定一致：先关客户端，再断连接池。
-        自身**不 catch 异常** —— 释放失败由 ``ResourceManager`` 的异常保护
-        兜住（与 ``DatabaseResource.stop()`` 同口径）。
+        ``client.aclose()`` 抛错时**仍会**执行 ``pool.disconnect()``
+        （``try/finally``）—— 否则连接池里的连接会泄漏。
+
+        释放失败**不被吞掉**，由 ``ResourceManager`` 的异常保护兜住
+        （与 ``DatabaseResource.stop()`` 同口径）。
         """
         client, pool = self._client, self._pool
         self._client = None
         self._pool = None
-        if client is not None:
-            await client.aclose()
-        if pool is not None:
-            await pool.disconnect()
+        try:
+            if client is not None:
+                await client.aclose()
+        finally:
+            if pool is not None:
+                await pool.disconnect()
+
+    def redacted_url(self) -> str | None:
+        """返回**脱敏后的连接串**（口令以 ``***`` 代替），未配置时返回 ``None``。
+
+        诊断与日志用的安全出口 —— 与
+        :meth:`enterprise_agent.infrastructure.database.resource.DatabaseResource.redacted_url`
+        同口径。**不要** ``repr(client)`` 取连接信息：redis-py 的
+        ``Redis`` / ``ConnectionPool`` 的 ``repr()`` 含**明文口令**。
+        """
+        raw = self._settings.redis_url
+        if raw is None:
+            return None
+        return redact_redis_url(raw.get_secret_value())
 
     @property
     def configured(self) -> bool:

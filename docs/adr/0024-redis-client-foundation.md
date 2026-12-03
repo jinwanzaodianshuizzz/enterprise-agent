@@ -133,7 +133,8 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
   已配置 → 建连接池与客户端，**不建连接**。
 - `stop()`：先 `await client.aclose()`，再 `await pool.disconnect()`；**幂等**；
   自身不吞异常（由 `ResourceManager` 的异常保护兜住，与 `DatabaseResource.stop()`
-  一致）。
+  一致）。两段释放用 `try/finally` 组织 —— `aclose()` 抛错时**仍会**断开连接池
+  （否则连接泄漏），异常本身继续向上抛。
 - **登记位置**：`application/api/lifespan.py` 的 `build_resources()` 增
   `RedisResource(settings)`，顺序为 `AppResources → DatabaseResource →
   RedisResource`（释放时逆序）；新增 `find_redis_resource()`，与
@@ -145,6 +146,10 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
 - **访问能力最小集**：`client`（原生 `redis.asyncio.Redis`）、`ping()`、
   `configured`。**明确不封装**：Key-Value 读写助手、序列化策略、缓存装饰器、
   业务 key 前缀管理器、Lua 脚本封装、重试与熔断。
+- **诊断出口**：`RedisResource.redacted_url()` 返回**脱敏**连接串（与
+  `DatabaseResource.redacted_url()` 同口径）—— redis-py 的客户端 repr 含明文口令，
+  需要在日志里标识连的是哪个 Redis 时走这个出口，**不要** `repr(client)`。
+  它不是业务访问能力，不属于上面的最小集。
 
 **替代方案**：
 
@@ -161,7 +166,8 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
 |---|---|---|
 | D5-1 | **业务层如何标注客户端类型** | 业务包不得直接 `import redis`（架构守卫，见 Issue #35）。因此 `infrastructure/redis/client.py` **重新导出** `Redis`（登记在 `__all__`），业务层写 `from enterprise_agent.infrastructure.redis.client import Redis` —— 模块路径顶层是 `enterprise_agent`，不构成「直接依赖 Redis SDK」。业务包因此**没有**自己连 Redis 的路径 |
 | D5-2 | **ACL 用户名形态** | `redis://user:口令@host` **明确拒绝**（配置错误）—— 与其静默丢弃用户名凭据，不如在启动阶段暴露。本工程只使用口令认证 |
-| D5-3 | **校验失败时的错误文本** | `Settings` 开启 `hide_input_in_errors=True`：pydantic 默认会把 `input_value` 写进 `ValidationError` 文本，那会让**明文口令**随异常栈进日志（`CLAUDE.md` §4 红线 11 / 14）。该开关同时关闭了 `EA_DATABASE_URL` 的同类泄露 |
+| D5-3 | **校验失败时的错误文本** | `Settings` 开启 `hide_input_in_errors=True`：pydantic 默认会把 `input_value` 写进 `ValidationError` 文本，那会让**明文口令**随异常栈进日志（`CLAUDE.md` §4 红线 11 / 14）。该开关同时关闭了 `EA_DATABASE_URL` 的同类泄露。**但该开关只影响 `str(异常)`** —— `exc.errors()` / `exc.json()` 仍带明文 `input`，而这正是异常处理器与日志实际记录的形态。因此 `Settings` 另有 `model_validator(mode="wrap")` 把整轮校验错误经 `sanitize_validation_error()` 重建：机密字段（`database_url` / `redis_url`）与模型级错误的 `input` 换成 `<已脱敏>`，其余字段的 `input` 原样保留（不牺牲诊断价值）；**异常类型仍是 `ValidationError`** |
+| D5-6 | **端点 / 连接串的 repr 脱敏** | redis-py 的 `Redis` / `ConnectionPool` / `Connection` 的 `repr()` **含明文口令**（连接参数直接进 repr）。因此：`RedisEndpoint` 自定义 `__repr__`（口令以 `***` 占位）；`RedisResource` 提供 `redacted_url()` 出口（与 `DatabaseResource.redacted_url()` 同口径），并在类 docstring 中**明确禁止** `repr(client)` 取诊断信息 |
 | D5-4 | **测试实例隔离** | `compose.test.yaml` 增独立 `redis-test` 实例（`redis:7-alpine`、tmpfs 数据目录、宿主机端口 16379、独立一次性口令）；每用例独立 key 前缀 `ea_test:<唯一 ID>:`，清理一律用 **`SCAN`** 迭代（`KEYS` 会阻塞 Redis 主线程）；用例失败时**保留**现场并打印脱敏清理命令 |
 | D5-5 | **Redis 客户端的 import 归属** | 只允许出现在 `infrastructure/redis/**`；架构守卫按**顶层包名前缀**匹配（`import redis` / `import redis.asyncio` / `from redis.asyncio import Redis` 一律命中），`TYPE_CHECKING` 块同样计入 |
 

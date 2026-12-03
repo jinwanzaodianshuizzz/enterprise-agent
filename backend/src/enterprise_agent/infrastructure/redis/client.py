@@ -71,8 +71,11 @@ class RedisConfigurationError(ValueError):
 class RedisEndpoint:
     """从 ``EA_REDIS_URL`` 拆出的连接端点。
 
-    **口令只以本字段存在** —— 端点对象不会携带原始连接串，
-    因此它可以安全地出现在日志与诊断输出里。
+    **口令只以本字段存在** —— 端点对象不会携带原始连接串。
+
+    **口令不参与 ``repr()``**：本对象的 repr 可能被写进日志与异常上下文，
+    若带上明文口令即违反 ``CLAUDE.md`` §4 红线 11 / 14。
+    ``repr`` 里口令以 ``***`` 占位。
     """
 
     host: str
@@ -80,6 +83,17 @@ class RedisEndpoint:
     db: int
     password: str | None
     tls: bool
+
+    def __repr__(self) -> str:
+        """返回**不含明文口令**的表示。
+
+        口令以 ``***`` 占位 —— 只说明「有口令」，不泄露内容。
+        """
+        return (
+            f"RedisEndpoint(host={self.host!r}, port={self.port!r}, "
+            f"db={self.db!r}, password={'***' if self.password else None!r}, "
+            f"tls={self.tls!r})"
+        )
 
 
 def parse_redis_url(url: str) -> RedisEndpoint:
@@ -201,6 +215,34 @@ def create_redis_client(settings: Settings) -> tuple[ConnectionPool, Redis]:
     return pool, client
 
 
+def redact_redis_url(url: str) -> str:
+    """返回**脱敏**后的连接串（口令以 ``***`` 代替）。
+
+    只用于日志与诊断输出，绝不返回含明文口令的连接串
+    （``CLAUDE.md`` §4 红线 11 / 14）—— 与
+    :meth:`enterprise_agent.infrastructure.database.resource.DatabaseResource.redacted_url`
+    同口径。
+
+    :param url: 原始连接串。
+    """
+    raw = url.strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        # 连拆分都失败时不回显原文 —— 原样输出可能带口令。
+        return "<无法脱敏的连接串>"
+    host = parts.hostname or ""
+    if ":" in host:  # IPv6 字面量
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    path = parts.path if parts.path.startswith("/") else ""
+    if parts.username or parts.password:
+        return f"{parts.scheme}://:***@{host}{port}{path}"
+    return f"{parts.scheme}://{host}{port}{path}"
+
+
 __all__ = [
     "ALLOWED_REDIS_SCHEMES",
     "DEFAULT_REDIS_PORT",
@@ -211,4 +253,5 @@ __all__ = [
     "create_connection_pool",
     "create_redis_client",
     "parse_redis_url",
+    "redact_redis_url",
 ]

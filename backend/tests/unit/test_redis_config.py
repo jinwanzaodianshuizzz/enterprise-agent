@@ -133,3 +133,42 @@ def test_校验失败的错误文本不含口令() -> None:
         Settings(redis_url="redis://:绝密口令@127.0.0.1:6379/99")
 
     assert "绝密口令" not in str(异常.value)
+
+
+def test_校验失败的结构化错误不含口令() -> None:
+    """``errors()`` / ``json()`` 里同样**不含明文连接串**。
+
+    ``hide_input_in_errors=True`` **只影响 ``str(异常)``** —— 这两个形态
+    仍带原始 ``input``，而异常处理器与日志记录的恰恰是它们
+    （``application/api/errors.py`` 的 ``logger.debug(exc.errors())``）。
+    因此必须由 :func:`sanitize_validation_error` 统一改写。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(redis_url="redis://:绝密口令@127.0.0.1:6379/99")
+
+    明文 = "绝密口令"
+    assert 明文 not in str(异常.value)
+    assert 明文 not in 异常.value.json()
+    assert all(明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())
+
+
+def test_脱敏后的错误仍保留定位信息() -> None:
+    """脱敏**不牺牲诊断价值** —— 字段定位与错误说明仍在。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(redis_url="redis://:绝密口令@127.0.0.1:6379/99")
+
+    错误列表 = 异常.value.errors()
+    assert len(错误列表) == 1
+    assert 错误列表[0]["loc"] == ("redis_url",)
+    assert "库号" in 错误列表[0]["msg"]
+
+
+def test_非机密字段的输入值不被脱敏() -> None:
+    """非机密字段的越界值仍是有效诊断信息 —— 不做过度脱敏。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(redis_max_connections=0)
+
+    错误列表 = 异常.value.errors()
+    assert len(错误列表) == 1
+    assert 错误列表[0]["loc"] == ("redis_max_connections",)
+    assert 错误列表[0]["input"] == 0
