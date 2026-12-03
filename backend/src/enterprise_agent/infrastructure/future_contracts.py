@@ -1,0 +1,147 @@
+"""未来基础设施资源的**接入契约**（本阶段只定义，不实现）。
+
+（Phase 0.6-01 · EA-0601-T08 · Issue #70）
+
+**为什么要有这个模块**：规格 §4.2 把「将来接入 RabbitMQ / Milvus / MinIO
+时必须满足什么」写成了文档里的约定 —— 文档不会阻止任何人重新发明
+「谁建、谁持有、谁释放、失败怎么办」。本模块把这些约定变成**仓库里
+可评审、可断言的数据**：将来落地时，契约条款就是实现与评审的对照表。
+
+**本阶段刻意不做的事**（票面硬约束）：
+
+* **不实现**任何客户端 —— 没有 ``RabbitMQResource`` / ``MilvusResource``
+  / ``MinIOResource``；
+* **不引入**任何第三方依赖（``aio-pika`` / ``pymilvus`` / ``minio``
+  仍然不在依赖声明里）；
+* **不新增**配置项、环境变量模板条目、测试栈实例。
+
+**为什么不放在 ``lifecycle.py``**：那个模块讲的是「已被生命周期管理的
+资源」的通用协议；本模块讲的是**尚未接入**的资源将来必须满足的形状。
+两者是「已接入的怎么管」与「将接入的怎么长」的区别，混在一起会让
+通用协议背上尚未存在的具体资源。
+
+**为什么契约住在基础设施层**：契约描述的是**基础设施客户端**的形状 ——
+谁创建、谁持有、谁释放、测试怎么隔离。定义方与实现方同层（与
+:mod:`enterprise_agent.infrastructure.lifecycle` 同一立场），
+Application 层**向下依赖**它，不产生反向依赖。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ResourceContract:
+    """一类未来资源的接入契约。
+
+    **字段是「将来必须满足的形状」**，不是运行期状态 —— 本阶段没有
+    任何客户端实现，这些字段只被评审与断言使用。
+
+    * ``name`` —— 资源标识（如 ``rabbitmq``）。
+    * ``sdk`` —— 将要使用的第三方 SDK 顶层包名。**契约里写名字不等于
+      引入依赖** —— 依赖在其模块真正落地时才加入。
+    * ``owner_path`` —— 该 SDK 未来**唯一合法**的实现归属路径
+      （基础设施层之下）。与架构守卫的 SDK 归属表一一对应。
+    * ``connection_scope`` / ``channel_scope`` / ``client_scope`` ——
+      持有的粒度：``process``（进程级单例）/ ``scope``（作用域内）。
+      ``None`` 表示该维度对本资源不适用。
+    * ``release_order`` —— 释放顺序，**先到先关**。
+    * ``lazy_connect`` —— 是否遵循惰性连接原则（建立进程内对象时
+      不要求连上远端）。
+    * ``lazy_connect_exception`` —— 是否是惰性连接原则的**例外**
+      （订阅型资源：必须先连通才能开始工作）。
+    * ``separate_from_builtin_minio`` —— 该资源自带的 MinIO 是否与
+      **应用侧** MinIO 是两个独立实例。
+    * ``test_isolation_unit`` —— 测试隔离单位（``collection`` /
+      ``bucket`` / ``None``）。
+    * ``rules`` —— 契约条款文本，**供评审直接阅读**。
+    """
+
+    name: str
+    sdk: str
+    owner_path: tuple[str, ...]
+    rules: tuple[str, ...]
+    connection_scope: str | None = None
+    channel_scope: str | None = None
+    client_scope: str | None = None
+    release_order: tuple[str, ...] = ()
+    lazy_connect: bool = True
+    lazy_connect_exception: bool = False
+    separate_from_builtin_minio: bool = False
+    test_isolation_unit: str | None = None
+
+
+#: **未来资源接入契约表** —— 资源标识 → 契约。
+#:
+#: 与架构守卫的 SDK 归属表**一一对应**：守卫表里那些「依赖尚未落地」
+#: 的预留条目，其 SDK 与归属路径正是这里登记的（守卫条目直接引用
+#: 本表的 ``sdk`` 与 ``owner_path``，避免两处各写一份而漂移）。
+FUTURE_RESOURCE_CONTRACTS: dict[str, ResourceContract] = {
+    "rabbitmq": ResourceContract(
+        name="rabbitmq",
+        sdk="aio_pika",
+        owner_path=("infrastructure", "rabbitmq"),
+        connection_scope="process",
+        channel_scope="scope",
+        release_order=("channel", "connection"),
+        lazy_connect=False,
+        lazy_connect_exception=True,
+        rules=(
+            "进程级持有**一个**鲁棒连接；连接由资源负责关闭",
+            "**Channel 不进程级共享** —— 由使用方在自己的作用域内创建并关闭"
+            "（Channel 不是并发安全的，跨协程共享是常见事故源）",
+            "释放顺序：**先关 Channel 再关连接**",
+            "**订阅型资源是惰性连接原则的例外** —— 消费进程必须先连通才能开始工作；"
+            "其启动期连通性要求、失败重试与优雅停机语义属 Phase 2 决策",
+            "不把 aio-pika 类型泄漏到 Harness / Application 层 —— "
+            "经 runtime/ports/ 或等价窄接口暴露",
+        ),
+    ),
+    "milvus": ResourceContract(
+        name="milvus",
+        sdk="pymilvus",
+        owner_path=("infrastructure", "milvus"),
+        client_scope="process",
+        separate_from_builtin_minio=True,
+        test_isolation_unit="collection",
+        rules=(
+            "客户端由**进程内单例**持有；RAG Worker 与 API 进程**各自持有自己的一份**，"
+            "不跨进程共享",
+            "应用侧 MinIO 与 **Milvus 自带的 MinIO 是两个独立实例**，不共享",
+            "资源 stop() 关闭客户端",
+            "测试用**逐用例独立 collection**"
+            "（与 Redis 逐用例 key 前缀、PG 逐用例临时库同一纪律）",
+            "不把 pymilvus 类型泄漏到上层 —— 经 Integration 层 Adapter 暴露",
+        ),
+    ),
+    "minio": ResourceContract(
+        name="minio",
+        sdk="minio",
+        owner_path=("infrastructure", "storage"),
+        client_scope="process",
+        test_isolation_unit="bucket",
+        rules=(
+            "客户端由**进程内单例**持有",
+            "资源 stop() 关闭客户端",
+            "测试用**逐用例独立 bucket**",
+            "不把 minio 类型泄漏到上层 —— 经 Integration 层 Adapter 暴露",
+        ),
+    ),
+}
+
+
+def find_contract(name: str) -> ResourceContract:
+    """按资源标识取出接入契约。
+
+    :param name: 资源标识（如 ``rabbitmq``）。
+    :raises KeyError: 未登记的资源 —— 装配异常，不猜。
+    """
+    contract = FUTURE_RESOURCE_CONTRACTS.get(name)
+    if contract is None:
+        known = "、".join(sorted(FUTURE_RESOURCE_CONTRACTS))
+        raise KeyError(f"未登记的未来资源接入契约：{name}（已知资源：{known}）")
+    return contract
+
+
+__all__ = ["FUTURE_RESOURCE_CONTRACTS", "ResourceContract", "find_contract"]

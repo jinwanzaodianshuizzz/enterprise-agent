@@ -67,6 +67,8 @@ from pathlib import Path
 
 import pytest
 
+from enterprise_agent.infrastructure.future_contracts import FUTURE_RESOURCE_CONTRACTS
+
 pytestmark = pytest.mark.unit
 
 #: 业务层包名（相对 ``src/enterprise_agent/`` 的一级子包）。
@@ -119,10 +121,6 @@ SDK归属表: dict[str, SDK归属] = {
     "psycopg": SDK归属("psycopg", ("infrastructure", "database")),
     "psycopg2": SDK归属("psycopg2", ("infrastructure", "database")),
     "asyncpg": SDK归属("asyncpg", ("infrastructure", "database")),
-    # —— 预留：依赖尚未落地，不参与越界判定（Phase 0.6-01 · T08）——
-    "aio_pika": SDK归属("aio_pika", ("infrastructure", "rabbitmq"), 已落地=False),
-    "pymilvus": SDK归属("pymilvus", ("infrastructure", "milvus"), 已落地=False),
-    "minio": SDK归属("minio", ("infrastructure", "storage"), 已落地=False),
     # —— 通用第三方库：允许任意位置，但必须登记 ——
     "fastapi": SDK归属("fastapi"),
     "starlette": SDK归属("starlette"),
@@ -133,6 +131,17 @@ SDK归属表: dict[str, SDK归属] = {
     "uvicorn": SDK归属("uvicorn"),
     "uuid6": SDK归属("uuid6"),
 }
+
+# —— 预留条目（依赖尚未落地）：**由未来资源接入契约派生** ——
+#
+# **单一来源**：预留条目不在这张表里手写，而是从
+# :data:`~enterprise_agent.infrastructure.future_contracts.FUTURE_RESOURCE_CONTRACTS`
+# 派生 —— 契约是「将来接入时必须满足什么」的唯一评审点，
+# 两处各写一份必然漂移（契约改了归属路径，守卫表却没改）。
+#
+# 依赖尚未落地 → ``已落地=False`` → 不参与越界判定，也不算「未登记」。
+for _契约 in FUTURE_RESOURCE_CONTRACTS.values():
+    SDK归属表[_契约.sdk] = SDK归属(_契约.sdk, _契约.owner_path, 已落地=False)
 
 #: 工程**内部**的顶层包名 —— 不属于第三方 SDK。
 内部顶层包 = frozenset({"enterprise_agent", "apps"})
@@ -1849,6 +1858,28 @@ def test_规则五_预留条目不误报(tmp_path: Path) -> None:
         )
         assert 规则五_未登记第三方SDK(路径, 源码) == [], (
             f"预留条目 {条目.SDK} 被判未登记 —— 预留条目同样算已登记"
+        )
+
+
+def test_规则五_预留条目与未来资源契约一一对应() -> None:
+    """预留条目**必须**来自未来资源接入契约 —— 契约与守卫表不得各写一份。
+
+    **为什么这是一条断言而不是约定**：两处各写一份必然漂移 ——
+    契约改了归属路径而守卫表没改，越界判定就会指向错误的目录。
+    """
+    契约SDK = {契约.sdk for 契约 in FUTURE_RESOURCE_CONTRACTS.values()}
+    预留SDK = {条目.SDK for 条目 in SDK归属表.values() if not 条目.已落地}
+
+    assert 预留SDK == 契约SDK, (
+        "预留条目与未来资源接入契约不一致 —— "
+        f"契约: {sorted(契约SDK)}，预留条目: {sorted(预留SDK)}"
+    )
+
+    # 归属路径也必须一致 —— 不只是 SDK 名字对得上。
+    for 契约 in FUTURE_RESOURCE_CONTRACTS.values():
+        条目 = SDK归属表[契约.sdk]
+        assert 条目.归属路径段 == 契约.owner_path, (
+            f"{契约.sdk} 的归属路径与契约不一致"
         )
 
 
