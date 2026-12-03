@@ -21,21 +21,24 @@
 
 | 内部编号 | Issue | 标题 | 依赖（Blocked by） | 实现状态 |
 |---|---|---|---|---|
-| `EA-05D01-T01` | [#28](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/28) | Redis 依赖声明与 Settings 配置项 | 无（可立即开始） | **已实现**（未关票） |
-| `EA-05D01-T02` | [#29](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/29) | Redis 测试实例与测试隔离夹具 | 无（可立即开始） | **已实现**（未关票） |
-| `EA-05D01-T03` | [#30](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/30) | 连接通路：配置 → 连接池与客户端 → 真实 Redis 往返 | #28、#29 | **已实现**（未关票） |
-| `EA-05D01-T04` | [#31](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/31) | RedisResource 生命周期资源 | #30 | **已实现**（未关票） |
-| `EA-05D01-T05` | [#32](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/32) | lifespan 集成与应用装配 | #31 | **已实现**（未关票） |
-| `EA-05D01-T06` | [#33](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/33) | Redis 基础访问入口（依赖注入） | #32 | **已实现**（未关票） |
-| `EA-05D01-T07` | [#34](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/34) | 探针行为与 Redis 故障场景 | #32、#33 | **已实现**（未关票） |
-| `EA-05D01-T08` | [#35](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/35) | 架构守卫扩展：业务包不得直接 import Redis SDK | #30 | **已实现**（未关票） |
-| `EA-05D01-T09` | [#36](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/36) | ADR-0024 与阶段文档同步 | #28 ~ #35 全部 | **已实现**（未关票） |
+| `EA-05D01-T01` | [#28](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/28) | Redis 依赖声明与 Settings 配置项 | 无（可立即开始） | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T02` | [#29](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/29) | Redis 测试实例与测试隔离夹具 | 无（可立即开始） | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T03` | [#30](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/30) | 连接通路：配置 → 连接池与客户端 → 真实 Redis 往返 | #28、#29 | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T04` | [#31](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/31) | RedisResource 生命周期资源 | #30 | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T05` | [#32](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/32) | lifespan 集成与应用装配 | #31 | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T06` | [#33](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/33) | Redis 基础访问入口（依赖注入） | #32 | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T07` | [#34](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/34) | 探针行为与 Redis 故障场景 | #32、#33 | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T08` | [#35](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/35) | 架构守卫扩展：业务包不得直接 import Redis SDK | #30 | **已实现并关票**（`78894a3`） |
+| `EA-05D01-T09` | [#36](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/36) | ADR-0024 与阶段文档同步 | #28 ~ #35 全部 | **已实现并关票**（`78894a3`） |
 
 > 「实现状态」记录**仓库工作区**的实际进度，与 Issue 的 open/closed 状态**独立** ——
 > 票的关闭由项目负责人决定，不由实现者代办。
 >
 > 全部 9 张票的标签已由 `needs-triage` 翻为 `ready-for-agent`（规格与拆分结果
-> 已确认并开工）。**票仍未关闭** —— 关闭由项目负责人决定。
+> 已确认并开工）。
+>
+> **全部 9 张票已于 2026-12-04 由项目负责人决定关票**（含父票 #27），
+> 每票均已附「关票说明」评论（落地文件 / 提交 / 验收结果）。
 
 ---
 
