@@ -38,6 +38,12 @@ from urllib.parse import unquote, urlsplit
 from redis.asyncio import ConnectionPool, Redis
 from redis.asyncio.connection import SSLConnection
 
+from enterprise_agent.infrastructure.redaction import (
+    CREDENTIAL_KEYS,
+    REDACTED_MASK,
+    redact_url,
+)
+
 if TYPE_CHECKING:
     from enterprise_agent.infrastructure.config.settings import Settings
 
@@ -60,15 +66,18 @@ MAX_REDIS_DB_INDEX = 15
 
 #: 连接参数里**可能承载凭据**的键 —— ``repr`` 时一律以 ``***`` 占位。
 #:
+#: **本别名指向共享定义**（见
+#: :data:`enterprise_agent.infrastructure.redaction.CREDENTIAL_KEYS`）——
+#: 键集合只有**一份**，两处各列一份就等于「新增一个凭据参数只改了一处」
+#: = 一处新的明文泄露点。
+#:
 #: **为什么按「键集合」而不是单个字面量**：``connection_kwargs`` 是
 #: redis-py 的**可扩展**字典 —— 除 ``password`` 外还有 ``username`` /
 #: ``ssl_password`` / ``credential_provider`` 等凭据型参数。
 #: 只按字面量 ``'password'`` 掩码，等于把「新增一个凭据参数」变成
 #: 「新增一处明文泄露点」——而池的 ``repr`` 是这条防线上**唯一**的
 #: 可打印形态防线。
-敏感连接参数 = frozenset(
-    {"password", "username", "ssl_password", "credential_provider"}
-)
+敏感连接参数 = CREDENTIAL_KEYS
 
 
 class RedisConfigurationError(ValueError):
@@ -105,7 +114,7 @@ class RedactedConnectionPool(ConnectionPool):
     def __repr__(self) -> str:
         """返回**不含明文凭据**的表示。"""
         pieces = ", ".join(
-            f"{key}={'***' if key in 敏感连接参数 and value else value!r}"
+            f"{key}={REDACTED_MASK if key in 敏感连接参数 and value else value!r}"
             for key, value in self.connection_kwargs.items()
         )
         return f"<{self.__class__.__module__}.{self.__class__.__name__}({pieces})>"
@@ -336,32 +345,18 @@ def redact_redis_url(url: str) -> str:
     :meth:`enterprise_agent.infrastructure.database.resource.DatabaseResource.redacted_url`
     同口径。
 
+    **本函数是共享契约的薄封装**：实现见
+    :func:`enterprise_agent.infrastructure.redaction.redact_url`——
+    脱敏口径只有一份，Redis 侧与配置侧、数据库侧共用
+    （Phase 0.5F-01 · EA-05F01-T01）。
+
     **兜底串是本函数的契约**：任何无法安全脱敏的输入都返回
     ``<无法脱敏的连接串>``，**不抛裸异常** —— 这是「安全诊断出口」，
     调用方不该因为一个写错的端口就拿到 ``ValueError``。
 
     :param url: 原始连接串。
     """
-    raw = url.strip()
-    if not raw:
-        return ""
-    try:
-        parts = urlsplit(raw)
-        # ``urlsplit`` **本身不校验端口** —— 是**访问 ``.port`` 属性时**
-        # 才抛 ``ValueError``（越界 / 非数字）。因此端口读取必须与
-        # ``urlsplit`` 放在同一个 ``try`` 里，否则兜底分支拦不住它。
-        port_number = parts.port
-    except ValueError:
-        # 连拆分 / 端口读取都失败时不回显原文 —— 原样输出可能带口令。
-        return "<无法脱敏的连接串>"
-    host = parts.hostname or ""
-    if ":" in host:  # IPv6 字面量
-        host = f"[{host}]"
-    port = f":{port_number}" if port_number else ""
-    path = parts.path if parts.path.startswith("/") else ""
-    if parts.username or parts.password:
-        return f"{parts.scheme}://:***@{host}{port}{path}"
-    return f"{parts.scheme}://{host}{port}{path}"
+    return redact_url(url)
 
 
 __all__ = [

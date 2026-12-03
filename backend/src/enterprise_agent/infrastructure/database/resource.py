@@ -12,10 +12,15 @@
 
 from __future__ import annotations
 
+import logging
+
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.engine import create_engine, create_session_factory
+from enterprise_agent.infrastructure.redaction import UNREDACTABLE
+
+logger = logging.getLogger(__name__)
 
 
 class DatabaseResource:
@@ -76,10 +81,22 @@ class DatabaseResource:
 
         只用于日志与诊断输出，绝不返回含明文口令的连接串
         （``CLAUDE.md`` §4 红线 11 / 14）。
+
+        **实现委托 SQLAlchemy 的 ``hide_password=True``** —— 第三方库的
+        权威能力，不自己再拼一遍连接串。输出形态（口令掩码为 ``***``）
+        与统一脱敏契约一致。
+
+        **兜底**：渲染失败时返回安全占位符，**不回显原文、不抛裸异常**
+        —— 脱敏出口是诊断用的安全出口，不能因为自己出错把原文带出去
+        （Phase 0.5F-01 · EA-05F01-T01）。
         """
         if self._engine is None:
             return ""
-        return self._engine.url.render_as_string(hide_password=True)
+        try:
+            return self._engine.url.render_as_string(hide_password=True)
+        except Exception:
+            logger.exception("数据库连接串脱敏渲染失败（已忽略，返回安全占位符）")
+            return UNREDACTABLE
 
 
 __all__ = ["DatabaseResource"]

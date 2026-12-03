@@ -20,7 +20,7 @@
 
 | 内部编号 | Issue | 标题 | 阻塞于（Blocked by） | 实现状态 |
 |---|---|---|---|---|
-| `EA-05F01-T01` | [#55](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/55) | 机密字段类型驱动与脱敏契约统一（含可打印配置视图） | 无（可立即开始） | 未实现 |
+| `EA-05F01-T01` | [#55](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/55) | 机密字段类型驱动与脱敏契约统一（含可打印配置视图） | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
 | `EA-05F01-T02` | [#56](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/56) | 校验错误可定位与多错聚合 | #55 | 未实现 |
 | `EA-05F01-T03` | [#57](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/57) | 环境隔离矩阵与两条启动期护栏 | #55 | 未实现 |
 | `EA-05F01-T04` | [#58](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/58) | 进程内单一配置实例（装配改造） | 无（可立即开始） | 未实现 |
@@ -101,9 +101,9 @@
 
 | 位置 | 编号 | 对应 Issue |
 |---|---|---|
-| 脱敏模块（新增） | `EA-05F01-T01` | #55 |
-| 配置模块（机密判定 / 可打印视图） | `EA-05F01-T01` | #55 |
-| 数据库资源 / Redis 资源 / Redis 客户端（脱敏出口改调用） | `EA-05F01-T01` | #55 |
+| 脱敏模块 `infrastructure/redaction.py`（新增） | `EA-05F01-T01` | #55 |
+| 配置模块（类型驱动的机密判定 / `redacted()` 可打印视图） | `EA-05F01-T01` | #55 |
+| 数据库资源 / Redis 资源 / Redis 客户端（脱敏出口改调用共享契约） | `EA-05F01-T01` | #55 |
 | `tests/unit/test_config_redaction.py` | `EA-05F01-T01` | #55 |
 | `tests/unit/test_settings.py`（多错聚合 / 可定位性） | `EA-05F01-T02` | #56 |
 | 配置模块（环境规则 / 环境矩阵 docstring） | `EA-05F01-T03` | #57 |
