@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -35,6 +36,8 @@ from enterprise_agent.application.api.routers import v1 as v1_routers
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.logging.setup import configure_logging
 
+logger = logging.getLogger(__name__)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """构造 FastAPI 应用实例。
@@ -49,6 +52,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         """应用生命周期：启动期准备资源，关闭期释放资源。"""
         configure_logging(resolved)
+
+        # **启动期输出一份脱敏配置摘要** —— 排障时要能看见「实际生效的
+        # 配置」，而不是去猜环境变量设了什么。机密项由 ``redacted()``
+        # 保证不含明文（``CLAUDE.md`` §4 红线 11 / 14）。
+        #
+        # **放在 lifespan 而不是组合层** —— 容器部署（``uvicorn ...:app``）
+        # 与本地调试（``python -m apps.api.main``）两条路径共用本 lifespan，
+        # 放在这里两条路径都覆盖，且每进程只打一次。
+        logger.info(
+            "进程配置已加载（机密项已脱敏）",
+            extra={"config": resolved.redacted()},
+        )
 
         manager = ResourceManager()
         resources = build_resources(resolved)

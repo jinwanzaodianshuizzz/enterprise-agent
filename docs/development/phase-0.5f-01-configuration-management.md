@@ -86,6 +86,10 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 > **实施后现状**：已改造 —— `apps/api/main.py` 的 `main()` 改为把**应用对象**
 > （而非字符串目标）交给 `uvicorn.run`，进程内**只有一份** `Settings`
 > （规格 D7(2) / 验收项 A18）。
+>
+> **附带补做**（票面 #58 裁决承诺「`redacted()` 随启动日志接入」，实施时未接）：
+> `application/api/app.py` 的 **lifespan 启动期**输出**脱敏配置摘要**
+> （`extra={"config": settings.redacted()}`）—— 两条部署路径共用、每进程一次。
 
 ### 现状六：基础设施配置的读取方式
 
@@ -462,7 +466,7 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 |---|---|
 | 脱敏契约 | `infrastructure/redaction.py`（`REDACTED_MASK` / `UNREDACTABLE` / `CREDENTIAL_KEYS` / 类型驱动判定原语 `is_secret_annotation` / `is_secret_field` / `is_secret_path` / `redacted_view`） |
 | 配置 | `infrastructure/config/settings.py`：环境矩阵 docstring；**模型级规则框架**（`MODEL_LEVEL_RULES`，集中求值）；字段级 + 模型级**聚合**校验（`_aggregate_validation_error`）；`EA_ALLOW_REMOTE_HOSTS` 护栏开关；`Settings.redacted()` 可打印视图；错误消息补**环境变量名** |
-| 装配 | `apps/api/main.py` 改为把**应用对象**交给 `uvicorn.run`（进程内单一配置实例） |
+| 装配 | `apps/api/main.py` 改为把**应用对象**交给 `uvicorn.run`（进程内单一配置实例）；`application/api/app.py` 的 **lifespan 启动期**输出**脱敏配置摘要**（`extra={"config": settings.redacted()}` —— 27 字段全量，机密项为 `***`；容器部署与本地调试两条路径共用，每进程一次） |
 | 模板 | `backend/.env.example` 增「环境隔离」段（`EA_ALLOW_REMOTE_HOSTS`）与编排层变量对照；`deploy/compose/.env.example` 增第 6 节（对应表 + 推导式样例） |
 | 文档 | `deploy/compose/README.md` 增「应用侧变量样例」（开发栈 / 测试栈两套完整样例） |
 | 守卫 | `tests/unit/test_architecture_imports.py` 增**规则七**：除 `infrastructure/config/` 外禁止直读环境变量（AST 判定，按**名字绑定**识别 `import os as o` / `from os import getenv` 等别名形态） |
@@ -472,7 +476,7 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 
 | 命令 | 结果 |
 |---|---|
-| `uv run pytest tests/unit -q` | **730 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
+| `uv run pytest tests/unit -q` | **731 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
 | `uv run pytest tests/integration/api -q` | **36 passed** |
 | `uv run ruff check .` | 通过 |
 | `uv run mypy` | 通过（140 个源文件无告警） |
@@ -506,7 +510,13 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
    `import os as o` 之后的 `o.environ.get(...)`、`from os import getenv`
    之后的 `getenv(...)` **未判违规**。已改为按**名字绑定**判定（模块别名 +
    直接导入名），并补 4 条用例钉住。
-6. **ADR-0024 D5-3 修订**（实施后**代码评审**发现）—— ADR 仍称错误经
+6. **启动期脱敏配置摘要**（票面 #58 裁决承诺「随启动日志接入」，实施时未接，
+   **代码评审后补做**）—— 落在 **lifespan 启动期**而非组合层：容器部署
+   （`uvicorn ...:app`）与本地调试（`python -m apps.api.main`）**两条路径共用**
+   该 lifespan，每进程只打一次，且在 `configure_logging()` **之后**（JSON / 文本
+   格式正确）。内容为**全量脱敏视图** —— 脱敏视图是保证不含明文的安全出口，
+   全量打出去排障时什么都看得到，不必维护「关键字段清单」。
+7. **ADR-0024 D5-3 修订**（实施后**代码评审**发现）—— ADR 仍称错误经
    `sanitize_validation_error()` 重建（已改为内部原语 `_redacted_details()` /
    `_aggregate_validation_error()`），且新增的「错误消息补环境变量名」未落 ADR。
    已在该 ADR 的**修订**栏与 D5-3 条目中显式记录（`CLAUDE.md` §5.8：
@@ -519,3 +529,4 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 * CI 容器网络的服务名放行 —— 由 `EA_ALLOW_REMOTE_HOSTS` 承担，CI 需**显式声明**；
 * RabbitMQ / Milvus / MinIO 的应用侧配置项与客户端 —— 随各自客户端模块落地；
 * 运行时配置 / 配置中心 / 热更新 / Vault 集成 —— 本阶段范围外（规格 Out of Scope）。
+* **`settings.py` 的模块拆分**（当前 832 行，一个模块承担「模型定义 / 模型级规则 / 错误装饰与聚合 / 字段校验器」四种变化原因）—— **仍挂账**：属**结构性重构**，应在「配置面稳定之后」做；Phase 1 接认证 / 租户配置会立刻再改这块，现在拆是白工。

@@ -434,7 +434,10 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 依赖字段自身已出错的规则**跳过**，避免自相矛盾的两条提示）、
 `apps/api/main.py`（组合层把**应用对象**交给 uvicorn，**不再以字符串目标二次导入**
 应用模块 —— 后者会在导入期再构造一份配置，导致「监听地址」与 `app.state.settings`
-不是同一份对象）。
+不是同一份对象）、
+`application/api/app.py`（**lifespan 启动期**输出**脱敏配置摘要**
+`extra={"config": settings.redacted()}` —— 27 字段全量、机密项为 `***`；
+容器部署与本地调试**两条路径共用**该 lifespan，每进程一次 —— 排障不必去猜环境变量）。
 **配置项清单**（27 项）：`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
 `EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
 `EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、

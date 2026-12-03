@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+import logging
+from typing import Any
+
 import pytest
 from asgi_lifespan import LifespanManager
 
@@ -220,3 +223,39 @@ async def test_配置连接串后Redis资源随生命周期启用与释放() -> 
         assert app.state.redis.configured is True
 
     assert app.state.redis.configured is False
+
+
+@pytest.mark.asyncio
+async def test_启动期输出脱敏配置摘要(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """启动期输出**实际生效的配置** —— 排障不必去猜环境变量。
+
+    机密项必须是**掩码**，明文口令**绝不能**出现在日志里
+    （``CLAUDE.md`` §4 红线 11 / 14）。
+    """
+    配置 = settings.build_app_settings(
+        log_level="INFO",
+        database_url="postgresql://tester:绝密口令@127.0.0.1:15432/test_db",
+        redis_url="redis://:绝密口令@127.0.0.1:16379/0",
+    )
+    app = create_app(配置)
+
+    with caplog.at_level(logging.INFO):
+        async with LifespanManager(app):
+            pass
+
+    摘要日志 = [
+        记录
+        for 记录 in caplog.records
+        if 记录.getMessage() == "进程配置已加载（机密项已脱敏）"
+    ]
+    assert 摘要日志, "启动期必须输出配置摘要"
+
+    视图: dict[str, Any] = 摘要日志[0].config  # type: ignore[attr-defined]
+    assert 视图["environment"] == "testing"
+    assert 视图["port"] == 0
+    assert 视图["database_url"] == "***"
+    assert 视图["redis_url"] == "***"
+    assert "绝密口令" not in str(视图)
+    assert "绝密口令" not in caplog.text
