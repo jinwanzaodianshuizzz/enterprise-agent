@@ -28,7 +28,7 @@
 | `EA-05E01-T01` | [#39](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/39) | 跨层请求上下文载体（`shared/request_context.py`） | 无（可立即开始） | **已实现**（已提交 `e27fc8a`、未关票） |
 | `EA-05E01-T02` | [#40](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/40) | 请求上下文接入中间件（建立 / 双写 / 清理 + `new_uuid7()`） | #39 | **已实现**（已提交 `3e8a05c`、未关票） |
 | `EA-05E01-T03` | [#41](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/41) | 日志与 Request ID 自动关联（`RequestIdFilter`） | #39、#40 | **已实现**（已提交 `cd8416c`、未关票） |
-| `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | 未开工 |
+| `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | **已实现**（已提交 `b1d3eab`、未关票） |
 | `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | 未开工 |
 | `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | 未开工 |
 | `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | 未开工 |
@@ -38,8 +38,8 @@
 > 依赖边已用 GitHub **原生 blocked-by** 表达 —— 前置票未关闭时，后续票在前沿
 > 视图中不可领取。
 
-**当前前沿**：#39 / #40 / #41 均已实现（未关票）→ 下一张可开工的是
-**#42（T04）**，其前置 #40 / #41 的代码已就位。
+**当前前沿**：#39 / #40 / #41 / #42 均已实现（未关票）→ 下一张可开工的是
+**#43（T05）**，其前置 #39 / #42 的代码已就位。
 
 > 票的**关闭**由项目负责人决定，不由实现者代办。
 >
@@ -60,7 +60,7 @@
 
 **可立即开始**：`#39`（无前置，是唯一的收敛起点）—— **已实现**。
 **下一步**：`#40`（依赖 #39）—— **已实现**；其后 `#41` —— **已实现**；
-当前可开工的是 **`#42`（T04）**。
+其后 `#42` —— **已实现**；当前可开工的是 **`#43`（T05）**。
 **#41 与 #42 串行**：`#42` 需要 `#41` 已把 Filter 接入 `configure_logging` ——
 两者都改 `infrastructure/logging/setup.py`，并行会冲突，故显式串行。
 **#43 / #44** 在核心行为落地后并行推进；**#45** 收尾。
@@ -538,8 +538,9 @@ ASGI 调用）。
 3. **T03** —— 挂 Filter；此后任意层级日志自动带 `request_id`。
    **已实现 `cd8416c`**
 4. **T04** —— 两处刻意的行为修正（去重 / 脱敏），触及本阶段唯一的安全
-   红线（口令进日志）。**← 当前前沿**
+   红线（口令进日志）。**已实现 `b1d3eab`**
 5. **T05** / **T06** —— 可并行：前者是静态守卫，后者是跨切面端到端验收。
+   **← 当前前沿（T05）**
 6. **T07** —— 收尾同步文档。
 
 ---
@@ -548,8 +549,8 @@ ASGI 调用）。
 
 | # | 事项 | 处理位置 | 说明 |
 |---|---|---|---|
-| 1 | `uvicorn.error` 记录器上 Filter 的**挂载位置**（记录器级 vs handler 级） | T04 | 规格已定「挂在 `uvicorn.error` 记录器上」。实现时注意 `configure_logging` 会清空该记录器的 handler 并置 `propagate=True`，因此**记录器级** Filter 是让 uvicorn 自己的 `logger.error(...)` 生效的唯一位置；T04 验收标准已写明。 |
-| 2 | 异常「已记录」标记的**载体形态**（异常对象属性 / 弱引用集合 / 其他） | T04 | 规格只要求「跨层标记」，未规定形态。实现时选**不引入内存泄漏**的形态（异常对象属性最简），并在票内说明取舍。 |
+| 1 | `uvicorn.error` 记录器上 Filter 的**挂载位置**（记录器级 vs handler 级） | T04 | 规格已定「挂在 `uvicorn.error` 记录器上」。实现时注意 `configure_logging` 会清空该记录器的 handler 并置 `propagate=True`，因此**记录器级** Filter 是让 uvicorn 自己的 `logger.error(...)` 生效的唯一位置；T04 验收标准已写明。**已落地**：记录器级，`configure_logging` 幂等挂载（先摘旧再挂新）。 |
+| 2 | 异常「已记录」标记的**载体形态**（异常对象属性 / 弱引用集合 / 其他） | T04 | 规格只要求「跨层标记」，未规定形态。实现时选**不引入内存泄漏**的形态（异常对象属性最简），并在票内说明取舍。**已落地**：异常对象私有属性 `_enterprise_agent_logged`。取舍 —— **内置异常实例不支持弱引用**（`weakref.ref(RuntimeError())` 抛 `TypeError`），弱引用集合方案不成立；异常实例自带 `__dict__`，属性标记最简且不引入任何生命周期管理（标记随实例走，实例回收即消失）。 |
 | 3 | 异常去重的**端到端可观测性** | T04、T06 | 进程内 ASGI 调用**不经过** uvicorn 的 `run_asgi`，因此「uvicorn 那条重复记录被丢弃」只能在**单元层**用过滤器直接判定（T14）；T06 的端到端断言只能覆盖「应用层只记一条」。报告须如实区分这两层。 |
-| 4 | `shared/exceptions/` 里标记原语的**模块落位** | T04 | 规格写「`shared/exceptions/`（增量）」。允许在该包内新增子模块或并入 `__init__.py`，但必须保持 `shared/` 内**不定义 Protocol / ABC**（D7）。 |
+| 4 | `shared/exceptions/` 里标记原语的**模块落位** | T04 | 规格写「`shared/exceptions/`（增量）」。允许在该包内新增子模块或并入 `__init__.py`，但必须保持 `shared/` 内**不定义 Protocol / ABC**（D7）。**已落地**：新增子模块 `shared/exceptions/logging_markers.py`，`__init__.py` 只做导出（沿用包内既有「只放跨层基类 + 导出」的写法）。 |
 | 5 | 是否需要为「上下文缺失」提供**兜底日志字段** | T01、T03 | 规格明确「无上下文时不写该字段，不写空值」—— 已定，实现时不得改。 |
