@@ -1,0 +1,277 @@
+"""``runtime.worker`` / ``runtime.worker_lease`` 的 Repository
+（Phase 0.5C-01 · EA-05C01-T06 · Issue #22）。
+
+**契约**（Spec D6）：方法接收外部传入的 ``AsyncSession``、不开事务、
+不吞异常、**不返回裸 ORM 对象**。
+
+**``fencing_token`` 的取值**：模型上**不设** ``server_default``
+（DDL 事实）—— 序列 ``runtime.fencing_token_seq`` 由**写入方显式**
+``nextval`` 取值。本模块提供 :func:`next_fencing_token` 作为唯一的
+取值入口（保证全局单调递增、无读-改-写竞争），但**取值与写入分离**：
+Repository 不代业务方决定何时取号。
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
+from enterprise_agent.runtime.worker.models import Worker, WorkerLease, WorkerStatus
+
+__all__ = [
+    "WorkerLeaseRecord",
+    "WorkerLeaseRepository",
+    "WorkerRecord",
+    "WorkerRepository",
+    "next_fencing_token",
+]
+
+#: ``fencing_token`` 的序列名（DDL：``runtime.fencing_token_seq``）。
+FENCING_TOKEN_SEQUENCE = "runtime.fencing_token_seq"
+
+
+@dataclass(frozen=True)
+class WorkerRecord:
+    """Worker 实例的领域值对象。"""
+
+    id: uuid.UUID
+    pool_type: str
+    instance_id: str
+    hostname: str | None
+    status: str
+    max_concurrency: int | None
+    capabilities: dict[str, Any] | None
+    started_at: datetime
+    last_heartbeat_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkerLeaseRecord:
+    """Worker 租约的领域值对象。"""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    worker_id: uuid.UUID
+    task_id: uuid.UUID
+    run_id: uuid.UUID | None
+    fencing_token: int
+    heartbeat_at: datetime
+    expires_at: datetime
+    acquired_at: datetime
+    released_at: datetime | None
+    created_at: datetime
+
+
+def _to_worker_record(obj: Worker) -> WorkerRecord:
+    """ORM 对象 → 领域值对象。"""
+    return WorkerRecord(
+        id=obj.id,
+        pool_type=obj.pool_type,
+        instance_id=obj.instance_id,
+        hostname=obj.hostname,
+        status=obj.status,
+        max_concurrency=obj.max_concurrency,
+        capabilities=obj.capabilities,
+        started_at=obj.started_at,
+        last_heartbeat_at=obj.last_heartbeat_at,
+        created_at=obj.created_at,
+        updated_at=obj.updated_at,
+    )
+
+
+def _to_lease_record(obj: WorkerLease) -> WorkerLeaseRecord:
+    """ORM 对象 → 领域值对象。"""
+    return WorkerLeaseRecord(
+        id=obj.id,
+        tenant_id=obj.tenant_id,
+        worker_id=obj.worker_id,
+        task_id=obj.task_id,
+        run_id=obj.run_id,
+        fencing_token=obj.fencing_token,
+        heartbeat_at=obj.heartbeat_at,
+        expires_at=obj.expires_at,
+        acquired_at=obj.acquired_at,
+        released_at=obj.released_at,
+        created_at=obj.created_at,
+    )
+
+
+class WorkerRepository(Repository[Worker, WorkerRecord]):
+    """Worker 仓储。"""
+
+    model = Worker
+    entity_name = "Worker"
+
+    def __init__(self) -> None:
+        """构造仓储（转换函数固定为模块内的 ``_to_worker_record``）。"""
+        super().__init__(_to_worker_record)
+
+    async def create(
+        self,
+        session: AsyncSession,
+        *,
+        pool_type: str,
+        instance_id: str,
+        hostname: str | None = None,
+        max_concurrency: int | None = None,
+        capabilities: dict[str, Any] | None = None,
+    ) -> WorkerRecord:
+        """登记一个 Worker（**不提交**）。"""
+        obj = Worker(
+            pool_type=pool_type,
+            instance_id=instance_id,
+            hostname=hostname,
+            max_concurrency=max_concurrency,
+            capabilities=capabilities,
+            status=WorkerStatus.IDLE.value,
+        )
+        session.add(obj)
+        await session.flush()
+        return _to_worker_record(obj)
+
+    async def find_by_instance_id(
+        self, session: AsyncSession, instance_id: str
+    ) -> WorkerRecord | None:
+        """按 ``instance_id`` 查找 Worker（该列唯一）。"""
+        result = await session.execute(
+            select(Worker).where(Worker.instance_id == instance_id)
+        )
+        obj = result.scalar_one_or_none()
+        return None if obj is None else _to_worker_record(obj)
+
+    async def heartbeat(
+        self, session: AsyncSession, worker_id: uuid.UUID, *, at: datetime
+    ) -> bool:
+        """更新心跳时间 —— 由**受影响行数**判定成败。
+
+        **不实现**心跳超时的失联判定（属 Lease / Heartbeat 业务逻辑，
+        本阶段只提供数据访问）。
+        """
+        result = await session.execute(
+            update(Worker).where(Worker.id == worker_id).values(last_heartbeat_at=at)
+        )
+        return affected_rows(result) == 1
+
+    async def update_status(
+        self, session: AsyncSession, worker_id: uuid.UUID, *, to_status: str
+    ) -> bool:
+        """条件更新 Worker 状态 —— 由**受影响行数**判定成败。"""
+        result = await session.execute(
+            update(Worker).where(Worker.id == worker_id).values(status=to_status)
+        )
+        return affected_rows(result) == 1
+
+
+class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
+    """Worker 租约仓储。"""
+
+    model = WorkerLease
+    entity_name = "Worker 租约"
+
+    def __init__(self) -> None:
+        """构造仓储（转换函数固定为模块内的 ``_to_lease_record``）。"""
+        super().__init__(_to_lease_record)
+
+    async def create(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        worker_id: uuid.UUID,
+        task_id: uuid.UUID,
+        fencing_token: int,
+        expires_at: datetime,
+        run_id: uuid.UUID | None = None,
+    ) -> WorkerLeaseRecord:
+        """新建租约（**不提交**）。
+
+        ``fencing_token`` 由调用方用 :func:`next_fencing_token` 取得后显式传入 ——
+        模型上**没有**默认值，数据库也不兜底。
+        """
+        obj = WorkerLease(
+            tenant_id=tenant_id,
+            worker_id=worker_id,
+            task_id=task_id,
+            run_id=run_id,
+            fencing_token=fencing_token,
+            expires_at=expires_at,
+        )
+        session.add(obj)
+        await session.flush()
+        return _to_lease_record(obj)
+
+    async def renew(
+        self,
+        session: AsyncSession,
+        lease_id: uuid.UUID,
+        *,
+        fencing_token: int,
+        expires_at: datetime,
+        heartbeat_at: datetime,
+    ) -> bool:
+        """续租 —— **带 fencing_token 校验**的条件更新。
+
+        **过期 Worker 不得续租**（CLAUDE.md §5.9）：``fencing_token``
+        不匹配说明本 Worker 的租约代次已过期，受影响行数为 ``0``，
+        调用方据此判定续租失败。
+        """
+        result = await session.execute(
+            update(WorkerLease)
+            .where(
+                WorkerLease.id == lease_id,
+                WorkerLease.fencing_token == fencing_token,
+                WorkerLease.released_at.is_(None),
+            )
+            .values(expires_at=expires_at, heartbeat_at=heartbeat_at)
+        )
+        return affected_rows(result) == 1
+
+    async def release(
+        self, session: AsyncSession, lease_id: uuid.UUID, *, fencing_token: int
+    ) -> bool:
+        """释放租约 —— **带 fencing_token 校验**的条件更新。"""
+        result = await session.execute(
+            update(WorkerLease)
+            .where(
+                WorkerLease.id == lease_id,
+                WorkerLease.fencing_token == fencing_token,
+                WorkerLease.released_at.is_(None),
+            )
+            .values(released_at=datetime.now(UTC))
+        )
+        return affected_rows(result) == 1
+
+    async def list_active_by_worker(
+        self, session: AsyncSession, worker_id: uuid.UUID
+    ) -> list[WorkerLeaseRecord]:
+        """列出 Worker 的**未释放**租约。"""
+        result = await session.execute(
+            select(WorkerLease)
+            .where(WorkerLease.worker_id == worker_id, WorkerLease.released_at.is_(None))
+            .order_by(WorkerLease.fencing_token)
+        )
+        return [_to_lease_record(row) for row in result.scalars().all()]
+
+
+async def next_fencing_token(session: AsyncSession) -> int:
+    """从序列 ``runtime.fencing_token_seq`` 取下一个 fencing token。
+
+    **必须由写入方显式调用**（模型与 DDL 都**没有**默认值）：
+    序列保证全局单调递增且无读-改-写竞争 —— 若由应用层「查最大值 + 1」
+    取号，并发下必然产生重复。
+
+    :param session: 外部传入的会话。
+    :return: 新的 fencing token。
+    """
+    result = await session.execute(
+        text(f"SELECT nextval('{FENCING_TOKEN_SEQUENCE}')")
+    )
+    return int(result.scalar_one())

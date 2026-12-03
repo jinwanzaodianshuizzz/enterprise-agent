@@ -11,9 +11,12 @@
 这里**不放** autouse 的环境断言 —— unit 层用例不依赖任何外部服务，
 不应因为数据库实例配置有误而失败。
 
-尚未落地的模块（Redis / RabbitMQ / Milvus / MinIO）
+尚未落地的模块（RabbitMQ / Milvus / MinIO）
 **不预留**夹具 —— 等对应模块真正开发时再按当时的接口形状补，
 避免写出与最终接口对不上的空壳夹具。
+
+Redis 已有专属夹具（``tests/integration/redis/conftest.py``）——
+独立测试实例、逐用例 key 前缀、失败留痕。
 """
 
 from __future__ import annotations

@@ -1,10 +1,19 @@
 """进程级配置（``Settings``）的单元测试。
 
 覆盖：默认值、环境变量加载、来源列表解析、按环境的派生策略、生产环境约束、
-数据库连接配置（ADR-0022）。
+数据库连接配置（ADR-0022），以及 Phase 0.5F-01 新增的：
+
+* **校验错误可定位与多错聚合**（EA-05F01-T02 · Issue #56）；
+* **环境隔离矩阵与两条启动期护栏**（EA-05F01-T03 · Issue #57）。
 """
 
 from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -186,6 +195,36 @@ def test_数据库连接串空串视为未配置() -> None:
     assert 配置.database_url is None
 
 
+def test_数据库连接串格式合法时通过() -> None:
+    """合法连接串正常构造。"""
+    配置 = Settings(database_url="postgresql://tester:pw@127.0.0.1:5432/test_db")
+
+    assert 配置.database_url is not None
+
+
+@pytest.mark.parametrize(
+    ("连接串", "关键词"),
+    [
+        ("postgresql://tester:pw@/test_db", "主机名"),
+        ("postgresql://tester:pw@127.0.0.1:5432/", "库名"),
+        ("postgresql://tester:pw@127.0.0.1:不是端口/test_db", "端口"),
+        ("postgresql://tester:pw@127.0.0.1:99999/test_db", "端口"),
+        ("postgresql://tester:pw@127.0.0.1:0/test_db", "端口"),
+    ],
+)
+def test_数据库连接串格式非法时拒绝启动(连接串: str, 关键词: str) -> None:
+    """**格式五项**（方言 / scheme / host / port / db）缺一即拒绝（规格 D8）。
+
+    错误消息必须**点名变量**并说明**缺了什么** —— 运维据此直接改连接串。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(database_url=连接串)
+
+    文本 = str(异常.value)
+    assert "EA_DATABASE_URL" in 文本
+    assert 关键词 in 文本
+
+
 def test_生产环境必须配置数据库连接串() -> None:
     """生产环境缺连接串直接拒绝启动（ADR-0022 D2）。"""
     with pytest.raises(ValidationError):
@@ -228,3 +267,277 @@ def test_env文件不被加载(tmp_path, monkeypatch) -> None:  # type: ignore[n
     配置 = Settings()
 
     assert 配置.port == 8000
+
+
+# --------------------------------------------------------------------------------------
+# 校验错误可定位与多错聚合
+# （Phase 0.5F-01 · EA-05F01-T02 · Issue #56）
+# --------------------------------------------------------------------------------------
+
+
+def test_生产缺数据库连接串的错误点名变量名() -> None:
+    """错误消息必须点名**是哪个变量** —— 不用翻源码定位（规格 D8）。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(environment=Environment.PRODUCTION)
+
+    文本 = str(异常.value)
+    assert "EA_DATABASE_URL" in 文本
+    assert "生产环境" in 文本
+
+
+@pytest.mark.parametrize("环境", [Environment.DEVELOPMENT, Environment.TESTING])
+def test_非生产环境缺数据库连接串不报错(环境: Environment) -> None:
+    """「没配」与「配错了」是两件事 —— 前者不是错误（规格 D8）。"""
+    配置 = Settings(environment=环境)
+
+    assert 配置.database_url is None
+
+
+@pytest.mark.parametrize(
+    ("参数", "变量名"),
+    [
+        ({"database_url": "mysql://tester:pw@127.0.0.1:3306/db"}, "EA_DATABASE_URL"),
+        ({"redis_url": "http://tester:pw@127.0.0.1:6379/0"}, "EA_REDIS_URL"),
+        ({"port": "不是数字"}, "EA_PORT"),
+        ({"cors_origins": "[不是 JSON"}, "EA_CORS_ORIGINS"),
+        ({"redis_max_connections": 0}, "EA_REDIS_MAX_CONNECTIONS"),
+    ],
+)
+def test_非法配置值的错误可定位(参数: dict[str, Any], 变量名: str) -> None:
+    """每一类非法配置都必须给出**变量名 + 原因**。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(**参数)
+
+    assert 变量名 in str(异常.value)
+
+
+def test_生产CORS禁令的错误点名两个变量() -> None:
+    """生产环境禁止「通配来源 + 携带凭据」（ADR-0020 D7）。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment=Environment.PRODUCTION,
+            cors_origins=["*"],
+            cors_allow_credentials=True,
+        )
+
+    文本 = str(异常.value)
+    assert "EA_CORS_ORIGINS" in 文本
+    assert "EA_CORS_ALLOW_CREDENTIALS" in 文本
+
+
+def test_多个字段级错误一次性报出() -> None:
+    """字段级错误由 pydantic 自动聚合 —— 一次改一个启一次的试错不该发生。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(port="不是数字", redis_max_connections=0)
+
+    明细 = 异常.value.errors()
+    assert len(明细) == 2
+    assert {错误["loc"][0] for 错误 in 明细} == {"port", "redis_max_connections"}
+
+
+def test_字段级错误与模型级错误共存不互吞() -> None:
+    """**模型级规则失败时字段级错误不得被吞掉**（规格 D8 / 验收项 A11）。
+
+    pydantic 的模型级校验器只在字段全部合法后才运行 —— 字段一旦出错，
+    模型级规则**根本没被执行**。本用例钉住聚合行为：两类错误一次性报出。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(environment=Environment.PRODUCTION, redis_url="http://tester:pw@h:6379/0")
+
+    明细 = 异常.value.errors()
+    字段级 = [错误 for 错误 in 明细 if 错误["loc"]]
+    模型级 = [错误 for 错误 in 明细 if not 错误["loc"]]
+
+    assert len(字段级) == 1
+    assert len(模型级) == 1
+    assert 字段级[0]["loc"] == ("redis_url",)
+    assert "EA_DATABASE_URL" in 模型级[0]["msg"]
+
+
+def test_非机密字段的诊断上下文原样保留() -> None:
+    """脱敏不得吞掉诊断信息 —— 阈值 ``ctx`` 必须原样保留（规格 D6(3)）。"""
+    with pytest.raises(ValidationError) as 异常:
+        Settings(redis_max_connections=0)
+
+    错误 = 异常.value.errors()[0]
+    assert 错误["ctx"]["ge"] == 1
+    assert 错误["input"] == 0
+
+
+def test_可选配置缺失不报错但配错必报错() -> None:
+    """「没配」不报错；「配错了」必须报错（规格 D8 / 验收项 A12）。"""
+    assert Settings().redis_url is None
+
+    with pytest.raises(ValidationError):
+        Settings(redis_url="http://tester:pw@127.0.0.1:6379/0")
+
+
+def test_非法配置在导入期即失败进程起不来() -> None:
+    """**构造期即失败** —— 进程起不来，而不是「起得来但一查就炸」。
+
+    用**子进程**验证：ASGI 加载目标在**导入期**构造配置，配置非法时
+    导入直接失败，进程以非零码退出（规格 D8）。
+    """
+    环境 = {键: 值 for 键, 值 in os.environ.items() if not 键.startswith("EA_")}
+    环境["EA_PORT"] = "不是数字"
+
+    结果 = subprocess.run(
+        [sys.executable, "-c", "import enterprise_agent.application.api.main"],
+        env=环境,
+        capture_output=True,
+        text=True,
+        cwd=str(Path(__file__).resolve().parents[2]),
+    )
+
+    assert 结果.returncode != 0, "非法配置必须让进程起不来"
+    assert "EA_PORT" in 结果.stderr
+
+
+# --------------------------------------------------------------------------------------
+# 环境隔离矩阵与两条启动期护栏
+# （Phase 0.5F-01 · EA-05F01-T03 · Issue #57）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("环境", "文档", "日志", "细节"),
+    [
+        (Environment.DEVELOPMENT, True, False, True),
+        (Environment.TESTING, True, False, True),
+        (Environment.PRODUCTION, False, True, False),
+    ],
+)
+def test_环境矩阵的开关三行(
+    环境: Environment, 文档: bool, 日志: bool, 细节: bool
+) -> None:
+    """环境矩阵的每一格都有实现与用例对应（规格 D5）。"""
+    配置 = Settings(environment=环境, database_url=测试连接串)
+
+    assert 配置.openapi_docs_enabled is 文档
+    assert 配置.use_json_logging is 日志
+    assert 配置.include_error_details is 细节
+
+
+@pytest.mark.parametrize("环境", [Environment.DEVELOPMENT, Environment.PRODUCTION])
+def test_开发与生产环境的连接目标不受本机限制(环境: Environment) -> None:
+    """「仅限本机」只约束 testing 环境（规格 D5）。"""
+    配置 = Settings(
+        environment=环境,
+        database_url="postgresql://tester:pw@db.example.com:5432/test_db",
+    )
+
+    assert 配置.database_url is not None
+
+
+@pytest.mark.parametrize(
+    ("参数", "变量名"),
+    [
+        ({"database_url": "postgresql://tester:pw@db.example.com:5432/test_db"}, "EA_DATABASE_URL"),
+        ({"redis_url": "redis://:pw@db.example.com:6379/0"}, "EA_REDIS_URL"),
+    ],
+)
+def test_testing环境拒绝连非本机地址(参数: dict[str, Any], 变量名: str) -> None:
+    """护栏一 —— testing 环境默认**禁止**连非本机地址。
+
+    一次手滑的 ``EA_DATABASE_URL`` 就可能让测试连到生产库（规格 D5）。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(environment=Environment.TESTING, **参数)
+
+    文本 = str(异常.value)
+    assert 变量名 in 文本
+    assert "EA_ALLOW_REMOTE_HOSTS" in 文本
+
+
+@pytest.mark.parametrize("主机", ["127.0.0.1", "localhost", "[::1]"])
+def test_testing环境允许连本机地址(主机: str) -> None:
+    """本机地址集合放行（``127.0.0.1`` / ``localhost`` / ``::1``）。"""
+    配置 = Settings(
+        environment=Environment.TESTING,
+        database_url=f"postgresql://tester:pw@{主机}:5432/test_db",
+    )
+
+    assert 配置.database_url is not None
+
+
+def test_testing环境显式放行后可连非本机地址() -> None:
+    """逃逸开关 —— **默认禁止，例外需显式声明**（规格 D5 护栏一）。"""
+    配置 = Settings(
+        environment=Environment.TESTING,
+        database_url="postgresql://tester:pw@db.example.com:5432/test_db",
+        allow_remote_hosts=["db.example.com"],
+    )
+
+    assert 配置.allow_remote_hosts == ["db.example.com"]
+
+
+def test_放行开关默认不放行任何主机() -> None:
+    """默认拒绝 —— 放行清单默认为空。"""
+    assert Settings().allow_remote_hosts == []
+
+
+def test_放行开关可由环境变量提供(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``EA_ALLOW_REMOTE_HOSTS`` 用逗号分隔的主机清单。"""
+    monkeypatch.setenv("EA_ALLOW_REMOTE_HOSTS", "db.example.com, cache.example.com")
+
+    配置 = Settings(environment=Environment.TESTING)
+
+    assert 配置.allow_remote_hosts == ["db.example.com", "cache.example.com"]
+
+
+def test_放行开关留空视为未设置(monkeypatch: pytest.MonkeyPatch) -> None:
+    """空串 = 未设置 = 不放行任何主机。"""
+    monkeypatch.setenv("EA_ALLOW_REMOTE_HOSTS", "")
+
+    配置 = Settings(environment=Environment.TESTING)
+
+    assert 配置.allow_remote_hosts == []
+
+
+def test_生产环境拒绝显式开启文档() -> None:
+    """护栏二 —— 生产接口文档属信息暴露，由配置**拒绝**（规格 D5）。
+
+    默认关闭只是「恰好」挡住 —— 显式环境变量能把它打开。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment=Environment.PRODUCTION,
+            database_url=测试连接串,
+            enable_openapi_docs=True,
+        )
+
+    文本 = str(异常.value)
+    assert "EA_ENABLE_OPENAPI_DOCS" in 文本
+    assert "生产环境" in 文本
+
+
+def test_生产环境文档留空即通过() -> None:
+    """留空 = 由环境自动决定 = 生产关闭文档（不是错误）。"""
+    配置 = Settings(
+        environment=Environment.PRODUCTION,
+        database_url=测试连接串,
+        enable_openapi_docs=None,
+    )
+
+    assert 配置.openapi_docs_enabled is False
+
+
+def test_不按环境加载配置文件() -> None:
+    """**不引入**按环境加载不同配置文件的能力（规格 D5「不做」条目）。"""
+    assert Settings.model_config.get("env_file") is None
+
+
+def test_运行期改环境变量不影响已启动进程(monkeypatch: pytest.MonkeyPatch) -> None:
+    """配置在进程生命周期内**不可变**（规格 D7(1) / #58 验收项）。
+
+    已构造的配置对象**不跟随**环境变量变化 —— 运行期改环境变量只影响
+    **之后**新建的实例。
+    """
+    monkeypatch.setenv("EA_PORT", "9101")
+    配置 = Settings()
+
+    monkeypatch.setenv("EA_PORT", "9999")
+
+    assert 配置.port == 9101, "已启动进程的配置不得随环境变量变化"
+    assert Settings().port == 9999, "新构造的实例才读新的环境变量"
+

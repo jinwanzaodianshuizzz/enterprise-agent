@@ -10,6 +10,10 @@ Phase 0.5B 起，数据库资源（连接池）在这里登记：
 真正的 TCP 连接在第一次执行语句时才发生（ADR-0022 D3）。
 因此「数据库此刻不可用」不会让进程起不来，但进程退出时连接池会被释放。
 
+Phase 0.5D-01 起，Redis 资源同样在这里登记：登记的是**连接池与客户端对象**，
+不是已建立的连接 —— redis-py 的连接池也是惰性的（Spec D3）。
+两条资源共用同一套「建立 → 使用 → 释放」机制。
+
 本模块提供的是**集中管理**机制（建立 → 使用 → 释放）：
 接入新的基础设施客户端时在这里登记资源即可，不需要改动生命周期骨架。
 """
@@ -22,6 +26,7 @@ from typing import Protocol, runtime_checkable
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
+from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 logger = logging.getLogger(__name__)
 
@@ -123,12 +128,17 @@ def build_resources(settings: Settings) -> list[ManagedResource]:
     """构造应用默认资源集合。
 
     Phase 0.5B 起包含数据库连接池资源（ADR-0022）。
+    Phase 0.5D-01 起追加 Redis 资源（Issue #32 / Spec D4）——
+    登记顺序固定为 ``AppResources → DatabaseResource → RedisResource``，
+    释放时自动逆序。
+
     未配置 ``EA_DATABASE_URL`` 时，数据库资源保持「未启用」状态，
-    不建立引擎也不报错 —— 开发与单元测试环境无需数据库即可启动。
+    不建立引擎也不报错；未配置 ``EA_REDIS_URL`` 时 Redis 资源同样
+    「未启用」—— 开发与单元测试环境无需数据库 / Redis 即可启动。
 
     :param settings: 进程配置。
     """
-    return [AppResources(settings), DatabaseResource(settings)]
+    return [AppResources(settings), DatabaseResource(settings), RedisResource(settings)]
 
 
 def find_database_resource(resources: Sequence[ManagedResource]) -> DatabaseResource:
@@ -143,10 +153,25 @@ def find_database_resource(resources: Sequence[ManagedResource]) -> DatabaseReso
     raise RuntimeError("资源集合中缺少数据库资源 —— build_resources 装配异常")
 
 
+def find_redis_resource(resources: Sequence[ManagedResource]) -> RedisResource:
+    """从资源集合中取出 Redis 资源。
+
+    与 :func:`find_database_resource` 同构。
+
+    :param resources: 资源集合（通常来自 :func:`build_resources`）。
+    :raises RuntimeError: 集合中没有 Redis 资源 —— 装配异常。
+    """
+    for resource in resources:
+        if isinstance(resource, RedisResource):
+            return resource
+    raise RuntimeError("资源集合中缺少 Redis 资源 —— build_resources 装配异常")
+
+
 __all__ = [
     "AppResources",
     "ManagedResource",
     "ResourceManager",
     "build_resources",
     "find_database_resource",
+    "find_redis_resource",
 ]

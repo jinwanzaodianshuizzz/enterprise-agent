@@ -4,7 +4,10 @@
 
 * 面向调用方的安全信息 —— ``message`` / ``code`` / ``category``；
 * 内部诊断信息 —— ``details`` 与堆栈，只进日志，不进 HTTP 响应
-  （``CLAUDE.md`` §4 红线 14、§5.6）。
+  （``CLAUDE.md`` §4 红线 14、§5.6）；
+* **异常日志标记原语** —— 「该异常已被应用层记录过」这一事实，由接入层
+  写入、由基础设施层读取（Phase 0.5E-01 · EA-05E01-T04），详见
+  :mod:`enterprise_agent.shared.exceptions.logging_markers`。
 
 **协议专属语义不上浮到本模块**：HTTP 状态码、业务语义异常（认证失败、权限拒绝等）
 属于各层自己的语义，应留在对应层内 —— HTTP 接入层的语义异常见
@@ -20,6 +23,10 @@ from __future__ import annotations
 from typing import Any
 
 from enterprise_agent.shared.enums import ErrorCategory
+from enterprise_agent.shared.exceptions.logging_markers import (
+    is_exception_logged,
+    mark_exception_logged,
+)
 
 
 class EnterpriseAgentError(Exception):
@@ -58,4 +65,28 @@ class EnterpriseAgentError(Exception):
         self.details: dict[str, Any] = details or {}
 
 
-__all__ = ["EnterpriseAgentError"]
+class ResourceNotFoundError(EnterpriseAgentError):
+    """目标资源不存在。
+
+    **为什么在 ``shared/``**：Repository 的 ``get_by_id`` 语义（不存在即业务错误）
+    被 Runtime 层与 Application 层 IAM 仓储**共同使用** ——
+    它是真正跨层的语义，且**不带任何协议概念**（无 HTTP 状态码）。
+
+    **它让「找不到」与「数据库故障」可区分**（Spec D6）：前者抛本异常，
+    后者（连接失败、约束冲突、序列化失败等）由 SQLAlchemy / psycopg 抛出，
+    Repository **不捕获、不包装**（包装会掩盖故障类型）。
+
+    HTTP 接入层有同名的 :class:`~enterprise_agent.application.api.exceptions.ResourceNotFoundError`
+    （带状态码），两者是**不同层**的类型，不要混用。
+    """
+
+    code = ErrorCategory.RESOURCE_NOT_FOUND.value
+    category = ErrorCategory.RESOURCE_NOT_FOUND
+
+
+__all__ = [
+    "EnterpriseAgentError",
+    "ResourceNotFoundError",
+    "is_exception_logged",
+    "mark_exception_logged",
+]

@@ -37,6 +37,11 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from ... import settings
 from .design_spec import DesignSpec, load_design_spec
+from .orm_fixtures import (  # noqa: F401 —— 作为夹具在此重新导出
+    db_engine,
+    db_session,
+    standalone_session_factory,
+)
 from .paths import BUSINESS_SCHEMAS, INIT_SQL, REPO_ROOT
 from .row_factory import RowFactory
 from .safety import (

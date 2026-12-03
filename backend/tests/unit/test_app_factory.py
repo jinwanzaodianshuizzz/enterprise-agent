@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from fastapi import FastAPI
 
@@ -98,3 +100,85 @@ def test_生产环境不注册文档路由() -> None:
     assert app.openapi_url is None
     assert app.docs_url is None
     assert app.redoc_url is None
+
+
+# --------------------------------------------------------------------------------------
+# 进程内单一配置实例
+# （Phase 0.5F-01 · EA-05F01-T04 · Issue #58）
+# --------------------------------------------------------------------------------------
+
+
+def test_组合层启动路径只构造一份配置(monkeypatch: pytest.MonkeyPatch) -> None:
+    """组合层入口的启动路径里，配置实例数**恰为 1**（验收项 A18）。
+
+    改造前：组合层构造一份用于监听与日志，再以**字符串目标**二次导入
+    应用模块，该模块在**导入期**又构造一份 —— 两份配置从不是同一个对象。
+    """
+    from apps.api import main as api_main
+
+    计数: list[Settings] = []
+
+    class 计数配置(Settings):  # type: ignore[misc, valid-type]
+        """记录每次构造的配置实例。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            计数.append(self)
+
+    捕获: dict[str, Any] = {}
+
+    def 假启动(*args: Any, **kwargs: Any) -> None:
+        捕获["应用"] = args[0] if args else kwargs.get("app")
+
+    monkeypatch.setattr(api_main, "Settings", 计数配置)
+    monkeypatch.setattr("uvicorn.run", 假启动)
+    monkeypatch.setattr(api_main, "configure_logging", lambda _配置: None)
+
+    api_main.main()
+
+    assert len(计数) == 1, f"配置被构造了 {len(计数)} 次，进程内应当只有一份"
+    assert 捕获["应用"].state.settings is 计数[0]
+
+
+def test_ASGI加载目标只构造一次配置(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ASGI 加载目标路径下同样**只构造一次**（不回归）。"""
+    import importlib
+
+    import enterprise_agent.application.api.main as asgi_main
+
+    计数: list[Settings] = []
+    原始初始化 = Settings.__init__
+
+    def 计数初始化(self: Settings, *args: Any, **kwargs: Any) -> None:
+        计数.append(self)
+        原始初始化(self, *args, **kwargs)
+
+    monkeypatch.setattr(Settings, "__init__", 计数初始化)
+
+    importlib.reload(asgi_main)
+
+    assert len(计数) == 1, f"配置被构造了 {len(计数)} 次，进程内应当只有一份"
+    assert asgi_main.app.state.settings is 计数[0]
+
+
+def test_组合层启动路径不依赖字符串目标(monkeypatch: pytest.MonkeyPatch) -> None:
+    """交给 ASGI 服务器的必须是**应用对象**，不是字符串目标。
+
+    字符串目标会让服务器**二次导入**应用模块 —— 导入期再造一份配置。
+    """
+    from apps.api import main as api_main
+
+    捕获: dict[str, Any] = {}
+
+    def 假启动(*args: Any, **kwargs: Any) -> None:
+        捕获["参数"] = args
+        捕获["关键字"] = kwargs
+
+    monkeypatch.setattr("uvicorn.run", 假启动)
+    monkeypatch.setattr(api_main, "configure_logging", lambda _配置: None)
+
+    api_main.main()
+
+    assert 捕获["参数"], "应用对象必须以位置参数交给 ASGI 服务器"
+    assert isinstance(捕获["参数"][0], FastAPI)
+    assert "enterprise_agent.application.api.main:app" not in str(捕获)

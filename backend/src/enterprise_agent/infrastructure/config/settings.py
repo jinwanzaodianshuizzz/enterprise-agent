@@ -1,5 +1,7 @@
 """进程级配置入口（``Settings``）。
 
+（Phase 0.5F-01 · EA-05F01-T02 / EA-05F01-T03 · Issue #56 / #57）
+
 **定位**：进程启动参数（环境、端口、日志、CORS 白名单等），来源是**环境变量**，
 前缀 ``EA_*``。五个 Worker 进程与 API 进程共用同一份读取路径。
 
@@ -14,17 +16,55 @@
 **为什么放在 ``infrastructure/`` 而不是 ``application/``**：Worker 进程也要读这份配置，
 放进 Application Layer 会让 Worker 反向依赖上层，违反 ``CLAUDE.md`` §3 的依赖方向
 （ADR-0020 D3）。
+
+**环境矩阵**（规格 D5）—— "各环境有何不同"只有**这一张表**，不再散落在代码里：
+
+======================  ====================  ====================  ====================
+维度                    development          testing               production
+======================  ====================  ====================  ====================
+OpenAPI 文档            默认开启（可显式关闭）  默认开启              **默认关闭；显式开启
+                                                                一律拒绝**（护栏二）
+JSON 结构化日志         默认关闭（可显式开启）  默认关闭              默认开启（可显式关闭）
+错误响应含内部细节      是                    是                    **恒否**（不可配置）
+``EA_DATABASE_URL``     可空（未启用数据库）   可空                  **必填**
+``EA_REDIS_URL``        可空（未启用 Redis）   可空                  可空（**不强制** ——
+                                                                非事实来源）
+数据库 / Redis 连接目标  任意                  **仅限本机**（护栏一）  任意
+CORS 通配来源 + 携带凭据 允许                  允许                  **拒绝**
+======================  ====================  ====================  ====================
+
+**两条启动期护栏**（规格 D5）—— 均为**拒绝启动**，不是运行期告警：
+
+* **护栏一**：``testing`` 环境的连接目标（``EA_DATABASE_URL`` /
+  ``EA_REDIS_URL`` 的 host）必须落在本机集合；确需连别处时，
+  显式设置 ``EA_ALLOW_REMOTE_HOSTS=<host1,host2>`` 放行
+  —— 与测试侧 ``EA_TEST_ALLOW_NONLOCAL_ADMIN`` 同构：**默认禁止，例外需显式声明**；
+* **护栏二**：``production`` 环境**拒绝显式开启** OpenAPI 文档
+  —— 默认关闭只是"恰好"挡住，显式环境变量能把它打开，而生产接口文档属信息暴露。
+
+**校验与聚合**（规格 D8）—— 构造期失败即拒绝启动，且**一次报出全部问题**：
+字段级错误与模型级错误**共存不互吞**（见 :func:`_aggregate_validation_error`）。
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from enterprise_agent.infrastructure.redaction import (
+    REDACTED_MASK,
+    is_secret_path,
+    redacted_view,
+)
+from enterprise_agent.infrastructure.redis.client import parse_redis_url
 
 #: 默认允许的前端来源 —— 开发环境前端地址（Vue dev server）。
 DEFAULT_CORS_ORIGINS: list[str] = ["http://localhost:5173"]
@@ -33,6 +73,429 @@ DEFAULT_CORS_ORIGINS: list[str] = ["http://localhost:5173"]
 #: ``postgres://`` 是历史写法，一并接受（规范化在
 #: :mod:`enterprise_agent.infrastructure.database.engine` 中完成）。
 ALLOWED_DATABASE_DIALECTS = frozenset({"postgresql", "postgres", "postgresql+psycopg"})
+
+#: **本机地址集合** —— ``testing`` 环境的连接目标护栏（规格 D5 护栏一）。
+#:
+#: 与测试侧的 :data:`tests.settings.LOCAL_HOSTS` 同口径：``127.0.0.1`` /
+#: ``localhost`` / ``::1`` 三种写法都算本机。
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: **补充清单** —— 「类型不是机密、但内容仍需脱敏」的字段登记处（当前为空）。
+#:
+#: 机密字段的判定**以类型为准**（:func:`is_secret_field`）：字段类型是
+#: 机密类型即自动受保护，**无需任何登记**。本清单只承担剩下的那部分场景
+#: —— 类型看着不机密、内容却仍是敏感值（例如需整体脱敏的复合值）。
+#:
+#: **为什么保留一个空清单**：将来出现此类字段时有处可登记，
+#: 且不必为此改动机密判定机制。
+#:
+#: pydantic 的 ``hide_input_in_errors=True`` **只影响 ``str(异常)``**；
+#: ``ValidationError.errors()`` / ``.json()`` 仍带原始 ``input``，
+#: 而这两者才是异常处理器实际记录与序列化用的形态。
+#: 因此在 :meth:`Settings._validate_and_aggregate` 里统一改写。
+SUPPLEMENTARY_SECRET_FIELDS: frozenset[str] = frozenset()
+
+
+def _with_env_var_name(msg: str, loc: tuple[Any, ...], model: type[BaseSettings]) -> str:
+    """给**顶层字段**的错误消息补上环境变量名。
+
+    **为什么**：规格 D8 要求错误消息「点名是哪个变量」—— pydantic 原生的
+    字段级错误只给出**字段名**（``port``），运维看到的是「哪个配置项配错了」，
+    而不是「该设哪个环境变量」。补上 ``EA_PORT`` 后，错误消息可直接照抄到
+    环境变量上排查。
+
+    **只补顶层字段** —— 嵌套模型里的字段没有对应的环境变量，
+    补了反而误导。
+    """
+    if len(loc) != 1 or not isinstance(loc[0], str):
+        return msg
+    if loc[0] not in model.model_fields:
+        return msg
+    # **前缀取自模型自身** —— 变量名规则（``env_prefix`` + 字段名大写）只
+    # 在模型配置里声明一处，此处不另写一份字面量。
+    prefix = model.model_config.get("env_prefix") or ""
+    var_name = f"{prefix}{loc[0].upper()}"
+    if var_name in msg:
+        return msg
+    return f"{msg}（环境变量 {var_name}）"
+
+
+def _redacted_details(
+    exc: ValidationError,
+    model: type[BaseSettings],
+) -> list[InitErrorDetails]:
+    """把校验错误里的**机密输入值**换成占位符，返回可重建的明细。
+
+    **为什么需要它**：pydantic 的 ``hide_input_in_errors=True`` 只让
+    ``str(exc)`` 不回显 ``input_value``；但 ``exc.errors()`` 与
+    ``exc.json()`` 仍带**明文连接串**（含口令）—— 而异常处理器与日志
+    记录的恰恰是这两个形态。实测：连接串校验失败时，
+    ``exc.errors()[0]["input"]`` 是完整的 ``redis://:明文口令@host/db``。
+
+    **改写方式**：用 ``ValidationError.from_exception_data`` 重建一份错误。
+
+    * **机密字段**（按**类型**判定，见 :func:`is_secret_field`）与
+      **模型级错误**（``loc`` 为空，``input`` 是整份输入字典）：
+      ``input`` 换成 :data:`~enterprise_agent.infrastructure.redaction.REDACTED_MASK`，
+      ``ctx`` 一并丢弃（``ctx`` 里可能夹带原始值）。
+    * **其余字段**：``type`` / ``loc`` / ``msg`` / ``ctx`` **原样保留** ——
+      例如 ``greater_than_equal`` 的阈值 ``ctx``（``{"ge": 1}``）是有效的
+      诊断信息，不该因为脱敏而丢失。
+
+    :param exc: 原始校验错误。
+    :param model: 字段所属的模型类（用于类型驱动的机密判定）。
+    """
+    details: list[InitErrorDetails] = []
+    for err in exc.errors():
+        loc = tuple(err.get("loc", ()))
+        # **按路径判定**，不只看首段 —— 机密字段可能位于嵌套模型里
+        # （见 :func:`is_secret_path`）。模型级错误（``loc`` 为空）的
+        # ``input`` 是整份输入，同样按机密处理。
+        #
+        # **错误类型必须一并传入** —— ``missing``（字段缺失）的 ``input``
+        # 是**父级的整个值**（含同级的机密字段明文），判定口径与其他
+        # 错误类型不同（见 :func:`is_secret_path` 的说明）。
+        is_secret = not loc or is_secret_path(
+            model, loc, SUPPLEMENTARY_SECRET_FIELDS, err["type"]
+        )
+        if is_secret:
+            details.append(
+                InitErrorDetails(
+                    type=PydanticCustomError(
+                        err["type"], _with_env_var_name(err["msg"], loc, model)
+                    ),
+                    loc=loc,
+                    input=REDACTED_MASK,
+                )
+            )
+        else:
+            # **保留 ctx** —— 例如 ``greater_than_equal`` 的阈值
+            # （``{"ge": 1}``）是有效的诊断信息，不该因为脱敏而丢失。
+            details.append(
+                InitErrorDetails(
+                    type=PydanticCustomError(
+                        err["type"],
+                        _with_env_var_name(err["msg"], loc, model),
+                        err.get("ctx") or {},
+                    ),
+                    loc=loc,
+                    input=err.get("input"),
+                )
+            )
+    return details
+
+
+def sanitize_validation_error(
+    exc: ValidationError,
+    model: type[BaseSettings] | None = None,
+) -> ValidationError:
+    """把校验错误里的**机密输入值**换成占位符。
+
+    **为什么需要它**：pydantic 的 ``hide_input_in_errors=True`` 只让
+    ``str(exc)`` 不回显 ``input_value``；但 ``exc.errors()`` 与
+    ``exc.json()`` 仍带**明文连接串**（含口令）—— 而异常处理器与日志
+    记录的恰恰是这两个形态。
+
+    :param exc: 原始校验错误。
+    :param model: 字段所属的模型类（用于类型驱动的机密判定）；
+        ``None`` 时按本模块的 :class:`Settings` 处理。
+    :return: 输入值已脱敏的等价错误。
+    """
+    target_model = model if model is not None else Settings
+    return ValidationError.from_exception_data(exc.title, _redacted_details(exc, target_model))
+
+
+# --------------------------------------------------------------------------------------
+# 模型级规则 —— 「跨字段」的约束，集中在一处求值（规格 D8）
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _FieldView:
+    """模型级规则求值用的**字段视图**。
+
+    **两种形态**：
+
+    * **已校验视图** —— 字段值是 pydantic 校验后的类型（``bool`` / 枚举 / 列表）；
+    * **原始视图** —— 字段值是「构造参数 / 环境变量」的原始形态（多为字符串），
+      缺省字段回落到**字段默认值**。
+
+    规则对两种形态用**同一套取值辅助函数**，因此不必写两份规则 ——
+    字段级错误发生时，模型级规则仍能在**原始值**上求值（这正是
+    「字段级错误与模型级错误共存」的前提）。
+    """
+
+    value_getter: Callable[[str], Any]
+    errored_fields: frozenset[str]
+
+    def get(self, name: str) -> Any:
+        """取字段值。"""
+        return self.value_getter(name)
+
+    def has_error(self, name: str) -> bool:
+        """该字段是否**已有字段级错误**（已有则不再重复报规则错误）。"""
+        return name in self.errored_fields
+
+
+def _get_environment(view: _FieldView) -> Environment | None:
+    """取运行环境 —— 无法判定时返回 ``None``（不据此触发任何规则）。"""
+    value = view.get("environment")
+    if isinstance(value, Environment):
+        return value
+    if isinstance(value, str):
+        try:
+            return Environment(value.strip().lower())
+        except ValueError:
+            return None
+    return None
+
+
+def _get_bool(view: _FieldView, name: str) -> bool | None:
+    """取布尔值 —— 兼容**已校验的** ``bool`` 与**原始的**字符串。"""
+    value = view.get(name)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "t", "yes", "y", "on"}:
+            return True
+        if text in {"0", "false", "f", "no", "n", "off"}:
+            return False
+    return None
+
+
+def _parse_list_text(text: str, *, label: str) -> list[str]:
+    """把「逗号分隔或 JSON 数组」的文本解析成字符串列表。
+
+    **两种写法都支持** —— 运维最自然的是逗号分隔，JSON 数组也接受。
+
+    :param text: 已去空白、且**非空**的文本。
+    :param label: 出错时用于点名的配置项（写进错误消息）。
+    :return: 解析结果。
+    :raises ValueError: 文本是 JSON 但**非法**或**不是数组**。
+    """
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{label} 不是合法的 JSON 数组: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError(f"{label} 必须是列表")
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def _get_str_list(view: _FieldView, name: str) -> list[str]:
+    """取字符串列表 —— 兼容**已校验的**列表与**原始的**逗号分隔 / JSON 串。
+
+    **宽松口径**：解析不了就当作「空列表」，**不抛异常** ——
+    这里是模型级规则的取值辅助，字段级错误另有校验器负责报错。
+    """
+    value = view.get(name)
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            return _parse_list_text(text, label=name)
+        except ValueError:
+            return []
+    return []
+
+
+def _get_connection_string(view: _FieldView, name: str) -> str:
+    """取连接串原文 —— 兼容**已校验的** ``SecretStr`` 与**原始的**字符串。"""
+    value = view.get(name)
+    if value is None:
+        return ""
+    if isinstance(value, SecretStr):
+        return value.get_secret_value()
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _rule_production_requires_database(view: _FieldView) -> str | None:
+    """生产环境必须配置数据库连接串（ADR-0022 D2）。"""
+    if _get_environment(view) is not Environment.PRODUCTION:
+        return None
+    if view.has_error("database_url"):
+        return None
+    if _get_connection_string(view, "database_url").strip():
+        return None
+    return "生产环境必须配置 EA_DATABASE_URL（ADR-0022 D2）"
+
+
+def _rule_production_forbids_wildcard_cors(view: _FieldView) -> str | None:
+    """生产环境禁止「CORS 通配来源 + 携带凭据」组合（ADR-0020 D7）。"""
+    if _get_environment(view) is not Environment.PRODUCTION:
+        return None
+    if view.has_error("cors_origins") or view.has_error("cors_allow_credentials"):
+        return None
+    if "*" not in _get_str_list(view, "cors_origins"):
+        return None
+    if _get_bool(view, "cors_allow_credentials") is not True:
+        return None
+    return (
+        "生产环境禁止 CORS 通配来源与携带凭据同时开启"
+        "（EA_CORS_ORIGINS=* 与 EA_CORS_ALLOW_CREDENTIALS=true）（ADR-0020 D7）"
+    )
+
+
+def _rule_production_forbids_openapi(view: _FieldView) -> str | None:
+    """生产环境拒绝**显式**开启 OpenAPI 文档（规格 D5 护栏二）。
+
+    默认关闭只是「恰好」挡住 —— 显式环境变量能把它打开，
+    而生产接口文档属信息暴露，应由配置**拒绝**。
+    """
+    if _get_environment(view) is not Environment.PRODUCTION:
+        return None
+    if view.has_error("enable_openapi_docs"):
+        return None
+    if _get_bool(view, "enable_openapi_docs") is not True:
+        return None
+    return "生产环境禁止显式开启 OpenAPI 文档（EA_ENABLE_OPENAPI_DOCS=true）（规格 D5 护栏二）"
+
+
+def _rule_testing_local_only(view: _FieldView) -> str | None:
+    """testing 环境的连接目标必须是本机（规格 D5 护栏一）。
+
+    **默认禁止，例外需显式声明** —— 逃逸开关是 ``EA_ALLOW_REMOTE_HOSTS``
+    （逗号分隔的主机清单），与测试侧 ``EA_TEST_ALLOW_NONLOCAL_ADMIN`` 同构。
+    """
+    if _get_environment(view) is not Environment.TESTING:
+        return None
+    allowed = {host.strip().lower() for host in _get_str_list(view, "allow_remote_hosts")}
+    for var_name, field_name in (
+        ("EA_DATABASE_URL", "database_url"),
+        ("EA_REDIS_URL", "redis_url"),
+    ):
+        if view.has_error(field_name):
+            continue
+        text = _get_connection_string(view, field_name).strip()
+        if not text:
+            continue
+        try:
+            host = urlsplit(text).hostname
+        except ValueError:
+            continue
+        if not host:
+            continue
+        normalized = host.strip().lower()
+        if normalized in LOCAL_HOSTS or normalized in allowed:
+            continue
+        return (
+            f"testing 环境禁止连接非本机地址（{var_name} 指向 {host}）；"
+            "如确需连接，请显式设置 EA_ALLOW_REMOTE_HOSTS 列出该主机"
+            "（规格 D5 护栏一）"
+        )
+    return None
+
+
+#: 全部模型级规则 —— **一处**求值，顺序即报告顺序。
+MODEL_LEVEL_RULES: tuple[Callable[[_FieldView], str | None], ...] = (
+    _rule_production_requires_database,
+    _rule_production_forbids_wildcard_cors,
+    _rule_production_forbids_openapi,
+    _rule_testing_local_only,
+)
+
+
+def _collect_rule_errors(view: _FieldView) -> list[str]:
+    """求全部模型级规则，返回**全部**违规消息。"""
+    errors: list[str] = []
+    for rule in MODEL_LEVEL_RULES:
+        message = rule(view)
+        if message:
+            errors.append(message)
+    return errors
+
+
+def _instance_view(model: type[BaseSettings], instance: Any) -> _FieldView:
+    """构造**已校验**视图 —— 字段值是校验后的类型。"""
+
+    def getter(name: str) -> Any:
+        return getattr(instance, name, None)
+
+    return _FieldView(getter, frozenset())
+
+
+def _raw_view(
+    model: type[BaseSettings],
+    raw_data: Any,
+    errored_fields: frozenset[str],
+) -> _FieldView:
+    """构造**原始**视图 —— 字段值是构造参数 / 环境变量的原始形态。
+
+    **缺省字段回落字段默认值** —— 否则「未设置」与「设置为默认值」
+    会被混为一谈（例如 ``EA_CORS_ALLOW_CREDENTIALS`` 未设置时默认值为
+    ``True``，不回落默认值就会漏判「通配来源 + 凭据」这条规则）。
+    """
+    data: Mapping[str, Any] = raw_data if isinstance(raw_data, Mapping) else {}
+
+    def getter(name: str) -> Any:
+        if name in data:
+            return data[name]
+        field = model.model_fields.get(name)
+        if field is None:
+            return None
+        return field.get_default(call_default_factory=True)
+
+    return _FieldView(getter, errored_fields)
+
+
+def _errored_fields(exc: ValidationError) -> frozenset[str]:
+    """取**已有字段级错误**的顶层字段名集合。"""
+    fields: set[str] = set()
+    for err in exc.errors():
+        loc = err.get("loc") or ()
+        if loc and isinstance(loc[0], str):
+            fields.add(loc[0])
+    return frozenset(fields)
+
+
+def _rule_details(errors: Sequence[str]) -> list[InitErrorDetails]:
+    """把模型级错误消息转成可重建的明细。
+
+    ``loc`` 为空 —— 与 pydantic 原生的模型级错误形态一致；
+    ``input`` 一律换成掩码（模型级错误的 ``input`` 是**整份输入**，
+    含同级机密字段明文）。
+    """
+    return [
+        InitErrorDetails(
+            type=PydanticCustomError("value_error", message),
+            loc=(),
+            input=REDACTED_MASK,
+        )
+        for message in errors
+    ]
+
+
+def _aggregate_validation_error(
+    exc: ValidationError,
+    model: type[BaseSettings],
+    raw_data: Any,
+) -> ValidationError:
+    """把**字段级错误**与**模型级错误**聚合成**一份**异常。
+
+    **为什么要聚合**：pydantic 的模型级校验器只在字段全部合法后才运行 ——
+    字段一旦出错，模型级规则**根本没被执行**，运维改一个启一次、反复试错。
+    本函数在字段级错误存在时**仍按原始值求值模型级规则**，把两类错误
+    **一次性**报出。
+
+    **为什么模型级错误可以按原始值求值**：规则只依赖
+    「环境 / 连接串 / 开关」这几个字段，而它们的原始值（环境变量字符串）
+    与校验后的值语义一致；某个字段若已有字段级错误，则**跳过**依赖它的规则
+    （避免「既说格式非法、又说没配」这种自相矛盾的两条错误）。
+    """
+    field_details = _redacted_details(exc, model)
+    view = _raw_view(model, raw_data, _errored_fields(exc))
+    rule_errors = _collect_rule_errors(view)
+    return ValidationError.from_exception_data(
+        exc.title, [*field_details, *_rule_details(rule_errors)]
+    )
 
 
 class Environment(StrEnum):
@@ -71,10 +534,25 @@ class Settings(BaseSettings):
         # 若不忽略空串，pydantic 的 bool / int 解析会直接抛 ValidationError，
         # 进程在启动阶段就起不来（`.env.example` 对这两个开关的说明即为此义）。
         env_ignore_empty=True,
+        # **校验失败时不回显输入值** —— 连接串（数据库 / Redis）整体按机密承载，
+        # pydantic 默认会把 ``input_value`` 写进 ``ValidationError`` 的文本，
+        # 那会让**明文口令**随异常栈进入日志（``CLAUDE.md`` §4 红线 11 / 14）。
+        # 隐藏输入值后，错误文本里只剩字段名与本模块给出的说明。
+        hide_input_in_errors=True,
     )
 
     # —— 运行环境 ——
     environment: Environment = Environment.DEVELOPMENT
+
+    # —— 环境隔离（护栏开关）——
+    #: **testing 环境连接目标的放行主机清单**（规格 D5 护栏一）。
+    #:
+    #: testing 环境默认**禁止**连接非本机地址；确需连接时，在这里显式列出
+    #: 主机名（逗号分隔）。**默认禁止，例外需显式声明** ——
+    #: 与测试侧 ``EA_TEST_ALLOW_NONLOCAL_ADMIN`` 同构。
+    #:
+    #: 留空 = 未设置 = 不放行任何主机。CI 容器网络里的服务名即靠此开关放行。
+    allow_remote_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # —— 应用标识 ——
     app_name: str = "enterprise-agent"
@@ -131,9 +609,28 @@ class Settings(BaseSettings):
     #: 建立 TCP 连接的最长秒数（连接串里的口令错误等场景不会无限期挂起）。
     database_connect_timeout: int = 10
 
-    # ------------------------------------------------------------------
+    # —— Redis ——
+    #: 连接串（含口令）。**整体按机密处理** —— 与数据库连接串同口径：
+    #: 日志、异常栈、配置序列化里只会出现掩码（``CLAUDE.md`` §4 红线 11）。
+    #: 留空 = **未启用** Redis。
+    #:
+    #: **生产环境不强制配置** —— Redis 在基线 §13.4 中的定位是
+    #: 「缓存 / Pub/Sub / 限流 / 协调」，**不是事实来源**；
+    #: 强制必填只会制造「为了启动而配置一个用不上的依赖」的假仪式。
+    #: 缺失时的行为是「资源保持未启用」，与数据库的「生产必填」形成**有意的差别**。
+    redis_url: SecretStr | None = None
+    #: Redis 连接池最大连接数。
+    redis_max_connections: int = Field(default=10, ge=1)
+    #: 建立 TCP 连接的最长秒数。
+    redis_socket_connect_timeout: float = Field(default=5.0, gt=0)
+    #: 单次命令的 socket 读写超时秒数。
+    redis_socket_timeout: float = Field(default=5.0, gt=0)
+    #: 连接空闲多久后发送一次健康检查（秒）；``0`` 表示关闭。
+    redis_health_check_interval: int = Field(default=30, ge=0)
+
+    # --------------------------------------------------------------------------------------
     # 校验与派生属性
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------------------------------------
 
     @field_validator("log_json", "enable_openapi_docs", mode="before")
     @classmethod
@@ -163,23 +660,36 @@ class Settings(BaseSettings):
         text = value.strip()
         if not text:
             return list(DEFAULT_CORS_ORIGINS)
-        if text.startswith("["):
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"EA_CORS_ORIGINS 不是合法的 JSON 数组: {exc}") from exc
-        return [item.strip() for item in text.split(",") if item.strip()]
+        return _parse_list_text(text, label="EA_CORS_ORIGINS")
+
+    @field_validator("allow_remote_hosts", mode="before")
+    @classmethod
+    def _parse_allow_remote_hosts(cls, value: Any) -> Any:
+        """把 ``EA_ALLOW_REMOTE_HOSTS`` 解析成主机清单。
+
+        逗号分隔为主（运维最自然的写法），JSON 数组也接受。
+
+        留空 = 未设置 = **不放行任何主机** —— 护栏的默认值是「拒绝」，
+        不是「放行」。
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return []
+        return _parse_list_text(text, label="EA_ALLOW_REMOTE_HOSTS")
 
     @field_validator("database_url")
     @classmethod
     def _check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
-        """校验连接串的方言。
+        """校验连接串的**格式** —— 方言 / scheme / host / port / db。
 
-        **只校验方言，不校验可达性** —— 连接串写错必须在启动阶段暴露，
+        **只校验格式，不校验可达性** —— 连接串写错必须在启动阶段暴露，
         但数据库此刻是否在线不属于配置层能判断的事（那属于运行期）。
+        校验口径与 Redis 侧一致（规格 D8）：**格式五项齐全**才算合法。
 
         口令在连接串内部，整体由 ``SecretStr`` 承载；这里读取明文仅用于
-        取协议头，异常信息里**不回显连接串本身**。
+        取协议头与主机信息，异常信息里**不回显连接串本身**。
         """
         if value is None:
             return None
@@ -187,40 +697,99 @@ class Settings(BaseSettings):
         if not raw:
             return None
         try:
-            scheme = urlsplit(raw).scheme.lower()
+            parts = urlsplit(raw)
         except ValueError as exc:
             raise ValueError(f"EA_DATABASE_URL 不是合法的连接串: {exc}") from exc
+        scheme = parts.scheme.lower()
         if scheme not in ALLOWED_DATABASE_DIALECTS:
             raise ValueError(
                 f"EA_DATABASE_URL 只支持 PostgreSQL 方言，收到: {scheme or '（空）'}"
             )
+        if not parts.hostname:
+            raise ValueError("EA_DATABASE_URL 缺少主机名")
+        try:
+            port = parts.port
+        except ValueError as exc:
+            # ``urlsplit`` 的 ``.port`` 在端口非整数 / 越界时抛 CPython 的
+            # 通用措辞，这里换成**点名配置项**的说法，便于直接定位。
+            raise ValueError(f"EA_DATABASE_URL 的端口不合法: {exc}") from exc
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("EA_DATABASE_URL 的端口必须落在 1..65535")
+        if not parts.path.lstrip("/"):
+            raise ValueError("EA_DATABASE_URL 缺少库名")
         return value
 
-    @model_validator(mode="after")
-    def _validate_production_cors(self) -> Settings:
-        """生产环境禁止「通配来源 + 携带凭据」组合。
+    @field_validator("redis_url")
+    @classmethod
+    def _check_redis_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """校验 Redis 连接串的**格式**。
 
-        浏览器规范下二者并存会被拒绝，且等于放弃了来源校验 ——
-        生产环境必须显式白名单（ADR-0020 D7）。
+        **只校验格式，不校验可达性** —— 连接串写错必须在启动阶段暴露，
+        但 Redis 此刻是否在线不属于配置层能判断的事（那属于运行期）。
+        与数据库连接串的校验口径一致（ADR-0022 D5 / Spec D2）。
+
+        校验规则由 :func:`parse_redis_url` 统一实现 —— 配置层与连接层
+        **共用同一份口径**，避免两处校验悄悄漂移。
+
+        口令在连接串内部，整体由 ``SecretStr`` 承载；异常信息里
+        **不回显连接串本身**，因此口令不会进入日志与异常栈。
         """
-        if (
-            self.environment is Environment.PRODUCTION
-            and "*" in self.cors_origins
-            and self.cors_allow_credentials
-        ):
-            raise ValueError("生产环境禁止 CORS 通配来源与携带凭据同时开启（ADR-0020 D7）")
-        return self
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        parse_redis_url(raw)
+        return value
 
-    @model_validator(mode="after")
-    def _validate_production_database(self) -> Settings:
-        """生产环境必须配置数据库连接串。
+    @model_validator(mode="wrap")
+    @classmethod
+    def _validate_and_aggregate(cls, data: Any, handler: Any) -> Settings:
+        """校验失败时**脱敏**并**聚合**全部错误。
 
-        没有连接串的进程在生产上是「起得来但一查就炸」——
-        不如在启动阶段直接拒绝（ADR-0022 D2）。
+        **为什么需要这一层**：
+
+        1. **脱敏** —— ``model_config`` 的 ``hide_input_in_errors=True``
+           只影响 ``str(异常)``；``ValidationError.errors()`` / ``.json()``
+           仍带明文连接串（含口令）—— 而异常处理器与日志记录的恰恰是
+           这两个形态。机密字段的判定**按字段类型**（见
+           :func:`is_secret_field`）—— 新增机密字段无需登记即可被脱敏。
+        2. **聚合** —— pydantic 的模型级校验器只在字段全部合法后才运行，
+           字段一旦出错，模型级规则**根本没被执行**。本层在字段级错误
+           存在时仍按原始值求值模型级规则，两类错误**一次性**报出
+           （规格 D8「多错聚合」）。
+
+        **异常类型不变**（仍是 ``ValidationError``），调用方无需感知差异。
         """
-        if self.is_production and self.database_url is None:
-            raise ValueError("生产环境必须配置 EA_DATABASE_URL（ADR-0022 D2）")
-        return self
+        try:
+            instance = cast(Settings, handler(data))
+        except ValidationError as exc:
+            raise _aggregate_validation_error(exc, cls, data) from None
+        rule_errors = _collect_rule_errors(_instance_view(cls, instance))
+        if rule_errors:
+            raise ValidationError.from_exception_data(
+                cls.__name__, _rule_details(rule_errors)
+            ) from None
+        return instance
+
+    def redacted(self) -> dict[str, Any]:
+        """返回**保证不含明文**的可打印配置视图。
+
+        * **机密字段**（按类型判定）→ :data:`REDACTED_MASK`；
+          未配置（``None``）时保持 ``None`` —— 「配没配」是有效诊断信息。
+        * **非机密字段** → **原样保留** —— 整份抹掉就没有诊断价值
+          （端口、日志级别、白名单都要能看见）。
+        * **嵌套模型** → 递归生成同样的视图。
+
+        用于启动日志、诊断输出与错误上报。
+
+        **按运行期实际类型判定**（``type(self)``）—— 派生模型新增的
+        机密字段同样受保护。
+
+        实现**委托共享契约** :func:`redacted_view` —— 视图的生成规则
+        与脱敏契约同源，不会出现「判定是一套、渲染是另一套」。
+        """
+        return redacted_view(self, SUPPLEMENTARY_SECRET_FIELDS)
 
     # —— 派生属性：把「按环境不同」的判断收敛到一处 ——
 
@@ -253,4 +822,11 @@ class Settings(BaseSettings):
         return not self.is_production
 
 
-__all__ = ["ALLOWED_DATABASE_DIALECTS", "DEFAULT_CORS_ORIGINS", "Environment", "Settings"]
+__all__ = [
+    "ALLOWED_DATABASE_DIALECTS",
+    "DEFAULT_CORS_ORIGINS",
+    "LOCAL_HOSTS",
+    "MODEL_LEVEL_RULES",
+    "Environment",
+    "Settings",
+]

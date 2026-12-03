@@ -39,7 +39,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from enterprise_agent.application.api.deps import get_settings
 from enterprise_agent.application.api.exceptions import status_for_exception
 from enterprise_agent.shared.enums import ErrorCategory
-from enterprise_agent.shared.exceptions import EnterpriseAgentError
+from enterprise_agent.shared.exceptions import EnterpriseAgentError, mark_exception_logged
 
 logger = logging.getLogger(__name__)
 
@@ -195,10 +195,15 @@ async def _handle_validation_error(request: Request, exc: Exception) -> JSONResp
 
     字段级细节只进日志：信封结构由 ADR-0020 锁定为四个字段，
     不擅自扩展（详见 Phase 0.4B 汇报「未解决问题」）。
+
+    **日志与响应的明细同源**：两者都用 :func:`_extract_field_details`
+    —— 只含 ``field`` / ``type`` / ``message``，**不含** pydantic 的
+    ``input``（用户提交的原值，例如口令）。既有实现把 ``exc.errors()``
+    整体写进日志，等于把用户原值落进日志文件（``CLAUDE.md`` §4 红线 14）。
     """
     assert isinstance(exc, RequestValidationError)
     logger.warning("请求参数校验失败 request_id=%s", _extract_request_id(request))
-    logger.debug("参数校验细节: %s", exc.errors())
+    logger.debug("参数校验细节: %s", _extract_field_details(exc))
     # 字段级校验信息属**调用方视角**（前端需要它指出是哪个字段不合法），
     # 与内部诊断信息不同，因此始终返回（ADR-0021 D2）。
     return _build_response(
@@ -261,6 +266,11 @@ class UnhandledExceptionMiddleware:
 
     **异常在发出响应后继续抛出**：服务器仍会记录它，测试客户端的
     ``raise_app_exceptions=True`` 语义也保持不变（ADR-0021 D5）。
+
+    **记录后给异常打「已记录」标记**：uvicorn 的 ``run_asgi`` 会**无条件**
+    再记一条 "Exception in ASGI application" —— 同一次故障出现两条记录，
+    排障时会被误判成「发生了两次故障」。打了标记，基础设施层就会丢弃
+    那条重复记录（未经过错误边界的异常照常保留 —— 绝不丢日志）。
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -287,10 +297,13 @@ class UnhandledExceptionMiddleware:
 
         try:
             await self.app(scope, receive, send_with_state)
-        except Exception:
+        except Exception as exc:
             if not response_started:
                 request = Request(scope, receive)
                 logger.exception("未处理异常 request_id=%s", _extract_request_id(request))
+                # 只有**本层确实记录过堆栈**才打标记 —— 响应已开始时本层
+                # 没有记录，那条 uvicorn 记录就是唯一的记录，不能丢。
+                mark_exception_logged(exc)
                 response = _build_response(
                     request,
                     status_code=500,

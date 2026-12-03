@@ -11,7 +11,7 @@
 | `compose.yaml` | 开发栈编排（项目名 `enterprise-agent-dev`） | ✅ |
 | `.env.example` | 环境变量模板（示例口令） | ✅ |
 | `.env` | **本地真实环境变量**（含真实口令） | ❌ 已被 `.gitignore` 忽略 |
-| `compose.test.yaml` | 测试专用 PostgreSQL 实例（项目名独立，端口 15432，数据在 tmpfs） | ✅ |
+| `compose.test.yaml` | 测试专用 PostgreSQL + Redis 实例（项目名独立，端口 15432 / 16379，数据在 tmpfs） | ✅ |
 
 首次使用：
 
@@ -178,8 +178,9 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 | 文件 | `compose.yaml` | `compose.test.yaml` |
 | 项目名 | `enterprise-agent-dev` | `enterprise-agent-test` |
 | PostgreSQL 端口 | 5432 | 15432 |
+| Redis 端口 | 6379 | 16379 |
 | 数据 | 命名卷，持久 | tmpfs，容器销毁即消失 |
-| 用途 | 本地开发 | 集成测试（每次跑新建临时库） |
+| 用途 | 本地开发 | 集成测试（每次跑新建临时库 / 逐用例 key 前缀） |
 
 两者项目名不同，因此 `docker compose ... down` 不会误删对方的容器与卷。
 
@@ -188,6 +189,58 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 > 后续已改为**不写 `container_name`**，容器名随项目名走（`enterprise-agent-test-postgres-test-1`），不会再出现跨项目名冲突。
 
 集成测试仍按 `backend/tests/settings.py` 的约定连接 15432 的测试实例，不受本栈影响。
+Redis 测试实例的地址与一次性口令同样只在 `backend/tests/settings.py` 中声明
+（`TEST_REDIS_URL`），测试只认 `EA_TEST_*` 前缀。
+
+## 应用侧变量样例（编排变量 → `EA_*`）
+
+应用进程（`backend/`）**只认 `EA_*` 前缀的环境变量**，且**不读 `.env` 文件**
+（ADR-0020 D6）。因此本地开发的做法是：把下面两套样例之一**由 shell 加载**，
+再启动应用 —— 本地与 Docker 部署**用同一套变量名**，差别只在值的来源。
+
+| 编排变量 | 应用侧变量 | 取值来源 |
+|---|---|---|
+| `POSTGRES_USER` | `EA_DATABASE_URL` | 用户名 |
+| `POSTGRES_PASSWORD` | `EA_DATABASE_URL` | 口令 |
+| `POSTGRES_DB` | `EA_DATABASE_URL` | 库名 |
+| `POSTGRES_HOST_PORT` | `EA_DATABASE_URL` | 端口 |
+| （固定） | `EA_DATABASE_URL` | 协议 `postgresql://` |
+| `REDIS_PASSWORD` | `EA_REDIS_URL` | 口令 |
+| `REDIS_HOST_PORT` | `EA_REDIS_URL` | 端口 |
+| （固定） | `EA_REDIS_URL` | 协议 `redis://` |
+
+RabbitMQ / MinIO / Milvus **目前没有对应的应用侧配置项** —— 它们的配置面随
+各自客户端模块一起落地。
+
+### 开发栈样例（`compose.yaml`，端口 5432 / 6379）
+
+```bash
+# 口径：把 deploy/compose/.env 里的实际值代进来；口令含 @ / : / / 等字符时
+# 必须做 URL 百分号编码。
+export EA_ENVIRONMENT=development
+export EA_DATABASE_URL='postgresql://enterprise_agent:CHANGE_ME@127.0.0.1:5432/enterprise_agent'
+export EA_REDIS_URL='redis://:CHANGE_ME@127.0.0.1:6379/0'
+export EA_LOG_LEVEL=INFO
+export EA_CORS_ORIGINS='http://localhost:5173'
+```
+
+### 测试栈样例（`compose.test.yaml`，端口 15432 / 16379）
+
+测试栈是**另一套完全独立的栈**（tmpfs、一次性口令、端口不同）。手工连测试栈时
+用这一套 —— 注意端口是 **15432 / 16379**，不是开发栈的 5432 / 6379：
+
+```bash
+export EA_ENVIRONMENT=testing
+export EA_DATABASE_URL='postgresql://ea_test:testpass@127.0.0.1:15432/postgres'
+export EA_REDIS_URL='redis://:redis-test-only-pw@127.0.0.1:16379/0'
+```
+
+> `testing` 环境的连接目标**默认只允许本机**（`127.0.0.1` / `localhost` / `::1`）——
+> 上面两套样例都是本机地址，无需额外开关。若确需连别处，显式设置
+> `EA_ALLOW_REMOTE_HOSTS=<host1,host2>` 放行（默认禁止，例外需显式声明）。
+
+> 样例中的口令是**占位值 / 测试栈的一次性口令**，不是任何环境的真实凭据。
+> 真实口令只写在被 `.gitignore` 忽略的 `deploy/compose/.env` 与本地 `backend/.env` 里。
 
 ## 验证结论（本机实测，Apple Silicon / Docker Desktop）
 
@@ -199,6 +252,7 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 - 命名卷持久化有效：重启 `minio` 后其卷内对象仍在。
 - `docker compose down`（不带 `-v`）后再 `up -d`，容器重建、数据卷保留。
 - 测试栈独立：项目名 `enterprise-agent-test`，PostgreSQL 监听 127.0.0.1:15432，与开发栈 5432 互不干扰；`backend/tests/integration/database` 测试集通过。
+- 测试栈 Redis 独立：`redis-test` 监听 127.0.0.1:16379（与开发栈 6379 互不干扰），数据在 tmpfs；`backend/tests/integration/redis` 测试集（14 项）对真实实例通过。
 - `deploy/compose/.env` 被 `.gitignore` 命中（`git check-ignore -v deploy/compose/.env`），仓库内不含真实口令。
 
 **未验证 / 需注意**：

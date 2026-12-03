@@ -322,7 +322,7 @@ enterprise-agent/
 │   │   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
 │   │   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
 │   │   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
-│   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability
+│   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability / redaction
 │   │   └── shared/       enums / exceptions / schemas / utils
 │   └── tests/         unit / integration / e2e / load
 ├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端）
@@ -347,6 +347,134 @@ enterprise-agent/
 连接池登记在 lifespan 上但**启动期不主动建连**（惰性）；生产环境缺 `EA_DATABASE_URL`
 直接拒绝启动。写路径走 `transaction()`，读路径走 `read_session()`（**绝不隐式提交**）。
 本阶段**不建 ORM 模型集** —— 只映射业务实际触碰的表（见 ADR-0022）。
+
+**Phase 0.5C-01 已落地（ORM 映射基线、业务层 Repository 与数据库测试守卫）**：
+`infrastructure/database/orm.py`（声明式 `Base`、公共列 Mixin、约束显式命名辅助）、
+首批 13 张表的 ORM 模型（`runtime/` 8 张 + `application/iam/` 2 张 + `application/config/` 3 张）、
+业务层 Repository（`runtime/<子包>/repository.py`、`application/iam/repository.py`）、
+`application/orm_registry.py`（**显式导入清单**式的模型装配入口）、
+`application/api/deps.py`（`get_session_factory` 只交出会话工厂、**不开会话**）、
+`apps/assembly.py`（组合层装配辅助 `DatabaseSessionProvider`）。
+**约束显式命名**（不依赖 `naming_convention`）；**全部业务表共享同一份 `MetaData`**，
+跨 Schema 外键用字符串形式声明。Repository **不开事务、不提交、不吞异常、不返回 ORM 对象**；
+并发写走条件更新并断言受影响行数。测试资产：`tests/integration/database/orm_fixtures.py`
+（快路径 `db_engine`/`db_session` + 独立库 `initialized_database`）、
+`orm_guard.py`（ORM ↔ DDL 混合比对守卫）、`tests/unit/test_orm_guard.py`、
+`tests/unit/test_architecture_imports.py`（**基于 `ast`** 的架构守卫：
+驱动直连 / 层级违规 / `create_all` / Alembic / 动态导入白名单）、
+`tests/unit/test_repository_contract.py`（**基于 `ast`** 的仓储契约守卫：
+无 `commit()`/`rollback()`、不吞异常、返回注解不得是 ORM 模型、不持有连接）。
+**未落地**：`app.*` 之外的 `approval.*` / `knowledge.*` 表映射、Worker 进程入口
+（`apps/agent_worker/` 等）、RabbitMQ / Milvus 客户端。
+表结构变更的唯一路径仍是**版本化 SQL 脚本**（ADR-0006 / ADR-0023 D13）。
+
+**Phase 0.5D-01 已落地（Redis 客户端与基础访问能力）**：
+`infrastructure/redis/client.py`（URL 解析、连接池与客户端创建）、
+`infrastructure/redis/resource.py`（`RedisResource`，与 `DatabaseResource` 同构）、
+`application/api/lifespan.py`（`build_resources()` 登记 `RedisResource`、
+`find_redis_resource()`）、`application/api/deps.py`（`get_redis_resource` /
+`get_redis_client`）、`app.state.redis`。
+配置项：`EA_REDIS_URL`（`SecretStr`，**留空 = 未启用**）+
+`EA_REDIS_MAX_CONNECTIONS` / `EA_REDIS_SOCKET_CONNECT_TIMEOUT` /
+`EA_REDIS_SOCKET_TIMEOUT` / `EA_REDIS_HEALTH_CHECK_INTERVAL`。
+**惰性连接**（构造不建 TCP 连接）；**Redis 不是事实来源** —— 生产环境
+**不强制**配置；**Redis 不纳入 readiness 判定，绝不影响 liveness**。
+访问面**只有**原生 `redis.asyncio.Redis` 客户端与 `ping()` —— 不封装
+Key-Value 读写、不建缓存框架。Redis SDK 的 import **只允许**出现在
+`infrastructure/redis/**`（架构守卫**规则五**按顶层包名前缀匹配，覆盖
+**全部**被扫描位置：业务包 / `shared/` / 其它基础设施子包 / 组合层）；
+业务层需要标注客户端类型时**经基础设施层**引用。**依赖不可用落 503**
+（`DependencyUnavailableError`）而非 500 —— Redis 生产不强制配置，
+「未启用」是部署形态而非代码缺陷。测试资产：`compose.test.yaml` 的
+`redis-test` 实例（tmpfs、端口 16379、独立一次性口令）、
+`tests/integration/redis/`（逐用例 key 前缀、`SCAN` 清理、失败留痕）。
+**未落地**：Redis 的任何业务语义（缓存策略 / Pub/Sub 封装 / Stream / 限流）、
+RabbitMQ / Milvus / MinIO 客户端。详见 ADR-0024。
+
+**Phase 0.5E-01 已落地（统一请求上下文与中间件）**：
+`shared/request_context.py`（`RequestContext` 冻结数据类 + `ContextVar` 持有者；
+字段集合是契约，恰为 `request_id` / `method` / `path` / `client_host`，**不承载**
+请求头 / 请求体 / query string / Cookie / 用户身份 / 租户）、`shared/exceptions/logging_markers.py`
+（异常「已被应用层记录」跨层标记）、`infrastructure/logging/request_id.py`
+（`RequestIdFilter`：记录**缺** `request_id` 时补写当前上下文，**不覆盖**既有
+`extra=` 显式值，无上下文时**不写空值**）、`infrastructure/logging/already_logged.py`
+（`AlreadyLoggedExceptionFilter`：丢弃应用层已记录过的那条 uvicorn 重复异常记录，
+**未经过错误边界的异常照常保留**）、`application/api/middleware.py`
+（`RequestContextMiddleware` 建立 / 双写 / 清理上下文 —— `scope["state"]` 与
+`ContextVar` 同源同值；ID 生成切 `new_uuid7()`；非法 / 超长 / **含空白**上游 ID
+**整体丢弃并替换**且**不回显** —— 含任何空白都算非法，**不裁剪后沿用**）、
+`application/api/errors.py`（校验失败日志改用既有字段级明细，
+**不回显用户原值**；未预期异常记录后打「已记录」标记并**照旧上抛**）。
+**不变量**：中间件注册顺序与职责边界不变；响应头 `X-Request-ID`、CORS
+`expose_headers`、上游合规 ID 沿用行为不变；`deps.get_request_id` 与错误信封
+`request_id` 语义不变；无新增依赖 / 配置项 / 表结构变更。
+**不落地**：认证与租户上下文、独立 Trace ID、SSE 请求上下文、限流与审计
+（属 Phase 1+）。本阶段**不新增 ADR**（与 ADR-0015 / 0020 / 0021 方向一致）。
+**测试资产**：`tests/unit/test_request_context.py`（上下文载体 / 中间件 /
+Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程内 ASGI
+端到端契约）、`tests/integration/api/test_uvicorn_real_server.py`（**真实 uvicorn
+进程**下验收异常去重 —— 起真实端口，`port=0` 由 OS 分配）、
+`tests/integration/api/test_middleware_contracts.py`（中间件注册顺序 / 访问日志
+不含 query string / 不采信代理头）。
+**遗留观察**（Phase 1+，无守护）：健康探针请求同样产生访问日志（噪声）；
+`AccessLogMiddleware` 不记录响应体大小。
+阶段规格与票面见 `docs/development/phase-0.5e-01-request-context-and-middleware.md`
+与 `docs/development/phase-0.5e-01-tickets.md`。
+
+**Phase 0.5F-01 已落地（统一配置管理与环境配置规范）**：
+`infrastructure/config/settings.py`（`Settings` —— 进程级配置**唯一入口**，
+27 个字段，变量名 `EA_<字段名大写>`；**不读 `.env`**、**不按环境加载配置文件**；
+三段优先级：构造参数 > 环境变量 > 默认值，空串视为「未设置」）、
+`infrastructure/redaction.py`（**类型驱动**的脱敏契约：机密类型字段自动受保护，
+掩码形态 `***`，无法安全脱敏时返回安全占位符 `<无法脱敏的连接串>`；
+判定原语 `is_secret_annotation` / `is_secret_field` / `is_secret_path` **公开**）、
+`infrastructure/config/settings.py` 的**模型级规则框架**（`MODEL_LEVEL_RULES`
+纯函数 + `_FieldView` 只读视图 —— 规则可在**原始输入**与**已校验实例**两种来源下求值，
+从而在 `mode="wrap"` 校验器内把字段级与模型级错误**合并成一条** `ValidationError`；
+依赖字段自身已出错的规则**跳过**，避免自相矛盾的两条提示）、
+`apps/api/main.py`（组合层把**应用对象**交给 uvicorn，**不再以字符串目标二次导入**
+应用模块 —— 后者会在导入期再构造一份配置，导致「监听地址」与 `app.state.settings`
+不是同一份对象）、
+`application/api/app.py`（**lifespan 启动期**输出**脱敏配置摘要**
+`extra={"config": settings.redacted()}` —— 27 字段全量、机密项为 `***`；
+容器部署与本地调试**两条路径共用**该 lifespan，每进程一次 —— 排障不必去猜环境变量）。
+**配置项清单**（27 项）：`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
+`EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
+`EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
+`EA_CORS_ALLOW_CREDENTIALS`、`EA_ENABLE_OPENAPI_DOCS`、`EA_REQUEST_ID_HEADER`、
+`EA_ACCEPT_INCOMING_REQUEST_ID`、`EA_MAX_REQUEST_ID_LENGTH`、`EA_DATABASE_URL`、
+`EA_DATABASE_POOL_SIZE`、`EA_DATABASE_MAX_OVERFLOW`、`EA_DATABASE_POOL_TIMEOUT`、
+`EA_DATABASE_POOL_RECYCLE`、`EA_DATABASE_CONNECT_TIMEOUT`、`EA_REDIS_URL`、
+`EA_REDIS_MAX_CONNECTIONS`、`EA_REDIS_SOCKET_CONNECT_TIMEOUT`、
+`EA_REDIS_SOCKET_TIMEOUT`、`EA_REDIS_HEALTH_CHECK_INTERVAL`。
+**环境矩阵摘要**（三环境 = dev / testing / production）：
+`testing` **默认只允许连本机地址**（`127.0.0.1` / `localhost` / `::1`），
+非本机需在 `EA_ALLOW_REMOTE_HOSTS` 中**显式列出**（空 = 不放行任何主机）；
+`production` **必须**配置 `EA_DATABASE_URL`，**禁止** `EA_CORS_ORIGINS=*` 与
+`EA_CORS_ALLOW_CREDENTIALS=true` 同时出现，**禁止**显式开启 OpenAPI 文档。
+**连接串格式校验**（构造期即失败，**不校验可达性**）：数据库连接串校验
+**方言 / scheme / host / port / db** 五项，Redis 连接串经 `parse_redis_url`
+校验同口径（协议 / 主机 / 端口 / 库号 / 拒绝 query 串）。
+**配置一致性守护**：`tests/unit/test_config_consistency.py`（模板 ↔ 模型**双向**对齐；
+**逐个**机密字段断言「可打印视图 / repr / 校验异常」三种形态均无明文；
+加载与优先级契约）、`tests/unit/test_architecture_imports.py` **规则七**
+（`ast` 静态判定：**除 `infrastructure/config/**` 外，生产代码
+（`src/` + `apps/`）不得直读环境变量**
+—— 按**名字绑定**识别 `os.environ` / `os.getenv` / `environ[...]` /
+`from os import environ` / `from os import getenv` / `import os as o` 等形态；
+测试侧的 `tests/settings.py` 是**合法的测试配置入口**，不在判定范围）。
+**不落地**：运行时配置中心 / 配置快照固化 / 热更新 / Vault 集成（属 Phase 1+ 与
+Phase 6）；RabbitMQ / Milvus / MinIO 的应用侧配置项（随各自客户端落地）；
+`EA_ALLOW_REMOTE_HOSTS` 仍按 host **精确匹配**（CIDR / 网段粒度**仍挂账**）。
+本阶段**不新增 ADR 文件**（D1 / D3 / D5 / D6 均为 ADR-0020 / 0021 / 0022 / 0024
+的具体化补齐）；**ADR-0024 已修订** D5-3 —— 错误重建路径改为
+`_redacted_details()` / `_aggregate_validation_error()`，模型级规则搬出
+pydantic 校验器集中求值，错误消息补「（环境变量 `EA_XXX`）」。
+**测试资产**：`tests/unit/test_settings.py`（错误可定位 / 多错聚合 / 环境矩阵 /
+两条启动期护栏 / 导入期失败）、`tests/unit/test_app_factory.py`（进程内**单一**
+配置实例）、`tests/unit/test_config_consistency.py`（配置一致性守护）。
+阶段规格与票面见 `docs/development/phase-0.5f-01-configuration-management.md`
+与 `docs/development/phase-0.5f-01-tickets.md`。
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
@@ -441,6 +569,9 @@ cd backend && uv run pytest tests/integration -q
 # 运行数据库集成测试
 cd backend && uv run pytest tests/integration/database -q
 
+# 运行 Redis 集成测试（需要 compose.test.yaml 的 redis-test 实例，本机 16379）
+cd backend && uv run pytest tests/integration/redis -q
+
 # 运行应用骨架契约测试（进程内 ASGI 调用，不依赖外部服务）
 cd backend && uv run pytest tests/integration/api -q
 
@@ -469,13 +600,14 @@ docker compose -f deploy/compose/compose.yaml exec -T postgres \
   psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 ```
 
-（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地），其余（redis / aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架与数据库访问基础层已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
+（后端工程位于 `backend/`，依赖管理使用 uv，导入路径为 `enterprise_agent.*`。依赖分组为 **test / integration / dev**（dev 通过 `include-group` 汇总 test 与 integration）。生产依赖现状：`uuid6` + `fastapi` / `uvicorn[standard]` / `pydantic` / `pydantic-settings`（Phase 0.4B 落地）+ `sqlalchemy[asyncio]` / `psycopg[binary]`（Phase 0.5B 落地）+ `redis`（Phase 0.5D-01 落地），其余（aio-pika / langgraph / langchain-core / langfuse / pymilvus / minio）按模块接入逐个落地。当前 **依赖分组、SQL 脚本、数据库测试设施、FastAPI 应用骨架、数据库访问基础层、Redis 客户端与统一请求上下文/中间件已落地**；**业务代码（Runtime / Harness / 业务路由）尚未落地**。`scripts/init_db.sql` 依赖 psql 的 `\ir` 元命令，只能用 psql 执行 —— **统一走容器内 psql**（见 §11 命令块）。`backend/.python-version` 固定 Python 3.11.15，`backend/uv.lock` 纳入版本控制。）
 
 **测试基础设施现状（Phase 0.2B-08B）**
 
 * **Marker 两轴正交**：层标记 `unit` / `integration` / `e2e` / `load`（一个用例有且只有一个）+ 类别标记 `contract` / `security` / `slow` / `database`（可零到多个叠加）。
 * **配置唯一入口**：`backend/tests/settings.py` —— 只读 `EA_TEST_*` 前缀变量，**不读** `DATABASE_URL` 等通用变量。
 * **PostgreSQL 隔离**：会话级独立临时库 + 逐用例事务回滚；失败用例（含 setup 阶段失败）保留现场并输出脱敏清理命令。护栏判定逻辑在 `backend/tests/integration/database/safety.py`（纯函数，有单元测试覆盖）。
+* **Redis 隔离**：`compose.test.yaml` 的独立 `redis-test` 实例（tmpfs、端口 16379、独立一次性口令）；**逐用例独立 key 前缀** `ea_test:<唯一 ID>:`，清理一律用 **`SCAN`** 迭代（**不用 `KEYS`** —— 会阻塞主线程）；失败用例（含 setup 阶段失败）**保留**现场并输出脱敏清理命令。夹具在 `backend/tests/integration/redis/conftest.py`。**不引入 `fakeredis`、不 mock Redis**。
 * **异步支持**：pytest-asyncio `strict` 模式 + function 级 event loop 作用域；异步夹具须用 `pytest_asyncio.fixture`。
 * **ASGI 测试能力**：`backend/tests/_support/asgi.py` 提供 `httpx.AsyncClient` + `ASGITransport` 的进程内调用封装；Phase 0.4B 已补 `app` 夹具（session 作用域，注入测试专用配置）。**不使用 `fastapi.testclient.TestClient`** —— starlette 1.10 起 `TestClient` 依赖 `httpx2`，与本仓库锁定的 `httpx` 家族分叉（见 SKILL §5.5 复核结论）。
 * **覆盖率**：统计范围限 `src/enterprise_agent`，当前无业务代码故无数据点；**不设阈值**（待有真实基线后再定）。

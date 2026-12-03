@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
@@ -13,9 +14,13 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from enterprise_agent.application.api.app import create_app
-from enterprise_agent.application.api.exceptions import ValidationError, status_for_exception
+from enterprise_agent.application.api.exceptions import (
+    DependencyUnavailableError,
+    ValidationError,
+    status_for_exception,
+)
 from enterprise_agent.infrastructure.config.settings import Environment
-from enterprise_agent.shared.exceptions import EnterpriseAgentError
+from enterprise_agent.shared.exceptions import EnterpriseAgentError, is_exception_logged
 
 from .. import settings
 from .._support.asgi import asgi_client
@@ -47,6 +52,13 @@ def _构造应用() -> FastAPI:
     @app.get("/_测试/未知异常")
     async def 未知异常路由() -> dict[str, str]:
         raise RuntimeError("内部细节：数据库口令 abc123")
+
+    @app.get("/_测试/依赖不可用")
+    async def 依赖不可用路由() -> dict[str, str]:
+        raise DependencyUnavailableError(
+            "Redis 未启用或已释放，相关能力当前不可用",
+            details={"原因": "Redis 客户端不可用：未配置 EA_REDIS_URL"},
+        )
 
     return app
 
@@ -132,6 +144,26 @@ async def test_业务异常返回对应状态与分类() -> None:
     _校验信封(主体)
     assert 主体["error"]["category"] == "VALIDATION_ERROR"
     assert 主体["error"]["message"] == "入参不合法"
+
+
+@pytest.mark.asyncio
+async def test_依赖不可用返回503且与上游失败可区分() -> None:
+    """依赖不可用 → 503；``code`` 与「上游返回失败」的 502 **可区分**。
+
+    两者共用 ``UPSTREAM_ERROR`` 分类（九个分类不新增），但语义不同 ——
+    调用方按 ``code`` 分支，不看 ``message`` 文本。
+    """
+    app = _构造应用()
+
+    async with asgi_client(app) as client:
+        response = await client.get("/_测试/依赖不可用")
+
+    assert response.status_code == 503
+    主体 = response.json()
+    _校验信封(主体)
+    assert 主体["error"]["category"] == "UPSTREAM_ERROR"
+    assert 主体["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert 主体["error"]["code"] != "UPSTREAM_ERROR"
 
 
 @pytest.mark.asyncio
@@ -252,3 +284,97 @@ async def test_校验失败附带字段级明细() -> None:
     assert all({"field", "type", "message"} <= set(项) for 项 in 字段明细)
     # 明细不得回显用户输入值
     assert "不是数字" not in str(字段明细)
+
+
+# --------------------------------------------------------------------------------------
+# 异常路径日志：校验脱敏 + 异常去重（Phase 0.5E-01 · EA-05E01-T04）
+# --------------------------------------------------------------------------------------
+
+#: 用作「用户提交的敏感原值」的哨兵串 —— 断言它不出现在任何日志里。
+_敏感原值 = "口令-SENTINEL-9f3a"
+
+
+@pytest.mark.asyncio
+async def test_校验失败日志不含用户输入原值(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """校验失败的日志**不回显**用户提交的原值（红线 14）。
+
+    既有实现把 ``exc.errors()`` 整体写进 DEBUG 日志，其中 ``input`` 就是
+    用户提交的原文 —— 口令一类的敏感值会直接落进日志。
+    """
+    app = _构造应用()
+
+    with caplog.at_level(logging.DEBUG):
+        async with asgi_client(app) as client:
+            response = await client.post("/_测试/校验", json={"数量": _敏感原值})
+
+    assert response.status_code == 422
+    assert _敏感原值 not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_校验失败日志明细与响应明细同源同口径(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """日志里的字段级明细与返回给调用方的明细**同源同口径**。
+
+    两处都只含 ``field`` / ``type`` / ``message``，不含 ``input`` ——
+    日志与响应体从此不会再出现用户提交的原值。
+    """
+    app = _构造应用()
+
+    with caplog.at_level(logging.DEBUG):
+        async with asgi_client(app) as client:
+            response = await client.post("/_测试/校验", json={"数量": "不是数字"})
+
+    字段明细 = response.json()["error"]["details"]["fields"]
+    assert 字段明细
+    for 项 in 字段明细:
+        assert 项["field"] in caplog.text
+        assert 项["type"] in caplog.text
+    assert "不是数字" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_未预期异常被打上已记录标记且照旧上抛() -> None:
+    """错误边界记录堆栈后给异常打「已记录」标记，异常**照旧上抛**。
+
+    标记让 uvicorn 不再重复记同一条；上抛语义不变（ADR-0021 D5）。
+    """
+    app = _构造应用()
+
+    async with asgi_client(app) as client:
+        with pytest.raises(RuntimeError) as 捕获:
+            await client.get("/_测试/未知异常")
+
+    assert is_exception_logged(捕获.value) is True
+
+
+@pytest.mark.asyncio
+async def test_未预期异常只记录一条且请求id三处同源(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """同一次故障**只有一条**应用层记录，且三处 ``request_id`` 同源。
+
+    「三处」= 错误信封 / 响应头 ``X-Request-ID`` / 异常日志 ——
+    三者必须指向同一次请求，否则排障时按 ID 检索会落空。
+    """
+    app = _构造应用()
+
+    with caplog.at_level(logging.INFO):
+        async with asgi_client(app, raise_app_exceptions=False) as client:
+            response = await client.get("/_测试/未知异常")
+
+    信封ID = response.json()["error"]["request_id"]
+    assert 信封ID
+    assert response.headers["x-request-id"] == 信封ID
+
+    异常记录 = [
+        记录
+        for 记录 in caplog.records
+        if 记录.name == "enterprise_agent.application.api.errors"
+        and "未处理异常" in 记录.getMessage()
+    ]
+    assert len(异常记录) == 1, "同一次未预期异常只应产生一条应用层记录"
+    assert f"request_id={信封ID}" in 异常记录[0].getMessage()
