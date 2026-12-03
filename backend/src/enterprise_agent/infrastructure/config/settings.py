@@ -111,7 +111,10 @@ def _with_env_var_name(msg: str, loc: tuple[Any, ...], model: type[BaseSettings]
         return msg
     if loc[0] not in model.model_fields:
         return msg
-    var_name = f"EA_{loc[0].upper()}"
+    # **前缀取自模型自身** —— 变量名规则（``env_prefix`` + 字段名大写）只
+    # 在模型配置里声明一处，此处不另写一份字面量。
+    prefix = model.model_config.get("env_prefix") or ""
+    var_name = f"{prefix}{loc[0].upper()}"
     if var_name in msg:
         return msg
     return f"{msg}（环境变量 {var_name}）"
@@ -261,8 +264,33 @@ def _get_bool(view: _FieldView, name: str) -> bool | None:
     return None
 
 
+def _parse_list_text(text: str, *, label: str) -> list[str]:
+    """把「逗号分隔或 JSON 数组」的文本解析成字符串列表。
+
+    **两种写法都支持** —— 运维最自然的是逗号分隔，JSON 数组也接受。
+
+    :param text: 已去空白、且**非空**的文本。
+    :param label: 出错时用于点名的配置项（写进错误消息）。
+    :return: 解析结果。
+    :raises ValueError: 文本是 JSON 但**非法**或**不是数组**。
+    """
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{label} 不是合法的 JSON 数组: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError(f"{label} 必须是列表")
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
 def _get_str_list(view: _FieldView, name: str) -> list[str]:
-    """取字符串列表 —— 兼容**已校验的**列表与**原始的**逗号分隔 / JSON 串。"""
+    """取字符串列表 —— 兼容**已校验的**列表与**原始的**逗号分隔 / JSON 串。
+
+    **宽松口径**：解析不了就当作「空列表」，**不抛异常** ——
+    这里是模型级规则的取值辅助，字段级错误另有校验器负责报错。
+    """
     value = view.get(name)
     if isinstance(value, list):
         return [str(item) for item in value]
@@ -270,15 +298,10 @@ def _get_str_list(view: _FieldView, name: str) -> list[str]:
         text = value.strip()
         if not text:
             return []
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError:
-                return []
-            if isinstance(parsed, list):
-                return [str(item) for item in parsed]
+        try:
+            return _parse_list_text(text, label=name)
+        except ValueError:
             return []
-        return [item.strip() for item in text.split(",") if item.strip()]
     return []
 
 
@@ -637,12 +660,7 @@ class Settings(BaseSettings):
         text = value.strip()
         if not text:
             return list(DEFAULT_CORS_ORIGINS)
-        if text.startswith("["):
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"EA_CORS_ORIGINS 不是合法的 JSON 数组: {exc}") from exc
-        return [item.strip() for item in text.split(",") if item.strip()]
+        return _parse_list_text(text, label="EA_CORS_ORIGINS")
 
     @field_validator("allow_remote_hosts", mode="before")
     @classmethod
@@ -659,28 +677,19 @@ class Settings(BaseSettings):
         text = value.strip()
         if not text:
             return []
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"EA_ALLOW_REMOTE_HOSTS 不是合法的 JSON 数组: {exc}"
-                ) from exc
-            if not isinstance(parsed, list):
-                raise ValueError("EA_ALLOW_REMOTE_HOSTS 必须是主机名列表")
-            return [str(item).strip() for item in parsed if str(item).strip()]
-        return [item.strip() for item in text.split(",") if item.strip()]
+        return _parse_list_text(text, label="EA_ALLOW_REMOTE_HOSTS")
 
     @field_validator("database_url")
     @classmethod
     def _check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
-        """校验连接串的方言。
+        """校验连接串的**格式** —— 方言 / scheme / host / port / db。
 
-        **只校验方言，不校验可达性** —— 连接串写错必须在启动阶段暴露，
+        **只校验格式，不校验可达性** —— 连接串写错必须在启动阶段暴露，
         但数据库此刻是否在线不属于配置层能判断的事（那属于运行期）。
+        校验口径与 Redis 侧一致（规格 D8）：**格式五项齐全**才算合法。
 
         口令在连接串内部，整体由 ``SecretStr`` 承载；这里读取明文仅用于
-        取协议头，异常信息里**不回显连接串本身**。
+        取协议头与主机信息，异常信息里**不回显连接串本身**。
         """
         if value is None:
             return None
@@ -688,13 +697,26 @@ class Settings(BaseSettings):
         if not raw:
             return None
         try:
-            scheme = urlsplit(raw).scheme.lower()
+            parts = urlsplit(raw)
         except ValueError as exc:
             raise ValueError(f"EA_DATABASE_URL 不是合法的连接串: {exc}") from exc
+        scheme = parts.scheme.lower()
         if scheme not in ALLOWED_DATABASE_DIALECTS:
             raise ValueError(
                 f"EA_DATABASE_URL 只支持 PostgreSQL 方言，收到: {scheme or '（空）'}"
             )
+        if not parts.hostname:
+            raise ValueError("EA_DATABASE_URL 缺少主机名")
+        try:
+            port = parts.port
+        except ValueError as exc:
+            # ``urlsplit`` 的 ``.port`` 在端口非整数 / 越界时抛 CPython 的
+            # 通用措辞，这里换成**点名配置项**的说法，便于直接定位。
+            raise ValueError(f"EA_DATABASE_URL 的端口不合法: {exc}") from exc
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("EA_DATABASE_URL 的端口必须落在 1..65535")
+        if not parts.path.lstrip("/"):
+            raise ValueError("EA_DATABASE_URL 缺少库名")
         return value
 
     @field_validator("redis_url")

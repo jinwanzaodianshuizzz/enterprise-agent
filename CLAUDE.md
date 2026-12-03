@@ -449,16 +449,24 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 非本机需在 `EA_ALLOW_REMOTE_HOSTS` 中**显式列出**（空 = 不放行任何主机）；
 `production` **必须**配置 `EA_DATABASE_URL`，**禁止** `EA_CORS_ORIGINS=*` 与
 `EA_CORS_ALLOW_CREDENTIALS=true` 同时出现，**禁止**显式开启 OpenAPI 文档。
+**连接串格式校验**（构造期即失败，**不校验可达性**）：数据库连接串校验
+**方言 / scheme / host / port / db** 五项，Redis 连接串经 `parse_redis_url`
+校验同口径（协议 / 主机 / 端口 / 库号 / 拒绝 query 串）。
 **配置一致性守护**：`tests/unit/test_config_consistency.py`（模板 ↔ 模型**双向**对齐；
 **逐个**机密字段断言「可打印视图 / repr / 校验异常」三种形态均无明文；
 加载与优先级契约）、`tests/unit/test_architecture_imports.py` **规则七**
-（`ast` 静态判定：**除 `infrastructure/config/**` 外，任何模块不得直读环境变量**
-—— 覆盖 `os.environ` / `os.getenv` / `environ[...]` / `from os import environ`）。
+（`ast` 静态判定：**除 `infrastructure/config/**` 外，生产代码
+（`src/` + `apps/`）不得直读环境变量**
+—— 按**名字绑定**识别 `os.environ` / `os.getenv` / `environ[...]` /
+`from os import environ` / `from os import getenv` / `import os as o` 等形态；
+测试侧的 `tests/settings.py` 是**合法的测试配置入口**，不在判定范围）。
 **不落地**：运行时配置中心 / 配置快照固化 / 热更新 / Vault 集成（属 Phase 1+ 与
 Phase 6）；RabbitMQ / Milvus / MinIO 的应用侧配置项（随各自客户端落地）；
 `EA_ALLOW_REMOTE_HOSTS` 仍按 host **精确匹配**（CIDR / 网段粒度**仍挂账**）。
-本阶段**不新增 ADR**（D1 / D3 / D5 / D6 均为 ADR-0020 / 0021 / 0022 / 0024 的
-具体化补齐）。
+本阶段**不新增 ADR 文件**（D1 / D3 / D5 / D6 均为 ADR-0020 / 0021 / 0022 / 0024
+的具体化补齐）；**ADR-0024 已修订** D5-3 —— 错误重建路径改为
+`_redacted_details()` / `_aggregate_validation_error()`，模型级规则搬出
+pydantic 校验器集中求值，错误消息补「（环境变量 `EA_XXX`）」。
 **测试资产**：`tests/unit/test_settings.py`（错误可定位 / 多错聚合 / 环境矩阵 /
 两条启动期护栏 / 导入期失败）、`tests/unit/test_app_factory.py`（进程内**单一**
 配置实例）、`tests/unit/test_config_consistency.py`（配置一致性守护）。

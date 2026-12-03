@@ -465,14 +465,14 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 | 装配 | `apps/api/main.py` 改为把**应用对象**交给 `uvicorn.run`（进程内单一配置实例） |
 | 模板 | `backend/.env.example` 增「环境隔离」段（`EA_ALLOW_REMOTE_HOSTS`）与编排层变量对照；`deploy/compose/.env.example` 增第 6 节（对应表 + 推导式样例） |
 | 文档 | `deploy/compose/README.md` 增「应用侧变量样例」（开发栈 / 测试栈两套完整样例） |
-| 守卫 | `tests/unit/test_architecture_imports.py` 增**规则七**：除 `infrastructure/config/` 外禁止直读环境变量（AST 判定） |
+| 守卫 | `tests/unit/test_architecture_imports.py` 增**规则七**：除 `infrastructure/config/` 外禁止直读环境变量（AST 判定，按**名字绑定**识别 `import os as o` / `from os import getenv` 等别名形态） |
 | 测试 | `tests/unit/test_config_consistency.py`（新增：模板 ↔ 模型双向对齐、逐个机密字段三形态断言、加载与优先级）；`tests/unit/test_settings.py` 增 T02 / T03 用例；`tests/unit/test_app_factory.py` 增单一实例用例 |
 
 ### 实际执行的测试
 
 | 命令 | 结果 |
 |---|---|
-| `uv run pytest tests/unit -q` | **720 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
+| `uv run pytest tests/unit -q` | **730 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
 | `uv run pytest tests/integration/api -q` | **36 passed** |
 | `uv run ruff check .` | 通过 |
 | `uv run mypy` | 通过（140 个源文件无告警） |
@@ -497,6 +497,20 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
    消息补上「（环境变量 `EA_XXX`）」，嵌套模型内的字段不补（没有对应环境变量）。
 3. **新增配置项** `EA_ALLOW_REMOTE_HOSTS` —— 规格 D5 已定名，但 `Settings` 里
    此前没有对应字段，护栏一无法实现。
+4. **数据库连接串的格式校验补齐**（实施后**代码评审**发现）—— 首版实现只校验
+   **方言 / scheme**，而规格 D8 要求「方言 / scheme / host / port / db」
+   **五项齐全**，与 Redis 侧（经 `parse_redis_url` 全量校验）口径不一致。
+   已补齐**主机名 / 端口 / 库名**三项校验（错误消息点名 `EA_DATABASE_URL`
+   并说明缺了什么），两侧口径就此对齐。
+5. **规则七的别名漏判**（实施后**代码评审**发现）—— 首版按字面量判定，
+   `import os as o` 之后的 `o.environ.get(...)`、`from os import getenv`
+   之后的 `getenv(...)` **未判违规**。已改为按**名字绑定**判定（模块别名 +
+   直接导入名），并补 4 条用例钉住。
+6. **ADR-0024 D5-3 修订**（实施后**代码评审**发现）—— ADR 仍称错误经
+   `sanitize_validation_error()` 重建（已改为内部原语 `_redacted_details()` /
+   `_aggregate_validation_error()`），且新增的「错误消息补环境变量名」未落 ADR。
+   已在该 ADR 的**修订**栏与 D5-3 条目中显式记录（`CLAUDE.md` §5.8：
+   与既有 ADR 的偏离必须显式提出，不得静默覆盖）。
 
 ### 未落地 / 仍挂账
 

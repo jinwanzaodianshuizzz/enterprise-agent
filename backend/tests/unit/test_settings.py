@@ -195,6 +195,36 @@ def test_数据库连接串空串视为未配置() -> None:
     assert 配置.database_url is None
 
 
+def test_数据库连接串格式合法时通过() -> None:
+    """合法连接串正常构造。"""
+    配置 = Settings(database_url="postgresql://tester:pw@127.0.0.1:5432/test_db")
+
+    assert 配置.database_url is not None
+
+
+@pytest.mark.parametrize(
+    ("连接串", "关键词"),
+    [
+        ("postgresql://tester:pw@/test_db", "主机名"),
+        ("postgresql://tester:pw@127.0.0.1:5432/", "库名"),
+        ("postgresql://tester:pw@127.0.0.1:不是端口/test_db", "端口"),
+        ("postgresql://tester:pw@127.0.0.1:99999/test_db", "端口"),
+        ("postgresql://tester:pw@127.0.0.1:0/test_db", "端口"),
+    ],
+)
+def test_数据库连接串格式非法时拒绝启动(连接串: str, 关键词: str) -> None:
+    """**格式五项**（方言 / scheme / host / port / db）缺一即拒绝（规格 D8）。
+
+    错误消息必须**点名变量**并说明**缺了什么** —— 运维据此直接改连接串。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(database_url=连接串)
+
+    文本 = str(异常.value)
+    assert "EA_DATABASE_URL" in 文本
+    assert 关键词 in 文本
+
+
 def test_生产环境必须配置数据库连接串() -> None:
     """生产环境缺连接串直接拒绝启动（ADR-0022 D2）。"""
     with pytest.raises(ValidationError):

@@ -555,6 +555,39 @@ def 是组合层文件(路径: Path) -> bool:
     return "apps" in 段
 
 
+def _os_模块别名(树: ast.AST) -> set[str]:
+    """收集指向 ``os`` 模块的**本地名**。
+
+    ``import os`` → ``{"os"}``；``import os as o`` → ``{"o"}``。
+    **别名必须一并识别** —— 否则 ``import os as o`` 就是绕过规则的口子。
+    """
+    名字: set[str] = set()
+    for 节点 in ast.walk(树):
+        if isinstance(节点, ast.Import):
+            for 别名 in 节点.names:
+                if 别名.name == "os":
+                    名字.add(别名.asname or "os")
+    return 名字
+
+
+def _os_直接导入名(树: ast.AST) -> tuple[set[str], set[str]]:
+    """收集 ``from os import ...`` 引入的本地名。
+
+    :return: ``(environ 形态的映射名, getenv 形态的函数名)``。
+    """
+    映射名: set[str] = set()
+    函数名: set[str] = set()
+    for 节点 in ast.walk(树):
+        if isinstance(节点, ast.ImportFrom) and 节点.module == "os":
+            for 别名 in 节点.names:
+                本地名 = 别名.asname or 别名.name
+                if 别名.name == "environ":
+                    映射名.add(本地名)
+                elif 别名.name == "getenv":
+                    函数名.add(本地名)
+    return 映射名, 函数名
+
+
 def _环境变量读取点(源码: str) -> list[tuple[int, str]]:
     """收集源码里**直读环境变量**的位置。
 
@@ -562,32 +595,43 @@ def _环境变量读取点(源码: str) -> list[tuple[int, str]]:
 
     * ``os.environ`` / ``os.environ["X"]`` / ``os.environ.get("X")``；
     * ``os.getenv("X")``；
-    * ``environ["X"]``（``from os import environ`` 之后）；
-    * ``from os import environ`` 本身。
+    * ``environ["X"]`` / ``environ.get("X")``（``from os import environ`` 之后）；
+    * ``getenv("X")``（``from os import getenv`` 之后）；
+    * ``from os import environ`` / ``from os import getenv`` 本身。
+
+    **按「名字绑定」判定，而不是按字面量** —— ``import os as o`` /
+    ``from os import getenv`` 之类的别名与直接导入同样要命中，
+    否则换个写法就能绕过规则。
 
     **用 AST 判定而不是文本扫描** —— 注释与文档字符串里正当地提到
     ``os.environ``（例如解释「为什么不允许直读」）会被误伤。
     """
     命中: list[tuple[int, str]] = []
     树 = _解析(源码)
+    os别名 = _os_模块别名(树)
+    映射名, 函数名 = _os_直接导入名(树)
+
     for 节点 in ast.walk(树):
-        if isinstance(节点, ast.Attribute) and 节点.attr in {"environ", "getenv"}:
+        if isinstance(节点, ast.ImportFrom) and 节点.module == "os":
+            for 别名 in 节点.names:
+                if 别名.name in {"environ", "getenv"}:
+                    命中.append((节点.lineno, f"from os import {别名.name}"))
+        elif isinstance(节点, ast.Attribute):
             基础 = 节点.value
-            if (isinstance(基础, ast.Name) and 基础.id in {"os", "environ"}) or (
-                isinstance(基础, ast.Attribute)
-                and isinstance(基础.value, ast.Name)
-                and 基础.value.id == "os"
-                and 基础.attr == "environ"
-            ):
-                命中.append((节点.lineno, ast.unparse(节点)))
+            if isinstance(基础, ast.Name):
+                if 基础.id in os别名 and 节点.attr in {"environ", "getenv"}:
+                    命中.append((节点.lineno, ast.unparse(节点)))
+                elif 基础.id in 映射名:
+                    # ``environ.get(...)`` / ``environ.setdefault(...)``
+                    命中.append((节点.lineno, ast.unparse(节点)))
         elif isinstance(节点, ast.Subscript):
             基础 = 节点.value
-            if isinstance(基础, ast.Name) and 基础.id == "environ":
+            if isinstance(基础, ast.Name) and 基础.id in 映射名:
                 命中.append((节点.lineno, ast.unparse(节点)))
-        elif isinstance(节点, ast.ImportFrom) and 节点.module == "os":
-            for 别名 in 节点.names:
-                if 别名.name == "environ":
-                    命中.append((节点.lineno, "from os import environ"))
+        elif isinstance(节点, ast.Call):
+            函数 = 节点.func
+            if isinstance(函数, ast.Name) and 函数.id in 函数名:
+                命中.append((节点.lineno, ast.unparse(节点)))
     return 命中
 
 
@@ -1388,6 +1432,64 @@ def test_规则七_from_os_import_environ本身被检出(tmp_path: Path) -> None
     违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
 
     assert 违规
+
+
+def test_规则七_模块别名形态被检出(tmp_path: Path) -> None:
+    """``import os as o`` 之后 ``o.environ.get(...)`` 同样被检出。
+
+    **别名不得成为绕过规则的口子** —— 判定按「名字绑定」而非字面量。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "application" / "bad.py",
+        "bad.py",
+        "import os as o\n\n值 = o.environ.get('EA_LOG_LEVEL')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_from_os_import_getenv被检出(tmp_path: Path) -> None:
+    """``from os import getenv`` 之后的调用同样被检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        "bad.py",
+        "from os import getenv\n\n端口 = getenv('EA_PORT')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_environ点访问形态被检出(tmp_path: Path) -> None:
+    """``environ.get(...)``（点访问）同样被检出 —— 不止下标形态。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        "bad.py",
+        "from os import environ\n\n值 = environ.get('EA_PORT')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_只导入os模块不算违规(tmp_path: Path) -> None:
+    """``import os`` 本身不算违规 —— 用到 ``os.path`` 等与配置无关。
+
+    判定的是**直读环境变量**，不是「导入了 os」。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "ok.py",
+        "ok.py",
+        "import os\n\n路径 = os.path.join('a', 'b')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规 == []
 
 
 def test_规则七_其它基础设施子包直读被检出(tmp_path: Path) -> None:
