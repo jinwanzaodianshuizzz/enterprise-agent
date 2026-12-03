@@ -29,7 +29,7 @@
 | `EA-05E01-T02` | [#40](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/40) | 请求上下文接入中间件（建立 / 双写 / 清理 + `new_uuid7()`） | #39 | **已实现**（已提交 `3e8a05c`、未关票） |
 | `EA-05E01-T03` | [#41](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/41) | 日志与 Request ID 自动关联（`RequestIdFilter`） | #39、#40 | **已实现**（已提交 `cd8416c`、未关票） |
 | `EA-05E01-T04` | [#42](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/42) | 异常路径日志：异常去重 + 校验失败脱敏 | #40、#41 | **已实现**（已提交 `b1d3eab`、未关票） |
-| `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | 未开工 |
+| `EA-05E01-T05` | [#43](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/43) | 架构守卫扩展（`shared/` 新模块不得越层依赖） | #39、#42 | **已实现**（已提交 `6ddf907`、未关票） |
 | `EA-05E01-T06` | [#44](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/44) | 端到端 HTTP 契约验收 | #41、#42 | 未开工 |
 | `EA-05E01-T07` | [#45](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/45) | 阶段文档与索引同步 | #39 ~ #44 全部 | 未开工 |
 
@@ -38,8 +38,8 @@
 > 依赖边已用 GitHub **原生 blocked-by** 表达 —— 前置票未关闭时，后续票在前沿
 > 视图中不可领取。
 
-**当前前沿**：#39 / #40 / #41 / #42 均已实现（未关票）→ 下一张可开工的是
-**#43（T05）**，其前置 #39 / #42 的代码已就位。
+**当前前沿**：#39 / #40 / #41 / #42 / #43 均已实现（未关票）→ 下一张可开工的是
+**#44（T06）**，其前置 #41 / #42 的代码已就位。
 
 > 票的**关闭**由项目负责人决定，不由实现者代办。
 >
@@ -60,7 +60,8 @@
 
 **可立即开始**：`#39`（无前置，是唯一的收敛起点）—— **已实现**。
 **下一步**：`#40`（依赖 #39）—— **已实现**；其后 `#41` —— **已实现**；
-其后 `#42` —— **已实现**；当前可开工的是 **`#43`（T05）**。
+其后 `#42` —— **已实现**；其后 `#43` —— **已实现**；当前可开工的是
+**`#44`（T06）**。
 **#41 与 #42 串行**：`#42` 需要 `#41` 已把 Filter 接入 `configure_logging` ——
 两者都改 `infrastructure/logging/setup.py`，并行会冲突，故显式串行。
 **#43 / #44** 在核心行为落地后并行推进；**#45** 收尾。
@@ -540,7 +541,7 @@ ASGI 调用）。
 4. **T04** —— 两处刻意的行为修正（去重 / 脱敏），触及本阶段唯一的安全
    红线（口令进日志）。**已实现 `b1d3eab`**
 5. **T05** / **T06** —— 可并行：前者是静态守卫，后者是跨切面端到端验收。
-   **← 当前前沿（T05）**
+   **T05 已实现 `6ddf907`；← 当前前沿（T06）**
 6. **T07** —— 收尾同步文档。
 
 ---
