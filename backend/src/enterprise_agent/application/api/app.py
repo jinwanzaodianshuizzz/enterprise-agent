@@ -32,6 +32,7 @@ from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.lifecycle import ResourceManager
 from enterprise_agent.infrastructure.logging.setup import configure_logging
 from enterprise_agent.infrastructure.resource_sets import (
+    API角色,
     build_resources,
     find_database_resource,
     find_redis_resource,
@@ -67,7 +68,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
         manager = ResourceManager()
-        resources = build_resources(resolved)
+        resources = build_resources(API角色, resolved)
         for resource in resources:
             manager.add(resource)
         app.state.resources = manager

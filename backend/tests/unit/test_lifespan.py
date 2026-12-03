@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,7 +31,8 @@ from enterprise_agent.infrastructure.lifecycle import (
 )
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 from enterprise_agent.infrastructure.resource_sets import (
-    AppResources,
+    API角色,
+    WORKER角色,
     build_resources,
     find_redis_resource,
 )
@@ -87,8 +90,8 @@ async def test_lifespan正常启动与关闭() -> None:
 
     async with LifespanManager(app):
         管理器 = app.state.resources
-        assert len(管理器.started) == 3, "应用资源 + 数据库资源 + Redis 资源"
-        assert 管理器.started[0].started is True
+        assert len(管理器.started) == 2, "数据库资源 + Redis 资源"
+        assert isinstance(管理器.started[0], DatabaseResource)
 
     assert 管理器.started == ()
 
@@ -175,18 +178,6 @@ async def test_释放异常不影响其余资源() -> None:
     assert 正常资源.释放次数 == 1
 
 
-@pytest.mark.asyncio
-async def test_应用资源容器不建立外部连接() -> None:
-    """``AppResources`` 不持有任何外部连接（探针与单元层不依赖外部服务）。"""
-    资源 = AppResources(settings.build_app_settings())
-
-    await 资源.start()
-    assert 资源.started is True
-
-    await 资源.stop()
-    assert 资源.started is False
-
-
 # --------------------------------------------------------------------------------------
 # 契约下沉（Phase 0.6-01 · EA-0601-T01 · Issue #63）
 # --------------------------------------------------------------------------------------
@@ -239,15 +230,18 @@ def test_编排器注册期校验拒绝非资源对象() -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_资源集合登记顺序固定() -> None:
-    """登记顺序固定为 ``AppResources → DatabaseResource → RedisResource``。
+def test_API角色资源集合登记顺序固定() -> None:
+    """API 角色的登记顺序固定为 ``DatabaseResource → RedisResource``。
 
     释放时自动逆序 —— 读一遍 lifespan 就知道全部资源的生命周期。
+
+    **恰为两项** —— 不含任何「只持有进程配置」的占位资源：
+    资源集合 = 一组需要生命周期管理的外部资源，
+    混入不持有外部连接的配置容器会稀释这一语义（规格 §2.5 P4）。
     """
-    资源集合 = build_resources(settings.build_app_settings())
+    资源集合 = build_resources(API角色, settings.build_app_settings())
 
     assert [type(资源).__name__ for 资源 in 资源集合] == [
-        "AppResources",
         "DatabaseResource",
         "RedisResource",
     ]
@@ -255,7 +249,7 @@ def test_资源集合登记顺序固定() -> None:
 
 def test_可从资源集合取出Redis资源() -> None:
     """``find_redis_resource`` 与 ``find_database_resource`` 同构。"""
-    资源集合 = build_resources(settings.build_app_settings())
+    资源集合 = build_resources(API角色, settings.build_app_settings())
 
     assert isinstance(find_redis_resource(资源集合), RedisResource)
 
@@ -536,3 +530,82 @@ async def test_启动失败不留半初始化状态(
     assert 资源.configured is False
     with pytest.raises(RuntimeError):
         _ = 资源.session_factory
+
+
+# --------------------------------------------------------------------------------------
+# 角色化资源集合（Phase 0.6-01 · EA-0601-T03 · Issue #65）
+# --------------------------------------------------------------------------------------
+
+
+def test_WORKER角色资源集合只含数据库() -> None:
+    """Worker 类角色的资源集合**只含数据库** —— **不含** Redis。
+
+    此前组合层的会话提供者复用了 API 的整串资源，
+    于是 Worker 进程会顺带建立一个自己根本不用的 Redis 客户端（规格 §2.5 P2）。
+    """
+    资源集合 = build_resources(WORKER角色, settings.build_app_settings())
+
+    assert [type(资源).__name__ for 资源 in 资源集合] == ["DatabaseResource"]
+    assert not any(isinstance(资源, RedisResource) for 资源 in 资源集合)
+
+
+def test_未登记的角色被拒绝() -> None:
+    """未登记的进程角色**直接拒绝** —— 不猜资源集合。"""
+    with pytest.raises(ValueError, match="未登记的进程角色"):
+        build_resources("不存在的角色", settings.build_app_settings())
+
+
+def test_进程配置的取用路径未变() -> None:
+    """移除占位资源**不改变**进程配置的取用方式。
+
+    配置仍经 ``deps.get_settings`` 从 ``app.state.settings`` 取 ——
+    占位资源的退场不得牵连这条路径。
+    """
+    from starlette.requests import Request
+
+    from enterprise_agent.application.api.deps import get_settings
+
+    app = create_app(settings.build_app_settings())
+    请求 = Request({"type": "http", "method": "GET", "path": "/", "app": app})
+
+    assert get_settings(请求) is app.state.settings
+
+
+def test_资源实例只由资源集合入口创建() -> None:
+    """基础设施资源**只**由资源集合入口创建 —— 创建点唯一。
+
+    **为什么要有这道守护**：规格 §6.1 要求「一个客户端、一个创建点」。
+    模块自行 ``DatabaseResource(settings)`` 就是长出第二个创建点，
+    两个连接池同时存在、只有一个被释放 —— 连接泄漏且无人察觉。
+
+    判定用 **AST**（不是文本 grep）—— 注释与文档字符串里正当地提到
+    资源类名不会被误伤。
+    """
+    源码根 = Path(__file__).resolve().parents[2] / "src" / "enterprise_agent"
+    组合层根 = Path(__file__).resolve().parents[2] / "apps"
+    允许位置 = "infrastructure/resource_sets.py"
+    违规: list[str] = []
+
+    for 根 in (源码根, 组合层根):
+        for 路径 in sorted(根.rglob("*.py")):
+            树 = ast.parse(路径.read_text(encoding="utf-8"), filename=str(路径))
+            for 节点 in ast.walk(树):
+                if not isinstance(节点, ast.Call):
+                    continue
+                函数 = 节点.func
+                名称 = (
+                    函数.id
+                    if isinstance(函数, ast.Name)
+                    else 函数.attr
+                    if isinstance(函数, ast.Attribute)
+                    else ""
+                )
+                if 名称 in {"DatabaseResource", "RedisResource"}:
+                    相对 = 路径.as_posix()
+                    if not 相对.endswith(允许位置):
+                        违规.append(f"{相对}:{节点.lineno}")
+
+    assert 违规 == [], (
+        "基础设施资源只能在资源集合入口创建 —— "
+        f"以下位置自行 new 了资源：{违规}"
+    )

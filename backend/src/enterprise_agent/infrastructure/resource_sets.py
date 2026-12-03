@@ -1,10 +1,14 @@
 """资源集合构建入口（Infrastructure Layer）。
 
-（Phase 0.6-01 · EA-0601-T01 · Issue #63）
+（Phase 0.6-01 · EA-0601-T01 / EA-0601-T03 · Issue #63 / #65）
 
 **唯一入口原则**（规格 §6.1）：每一个基础设施客户端，在进程内只有
 **一个创建点**、**一个持有者**、**一个释放点**。本模块是资源集合的
 **唯一构建入口** —— 业务模块不得自行 ``DatabaseResource(settings)``。
+
+**按进程角色划分**（规格 §5.2）：不同角色的资源集合**不得共享**。
+Worker 类进程**不得**因为复用了 API 的构建函数而顺带建立 Redis 客户端 ——
+那是一个自己根本不用的客户端（修正 P2）。
 
 **为什么在基础设施层**：集合里装的都是基础设施层的资源
 （数据库连接池、Redis 客户端），由基础设施层负责创建它们；
@@ -13,70 +17,71 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
-from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceState
+from enterprise_agent.infrastructure.lifecycle import ManagedResource
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
+#: **API 进程**角色 —— 接入层进程，对外提供 HTTP 接口。
+API角色 = "api"
 
-class AppResources:
-    """应用进程级资源容器。
-
-    持有进程配置，**不持有任何外部连接** —— 这是刻意的：
-    启动期建立连接会把基础设施故障放大成接入层故障。
-    连接池由独立的 :class:`DatabaseResource` 承载。
-
-    .. note::
-
-       本类是一个**占位资源**，将在 Phase 0.6-01 · EA-0601-T03
-       （Issue #65）随「角色化资源集合」一并退场。
-    """
-
-    def __init__(self, settings: Settings) -> None:
-        """初始化资源容器。
-
-        :param settings: 进程配置。
-        """
-        self.settings = settings
-        self.started = False
-        self._state = ResourceState.DISABLED
-
-    @property
-    def name(self) -> str:
-        """资源标识 —— 用于就绪报告与诊断。"""
-        return "app"
-
-    @property
-    def state(self) -> ResourceState:
-        """资源状态 —— **内存态查询，不触发任何远端 IO**（规格 §3.3）。"""
-        return self._state
-
-    async def start(self) -> None:
-        """启动资源（当前无外部资源，仅标记状态）。"""
-        self.started = True
-        self._state = ResourceState.ACTIVE
-
-    async def stop(self) -> None:
-        """释放资源（当前无外部资源，仅标记状态）。"""
-        self.started = False
-        self._state = ResourceState.RELEASED
+#: **Worker 类进程**角色 —— Agent Worker / Tool Worker / RAG Worker 等
+#: 后台进程（规格 §5.2）。
+#:
+#: 本阶段**只落地资源集合的划分**，进程入口属 Phase 2。
+WORKER角色 = "worker"
 
 
-def build_resources(settings: Settings) -> list[ManagedResource]:
-    """构造应用默认资源集合。
+def build_api_resources(settings: Settings) -> list[ManagedResource]:
+    """构造 API 角色的资源集合 —— **恰为**数据库与 Redis 两项。
 
-    登记顺序固定为 ``AppResources → DatabaseResource → RedisResource``，
+    登记顺序固定为 ``DatabaseResource → RedisResource``，
     释放时自动逆序。
 
-    未配置 ``EA_DATABASE_URL`` 时，数据库资源保持「未启用」状态，
-    不建立引擎也不报错；未配置 ``EA_REDIS_URL`` 时 Redis 资源同样
-    「未启用」—— 开发与单元测试环境无需数据库 / Redis 即可启动。
+    **Redis 是可选依赖**：未配置 ``EA_REDIS_URL`` 时该资源保持「未启用」，
+    不建立客户端也不报错（基线 §13.4：Redis 不是事实来源，
+    生产环境不强制配置）。
 
     :param settings: 进程配置。
     """
-    return [AppResources(settings), DatabaseResource(settings), RedisResource(settings)]
+    return [DatabaseResource(settings), RedisResource(settings)]
+
+
+def build_worker_resources(settings: Settings) -> list[ManagedResource]:
+    """构造 Worker 类角色的资源集合 —— **只含**数据库资源。
+
+    Worker 进程不需要 Redis：Tool Worker 的长耗时工具用不到缓存，
+    Event Pub/Sub 的接入时机属 Phase 2（届时单独决策并另开 ADR）。
+
+    :param settings: 进程配置。
+    """
+    return [DatabaseResource(settings)]
+
+
+#: **角色 → 资源集合**的唯一映射（规格 §5.2）。
+#:
+#: 新增进程角色时**必须**先在此登记 —— 否则角色与资源集合的关系
+#: 就散落到各个入口里，迟早出现「某个进程顺带建了用不到的资源」。
+角色资源集合构建器: dict[str, Callable[[Settings], list[ManagedResource]]] = {
+    API角色: build_api_resources,
+    WORKER角色: build_worker_resources,
+}
+
+
+def build_resources(role: str, settings: Settings) -> list[ManagedResource]:
+    """按**进程角色**构造资源集合 —— 资源集合的**唯一构建入口**。
+
+    :param role: 进程角色（见 :data:`角色资源集合构建器` 的键）。
+    :param settings: 进程配置。
+    :raises ValueError: 角色未登记 —— 装配异常，不猜。
+    """
+    builder = 角色资源集合构建器.get(role)
+    if builder is None:
+        known = "、".join(sorted(角色资源集合构建器))
+        raise ValueError(f"未登记的进程角色：{role}（已知角色：{known}）")
+    return builder(settings)
 
 
 def find_database_resource(resources: Sequence[ManagedResource]) -> DatabaseResource:
@@ -106,8 +111,12 @@ def find_redis_resource(resources: Sequence[ManagedResource]) -> RedisResource:
 
 
 __all__ = [
-    "AppResources",
+    "API角色",
+    "WORKER角色",
+    "build_api_resources",
     "build_resources",
+    "build_worker_resources",
     "find_database_resource",
     "find_redis_resource",
+    "角色资源集合构建器",
 ]
