@@ -20,7 +20,11 @@ from typing import Any
 import pytest
 
 from enterprise_agent.application.api.middleware import RequestContextMiddleware
+from enterprise_agent.infrastructure.logging.already_logged import (
+    AlreadyLoggedExceptionFilter,
+)
 from enterprise_agent.infrastructure.logging.request_id import RequestIdFilter
+from enterprise_agent.shared.exceptions import is_exception_logged, mark_exception_logged
 from enterprise_agent.shared.request_context import (
     RequestContext,
     bind_request_context,
@@ -574,3 +578,159 @@ def test_过滤器补写的值与上下文同源() -> None:
 
     assert getattr(记录, "request_id", None) == 上下文.request_id
 
+
+# --------------------------------------------------------------------------------------
+# 异常去重（Phase 0.5E-01 · EA-05E01-T04）
+# --------------------------------------------------------------------------------------
+
+
+def _构造异常记录(异常: BaseException) -> logging.LogRecord:
+    """构造一条携带异常信息的记录 —— 与 logging 处理 ``exc_info=异常`` 的结果一致。
+
+    logging 内部会把「异常实例」归一化成 ``(类型, 实例, 堆栈)`` 三元组，
+    uvicorn 的 ``logger.error(msg, exc_info=exc)`` 走的正是这条路径。
+    """
+    记录 = logging.LogRecord(
+        name="uvicorn.error",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="Exception in ASGI application",
+        args=(),
+        exc_info=None,
+    )
+    记录.exc_info = (type(异常), 异常, 异常.__traceback__)
+    return 记录
+
+
+def test_标记后的异常可被识别为已记录() -> None:
+    """打标记后 ``is_exception_logged`` 返回 ``True``。"""
+    异常 = RuntimeError("内部故障")
+
+    assert is_exception_logged(异常) is False
+    assert mark_exception_logged(异常) is True
+    assert is_exception_logged(异常) is True
+
+
+def test_未标记的异常不被识别为已记录() -> None:
+    """未经过错误边界的异常（中间件自身抛错等）不带标记。"""
+    assert is_exception_logged(RuntimeError("未经过错误边界")) is False
+
+
+def test_标记只作用于该异常对象() -> None:
+    """标记是**按对象**的 —— 另一个异常实例不受影响。
+
+    标记若退化成「全局开关」，未经过错误边界的异常也会被丢弃 ——
+    那等于丢日志，纪律上不可接受。
+    """
+    已标记 = RuntimeError("已记录")
+    未标记 = RuntimeError("未记录")
+
+    mark_exception_logged(已标记)
+
+    assert is_exception_logged(已标记) is True
+    assert is_exception_logged(未标记) is False
+
+
+def test_过滤器丢弃已标记异常的记录() -> None:
+    """带标记的异常记录被丢弃 —— 同一次故障只留一条日志。"""
+    异常 = RuntimeError("内部故障")
+    mark_exception_logged(异常)
+
+    记录 = _构造异常记录(异常)
+
+    assert AlreadyLoggedExceptionFilter().filter(记录) is False
+
+
+def test_过滤器保留未标记异常的记录() -> None:
+    """**不带标记**的异常记录照常保留 —— 绝不丢日志。"""
+    异常 = RuntimeError("未经过错误边界")
+
+    记录 = _构造异常记录(异常)
+
+    assert AlreadyLoggedExceptionFilter().filter(记录) is True
+
+
+def test_过滤器保留不带异常信息的记录() -> None:
+    """非异常类的 uvicorn 日志（普通错误输出）**不被丢弃**。"""
+    记录 = _构造日志记录()
+
+    assert AlreadyLoggedExceptionFilter().filter(记录) is True
+
+
+def test_经记录器过滤后已标记异常不再输出() -> None:
+    """走真实的记录器路径：已标记异常**不产生任何输出**。
+
+    这验证过滤器挂在**记录器**上才有效 —— 记录器级过滤器在记录抵达
+    Handler 之前就把它丢掉。
+    """
+    记录器 = logging.getLogger("uvicorn.error")
+    收集: list[logging.LogRecord] = []
+
+    class _收集处理器(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            收集.append(record)
+
+    处理器 = _收集处理器()
+    过滤器 = AlreadyLoggedExceptionFilter()
+    记录器.addHandler(处理器)
+    记录器.addFilter(过滤器)
+    try:
+        异常 = RuntimeError("内部故障")
+        mark_exception_logged(异常)
+        记录器.error("Exception in ASGI application", exc_info=异常)
+    finally:
+        记录器.removeHandler(处理器)
+        记录器.removeFilter(过滤器)
+
+    assert 收集 == []
+
+
+def test_经记录器过滤后未标记异常仍输出() -> None:
+    """未标记异常在同一路径上**照常输出** —— 去重不吞日志。"""
+    记录器 = logging.getLogger("uvicorn.error")
+    收集: list[logging.LogRecord] = []
+
+    class _收集处理器(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            收集.append(record)
+
+    处理器 = _收集处理器()
+    过滤器 = AlreadyLoggedExceptionFilter()
+    记录器.addHandler(处理器)
+    记录器.addFilter(过滤器)
+    try:
+        记录器.error("Exception in ASGI application", exc_info=RuntimeError("未经过错误边界"))
+    finally:
+        记录器.removeHandler(处理器)
+        记录器.removeFilter(过滤器)
+
+    assert len(收集) == 1
+
+
+def test_过滤器由日志初始化挂在uvicorn错误记录器上() -> None:
+    """``configure_logging`` 把去重过滤器挂在 **``uvicorn.error`` 记录器**上。
+
+    挂在**记录器**上才拦得住 uvicorn 自己的 ``logger.error(...)`` ——
+    挂在 Handler 上只对「传播到根记录器」的记录生效，而 uvicorn 的记录
+    在 ``propagate`` 之前就要先过它自己记录器上的过滤器。
+
+    票面把「标记 / 过滤器」用例归到本文件，故此接线断言也放在这里。
+    """
+    from enterprise_agent.infrastructure.logging.setup import configure_logging
+
+    记录器 = logging.getLogger("uvicorn.error")
+    原过滤器 = list(记录器.filters)
+    try:
+        for _ in range(3):
+            configure_logging(settings.build_app_settings())
+
+        过滤器 = [
+            挂载
+            for 挂载 in 记录器.filters
+            if isinstance(挂载, AlreadyLoggedExceptionFilter)
+        ]
+
+        assert len(过滤器) == 1
+    finally:
+        记录器.filters = 原过滤器

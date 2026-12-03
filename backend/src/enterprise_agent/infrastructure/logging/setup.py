@@ -7,6 +7,9 @@
 * **请求标识自动关联** —— 根 Handler 上挂 :class:`RequestIdFilter`，
   让任意层级的日志自动带上当前请求的 ``request_id``（记录已自带该字段
   时不覆盖，无请求上下文时不写该字段）；
+* **异常去重** —— ``uvicorn.error`` 记录器上挂
+  :class:`AlreadyLoggedExceptionFilter`，丢弃应用层已记录过的那条重复异常
+  日志（未经过错误边界的异常照常保留）；
 * **幂等** —— 重复调用不会叠加 Handler（应用工厂可能被多次调用）；
 * 不引入分布式链路追踪（Langfuse 属可观测性范畴，本阶段不引入）。
 
@@ -23,6 +26,7 @@ import sys
 from typing import Any
 
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.logging.already_logged import AlreadyLoggedExceptionFilter
 from enterprise_agent.infrastructure.logging.request_id import RequestIdFilter
 
 #: 标记本模块注册的 Handler —— 幂等重建时据此移除旧 Handler。
@@ -142,6 +146,21 @@ def configure_logging(settings: Settings) -> None:
         uvicorn_logger = logging.getLogger(name)
         uvicorn_logger.handlers.clear()
         uvicorn_logger.propagate = True
+
+    # 异常去重：应用层错误边界已记录过堆栈的异常，uvicorn 不再重复记一条
+    # （规格 D12）。过滤器必须挂在**记录器**上 —— uvicorn 自己的
+    # ``logger.error(...)`` 才会经过它；挂在 Handler 上只对已传播到根
+    # 记录器的记录生效。
+    #
+    # 幂等：先摘掉本模块此前挂过的同类过滤器，再挂一个 —— 重复调用
+    # ``configure_logging`` 不会让过滤器叠加。
+    uvicorn_error_logger = logging.getLogger("uvicorn.error")
+    uvicorn_error_logger.filters = [
+        attached
+        for attached in uvicorn_error_logger.filters
+        if not isinstance(attached, AlreadyLoggedExceptionFilter)
+    ]
+    uvicorn_error_logger.addFilter(AlreadyLoggedExceptionFilter())
 
 
 __all__ = ["JsonFormatter", "TextFormatter", "configure_logging"]
