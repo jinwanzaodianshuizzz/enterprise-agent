@@ -28,6 +28,7 @@ from starlette.requests import Request
 
 from enterprise_agent.application.api.app import create_app
 from enterprise_agent.application.api.deps import get_session_factory
+from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.infrastructure.config.settings import Settings
 
 from ... import settings
@@ -80,6 +81,10 @@ async def test_未配置连接串时依赖不伪造工厂() -> None:
     """未配置 ``EA_DATABASE_URL`` → 依赖**报错**，不返回不可用的工厂。
 
     既有行为不变（Phase 0.5B）：数据库资源保持「未启用」，进程照常启动。
+
+    **报错形态在 Phase 0.6-01 · EA-0601-T04 · Issue #66 起统一为 503**
+    （``DependencyUnavailableError``）——「未配置」与「已释放」都是
+    部署形态 / 生命周期阶段，不是代码缺陷（规格 §6.3）。
     """
     app = create_app(settings.build_app_settings())
 
@@ -88,8 +93,10 @@ async def test_未配置连接串时依赖不伪造工厂() -> None:
         assert app.state.database.configured is False
 
         请求 = Request({"type": "http", "method": "GET", "path": "/", "app": app})
-        with pytest.raises(RuntimeError):
+        with pytest.raises(DependencyUnavailableError) as 异常:
             get_session_factory(请求)
+
+    assert 异常.value.http_status_code == 503
 
 
 # --------------------------------------------------------------------------------------

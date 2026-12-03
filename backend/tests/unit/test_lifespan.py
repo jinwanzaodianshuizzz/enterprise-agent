@@ -122,9 +122,14 @@ async def test_配置连接串后数据库资源随生命周期启用与释放()
     )
 
     async with LifespanManager(app):
-        assert app.state.database.configured is True
+        数据库资源 = app.state.database
+        assert 数据库资源.configured is True
 
-    assert app.state.database.configured is False
+    # 关闭后：状态上的引用**被清空**（规格 §5.3）——
+    # 「释放之后仍能取到一个半开引擎」是明确的缺陷。
+    assert app.state.database is None
+    assert 数据库资源.configured is False
+    assert 数据库资源.state is ResourceState.RELEASED
 
 
 @pytest.mark.asyncio
@@ -286,9 +291,13 @@ async def test_配置连接串后Redis资源随生命周期启用与释放() -> 
     )
 
     async with LifespanManager(app):
-        assert app.state.redis.configured is True
+        Redis资源 = app.state.redis
+        assert Redis资源.configured is True
 
-    assert app.state.redis.configured is False
+    # 关闭后：状态上的引用**被清空**（规格 §5.3）。
+    assert app.state.redis is None
+    assert Redis资源.configured is False
+    assert Redis资源.state is ResourceState.RELEASED
 
 
 @pytest.mark.asyncio

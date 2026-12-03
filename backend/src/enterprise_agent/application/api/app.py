@@ -71,6 +71,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resources = build_resources(API角色, resolved)
         for resource in resources:
             manager.add(resource)
+
+        # **先建立、后挂状态**（规格 §7.4）——
+        # 启动失败时 start_all 内部已逆序释放已建立资源并抛出原异常，
+        # 而 app.state 上**不会**留下半初始化引用
+        # （失败路径上赋值发生在 start_all **之后**）。
+        await manager.start_all()
         app.state.resources = manager
         # 数据库资源挂在应用状态上，供后续依赖注入取会话工厂
         # （Phase 1 接入业务路由时使用）。
@@ -78,12 +84,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Redis 资源同理（Phase 0.5D-01）—— 供依赖注入取 Redis 客户端。
         app.state.redis = find_redis_resource(resources)
 
-        # 启动失败时，start_all 内部已逆序释放已建立资源并抛出原异常。
-        await manager.start_all()
         try:
             yield
         finally:
             await manager.stop_all()
+            # 关闭后**清空**状态上的资源引用 —— 避免「释放之后仍然取得到
+            # 一个半开客户端」（规格 §5.3）。
+            #
+            # **编排器登记保留**（``app.state.resources``）：依赖注入据此
+            # 区分「资源已释放」（503，规格 §6.3）与「应用未装配资源」
+            # （500，装配异常）—— 两者都是拒绝，但诊断含义完全不同。
+            app.state.database = None
+            app.state.redis = None
 
     docs_enabled = resolved.openapi_docs_enabled
     app = FastAPI(
