@@ -13,6 +13,11 @@
 
     # 方式二：由本模块启动 uvicorn（本地调试）
     cd backend && uv run python -m apps.api.main
+
+**进程内只有一份配置**（Phase 0.5F-01 · EA-05F01-T04 · Issue #58）：
+方式二把**应用对象**交给 ASGI 服务器，而不是以字符串目标二次导入应用模块
+—— 后者会在**导入期**再构造一份配置，于是「uvicorn 监听的地址」与
+「``app.state.settings``」从此不是同一份对象（规格 D7 / 验收项 A18）。
 """
 
 from __future__ import annotations
@@ -38,11 +43,16 @@ def main() -> None:
 
     配置与日志在**启动前**完成初始化；lifespan 内部还会再初始化一次
     （幂等，不会叠加 Handler）。
+
+    **配置只构造一次** —— 组合层构造配置 → 构造应用对象 → 把**应用对象**
+    交给 ASGI 服务器。应用对象内部用的就是这一份配置，
+    不再经由「字符串目标」二次导入（那会再造一份）。
     """
     settings = Settings()
     configure_logging(settings)
+    application = create_app(settings)
     uvicorn.run(
-        "enterprise_agent.application.api.main:app",
+        application,
         host=settings.host,
         port=settings.port,
         log_config=None,  # 日志由本项目的统一日志入口接管

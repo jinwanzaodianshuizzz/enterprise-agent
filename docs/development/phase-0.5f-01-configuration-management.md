@@ -1,6 +1,6 @@
 # Phase 0.5F-01 — 统一配置管理与环境配置规范
 
-- **状态**：**待实施**（规格已定案）
+- **状态**：**已实施**（工单 #55 ~ #61 全部落地；实际测试结果见文末「实施结果」）
 - **关联 ADR**：[ADR-0020](../adr/0020-fastapi-application-skeleton.md)（FastAPI 应用骨架 —— 配置入口、`EA_` 前缀、`.env` 不加载的裁决）、
   [ADR-0021](../adr/0021-fastapi-skeleton-supplementary-decisions.md)（骨架补充决策 —— `env_file=None`、错误信封）、
   [ADR-0022](../adr/0022-database-access-foundation.md)（数据库访问基础层 —— 连接串整体按机密承载、生产必填）、
@@ -42,6 +42,9 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 ### 现状一：配置加载机制已经存在且成型
 
 * 配置载体是 **`pydantic-settings` 的 `BaseSettings` 子类**（pydantic 2.14.4 / pydantic-settings 2.16.3），单类 `Settings`，**26 个字段**；
+
+> **实施后现状**：字段增至 **27 个** —— 新增 `EA_ALLOW_REMOTE_HOSTS`（规格 D5 护栏一的放行开关）。
+> 字段级与模型级错误的**聚合**、**错误消息点名环境变量名**见文末「实施结果 · 与规格的偏差」。
 * **环境变量前缀 `EA_`**，`case_sensitive=False`，`extra="ignore"`；
 * **不加载 `.env` 文件** —— `model_config` 显式 `env_file=None`（ADR-0020 D6 / ADR-0021 D3），且有回归测试锁定「工作目录存在 `.env` 也不被读取」；
 * **空串 = 未设置** —— `env_ignore_empty=True` + 一个把空串还原为 `None` 的前置校验器（覆盖"直接构造 `Settings` 并传空串"的场景）；
@@ -70,10 +73,19 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 * 模型级规则 2 条：生产环境 `EA_DATABASE_URL` 必填、生产环境禁止 CORS 通配来源与携带凭据同时开启；
 * **testing 环境没有任何专属规则** —— 应用侧不存在"测试不许连生产库"的护栏（`tests/settings.py` 里只有测试框架自身的本机限制，应用配置这一层是空的）。
 
+> **实施后现状**：环境矩阵已成文 —— 落在 `Settings` 模块 docstring（规格 D5 的矩阵表）
+> 与本规格里同一张表；模型级规则由 2 条增至 **4 条**（增两条启动期护栏），
+> 并**从 pydantic 校验器里搬出**为集中求值的 `MODEL_LEVEL_RULES`，
+> 以便与字段级错误**聚合**（见文末「实施结果 · 与规格的偏差」）。
+
 ### 现状五：进程内两份 `Settings`
 
 * `apps/api/main.py` 的 `main()`：`settings = Settings()` → 用于 `host` / `port` / `configure_logging`，随后 `uvicorn.run("enterprise_agent.application.api.main:app", ...)`；
 * `enterprise_agent/application/api/main.py`：**模块导入期**执行 `app = create_app()` → `create_app` 内部 `Settings()` **再构造一份**。
+
+> **实施后现状**：已改造 —— `apps/api/main.py` 的 `main()` 改为把**应用对象**
+> （而非字符串目标）交给 `uvicorn.run`，进程内**只有一份** `Settings`
+> （规格 D7(2) / 验收项 A18）。
 
 ### 现状六：基础设施配置的读取方式
 
@@ -88,6 +100,12 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 ### 现状七：编排层与应用侧的变量名**没有交集**
 
 `deploy/compose/.env.example` 中**不含任何 `EA_*` 变量**，只含 `POSTGRES_*` / `REDIS_*` / `RABBITMQ_*` / `MILVUS_*` / `MINIO_*`。编排层与应用层各自为政。
+
+> **实施后现状**：已补映射 —— `deploy/compose/.env.example` 增第 6 节
+> （「编排变量 → 应用侧变量」对应表 + 推导式样例），
+> `backend/.env.example` 在对应处标明编排层变量名（**双向**可对照），
+> `deploy/compose/README.md` 增「应用侧变量样例」（开发栈 / 测试栈两套）。
+> **两份文件仍不合并、不由脚本生成**（规格 Out of Scope）。
 
 ### 现状八：`.env` 与 Git 的边界已经正确
 
@@ -430,3 +448,60 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
 * **已知取舍**：`.env.example` 的一致性守护测试**依赖文件相对路径**定位模板 —— 测试以仓库根为锚点（`tests/settings.py` 已有该常量），不依赖当前工作目录。
 * **后续阶段的复用点**：本阶段确立的"机密字段类型驱动 + 脱敏契约统一 + 环境矩阵 + 单一实例"是 Phase 1 接入认证 / 租户配置、Phase 2 接入 RabbitMQ、Phase 4 接入审批、Phase 5 接入 Milvus 时的**共同口径** —— 届时**扩展**，不另起一套。
 * **本规格不产生新 ADR** —— D1 / D3 / D5 / D6 均为 ADR-0020 / 0021 / 0022 / 0024 的具体化与补齐；若实施中发现与既有 ADR 冲突，**必须显式提出**，不得静默覆盖（CLAUDE.md §5.8）。
+
+---
+
+## 实施结果（回写）
+
+> 本段由实施者回写，如实记录**实际跑了什么**、**结果如何**、**未跑什么**
+> （`CLAUDE.md` §6.4：未实际执行的测试必须写明「未跑」，不得写成「通过」）。
+
+### 落地产物
+
+| 层 | 产物 |
+|---|---|
+| 脱敏契约 | `infrastructure/redaction.py`（`REDACTED_MASK` / `UNREDACTABLE` / `CREDENTIAL_KEYS` / 类型驱动判定原语 `is_secret_annotation` / `is_secret_field` / `is_secret_path` / `redacted_view`） |
+| 配置 | `infrastructure/config/settings.py`：环境矩阵 docstring；**模型级规则框架**（`MODEL_LEVEL_RULES`，集中求值）；字段级 + 模型级**聚合**校验（`_aggregate_validation_error`）；`EA_ALLOW_REMOTE_HOSTS` 护栏开关；`Settings.redacted()` 可打印视图；错误消息补**环境变量名** |
+| 装配 | `apps/api/main.py` 改为把**应用对象**交给 `uvicorn.run`（进程内单一配置实例） |
+| 模板 | `backend/.env.example` 增「环境隔离」段（`EA_ALLOW_REMOTE_HOSTS`）与编排层变量对照；`deploy/compose/.env.example` 增第 6 节（对应表 + 推导式样例） |
+| 文档 | `deploy/compose/README.md` 增「应用侧变量样例」（开发栈 / 测试栈两套完整样例） |
+| 守卫 | `tests/unit/test_architecture_imports.py` 增**规则七**：除 `infrastructure/config/` 外禁止直读环境变量（AST 判定） |
+| 测试 | `tests/unit/test_config_consistency.py`（新增：模板 ↔ 模型双向对齐、逐个机密字段三形态断言、加载与优先级）；`tests/unit/test_settings.py` 增 T02 / T03 用例；`tests/unit/test_app_factory.py` 增单一实例用例 |
+
+### 实际执行的测试
+
+| 命令 | 结果 |
+|---|---|
+| `uv run pytest tests/unit -q` | **720 passed, 4 skipped**（4 项 skip 为既有 ORM CHECK 约束断言，与本阶段无关） |
+| `uv run pytest tests/integration/api -q` | **36 passed** |
+| `uv run ruff check .` | 通过 |
+| `uv run mypy` | 通过（140 个源文件无告警） |
+
+**未跑**（按规格「跑批纪律」，与本阶段改动无直接关系）：
+
+* `tests/integration/database` —— 依赖 compose 测试实例；本阶段未触碰数据库层；
+* `tests/integration/redis` —— 同上；本阶段未触碰 Redis 连接层；
+* `pytest tests/` 全目录（含 e2e / load 层）—— 成本高，与本阶段无关。
+
+### 与规格的偏差（均已裁决并落档于工单索引页「裁决留痕」）
+
+1. **多错聚合**：规格 D8 写的是「不新增聚合机制」，但 pydantic 的模型级校验器
+   **只在字段全部合法后才运行** —— 字段一旦出错，模型级规则**根本没被执行**，
+   「一次报出全部问题」无法达成。实施时把模型级规则从 pydantic 校验器里
+   **搬出**为集中求值的纯函数（`MODEL_LEVEL_RULES`），在 `mode="wrap"` 校验器里
+   于字段级错误存在时**按原始值**再求值一次并合并。
+   这**不是**自研聚合框架 —— 聚合的对象只是「一组规则的结果」，
+   异常重建仍用 pydantic 的 `ValidationError.from_exception_data`。
+2. **错误消息点名变量名**：规格 D8 要求「点名是哪个变量」，而 pydantic 原生的
+   字段级错误只给**字段名**（``port``）。实施时在重建错误时给**顶层字段**的
+   消息补上「（环境变量 `EA_XXX`）」，嵌套模型内的字段不补（没有对应环境变量）。
+3. **新增配置项** `EA_ALLOW_REMOTE_HOSTS` —— 规格 D5 已定名，但 `Settings` 里
+   此前没有对应字段，护栏一无法实现。
+
+### 未落地 / 仍挂账
+
+* `EA_ALLOW_REMOTE_HOSTS` 是否需要 CIDR / 网段粒度 —— **仍挂账**（当前按 host 精确放行）；
+* production 是否拒绝调试级日志 —— **仍挂账**（当前不拒绝）；
+* CI 容器网络的服务名放行 —— 由 `EA_ALLOW_REMOTE_HOSTS` 承担，CI 需**显式声明**；
+* RabbitMQ / Milvus / MinIO 的应用侧配置项与客户端 —— 随各自客户端模块落地；
+* 运行时配置 / 配置中心 / 热更新 / Vault 集成 —— 本阶段范围外（规格 Out of Scope）。

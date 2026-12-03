@@ -21,12 +21,12 @@
 | 内部编号 | Issue | 标题 | 阻塞于（Blocked by） | 实现状态 |
 |---|---|---|---|---|
 | `EA-05F01-T01` | [#55](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/55) | 机密字段类型驱动与脱敏契约统一（含可打印配置视图） | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T02` | [#56](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/56) | 校验错误可定位与多错聚合 | #55 | 未实现 |
-| `EA-05F01-T03` | [#57](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/57) | 环境隔离矩阵与两条启动期护栏 | #55 | 未实现 |
-| `EA-05F01-T04` | [#58](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/58) | 进程内单一配置实例（装配改造） | 无（可立即开始） | 未实现 |
-| `EA-05F01-T05` | [#59](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/59) | 编排层与应用侧变量映射与模板样例 | 无（可立即开始） | 未实现 |
-| `EA-05F01-T06` | [#60](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/60) | 配置一致性守护（模板对齐 / 逐字段脱敏 / 环境变量读取守卫） | #55、#57 | 未实现 |
-| `EA-05F01-T07` | [#61](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/61) | 阶段文档与索引同步 | #55 ~ #60 全部 | 未实现 |
+| `EA-05F01-T02` | [#56](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/56) | 校验错误可定位与多错聚合 | #55 | 已实现（待评审 / 待负责人关票） |
+| `EA-05F01-T03` | [#57](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/57) | 环境隔离矩阵与两条启动期护栏 | #55 | 已实现（待评审 / 待负责人关票） |
+| `EA-05F01-T04` | [#58](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/58) | 进程内单一配置实例（装配改造） | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
+| `EA-05F01-T05` | [#59](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/59) | 编排层与应用侧变量映射与模板样例 | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
+| `EA-05F01-T06` | [#60](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/60) | 配置一致性守护（模板对齐 / 逐字段脱敏 / 环境变量读取守卫） | #55、#57 | 已实现（待评审 / 待负责人关票） |
+| `EA-05F01-T07` | [#61](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/61) | 阶段文档与索引同步 | #55 ~ #60 全部 | 已实现（待评审 / 待负责人关票） |
 
 > 「实现状态」记录**仓库工作区**的实际进度，与 Issue 的 open/closed 状态**独立** ——
 > 票的关闭由项目负责人决定，不由实现者代办。
@@ -149,6 +149,14 @@
 | `EA-05F01-T01` | 校验错误 `missing`（字段缺失）的 `input` 是**父级的整个值**（含同级机密字段明文），按路径判定会判成「非机密」而泄出明文 | **`missing` 单独按父级模型判定** —— 实测 pydantic 2.14.4：`missing` 的 `input` 是父级字典，类型错误的 `input` 才是该字段的值。判定入口 `is_secret_path` 因此新增 `error_type` 参数；调用方（`sanitize_validation_error`）必须传入 `err["type"]`。**保守判定不外溢**到其他错误类型（否则「哪一项配错了」这条诊断信息会一并消失） | 规格 D6(1) / D6(3)；#55 验收项「敏感项不外泄」 |
 | `EA-05F01-T01` | 可打印配置视图的**生产消费方**（`Settings.redacted()` 目前无生产调用方） | **本票只交付视图本身** —— 它是本阶段的公开契约产物（#55 验收项明确要求「一份保证不含明文的可打印配置视图」），消费方为：#58 组合层装配改造（随启动日志接入）与 #60 一致性守护（逐字段脱敏断言）。与 `DatabaseResource.redacted_url()` / `RedisResource.redacted_url()` 同构 —— 均为「安全诊断出口」，不强行在本票挂调用点 | #55 验收项；#58、#60 |
 | `EA-05F01-T01` × `EA-05F01-T07` | 规格文档的「实施后现状」回写 | **T01 只做必要的事实性订正**（现状三的机制表 + 一段现状注记），**整篇回写实施实况属 #61** —— #61 的验收项即「把规格文档回写成实施实况」，T01 不抢做，也不重复 | #61 |
+| `EA-05F01-T02` | pydantic 的**模型级校验器**只在字段全部合法后才执行 —— 字段级一旦出错，模型级规则根本不跑，「字段级 + 模型级错误共存」无法实现 | **把模型级规则从 pydantic 校验器里搬出来** —— 规则重写为「吃一个只读视图」的纯函数（`MODEL_LEVEL_RULES`），视图有两种来源：已校验实例 / 原始输入（缺失字段回落默认值）。在 `mode="wrap"` 校验器内集中求值，用 `ValidationError.from_exception_data` 与字段级明细**合并**成一条错误 | 规格 D8；#56 |
+| `EA-05F01-T02` | 某字段自身已出错时，基于该字段的规则若也报错，会给出两条**自相矛盾**的提示 | **跳过** —— 规则所依赖的字段已在 `errored_fields` 中时，该规则不参与求值（依赖字段的值不可信） | 规格 D8；#56 |
+| `EA-05F01-T02` | 错误消息只给字段名，运维仍要自己去猜是哪个环境变量 | **补充环境变量名** —— 顶层单段定位追加「（环境变量 `EA_XXX`）」；嵌套定位不追加（变量名只对顶层字段有唯一对应） | 规格 D8；#56 |
+| `EA-05F01-T02` | 非机密字段的诊断上下文（如 `ge=1` 的下界）是否一并脱敏 | **保留** —— 上下文不含机密值，且正是「配错了什么」的诊断依据；机密判定仍按路径 | 规格 D6 / D8；#56 |
+| `EA-05F01-T03` | 放行清单是否需要新增配置项 | **新增 `EA_ALLOW_REMOTE_HOSTS`** —— 空表示不放行任何主机；支持逗号分隔或 JSON 数组；放行按**host 精确匹配**，不含 CIDR / 网段粒度（仍挂账，见规格「未落地」条） | 规格 D5；#57 |
+| `EA-05F01-T04` | 组合层把应用对象交给 ASGI 服务器后，`host` / `port` 从哪来 | **从同一份配置读** —— `uvicorn.run(application, host=settings.host, port=settings.port)`，不再从命令行二次解析 | 规格 D7；#58 |
+| `EA-05F01-T06` | 环境变量读取守卫的判定方式 | **静态判定**（`ast`）—— 与既有架构守卫同机制；覆盖 `os.environ` / `os.getenv` / `environ[...]` / `from os import environ`，仅 `infrastructure/config/**` 合法；注释与字符串不误判 | 规格 D6；#60 |
+| `EA-05F01-T06` | 脱敏守护是抽查还是全量 | **全量逐字段** —— 遍历模型里**全部**机密字段（按类型判定，不靠清单），逐个断言「可打印视图 / repr / 校验异常」三种形态均无明文 | 规格 D6；#60 |
 
 ---
 

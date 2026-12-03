@@ -421,6 +421,50 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 阶段规格与票面见 `docs/development/phase-0.5e-01-request-context-and-middleware.md`
 与 `docs/development/phase-0.5e-01-tickets.md`。
 
+**Phase 0.5F-01 已落地（统一配置管理与环境配置规范）**：
+`infrastructure/config/settings.py`（`Settings` —— 进程级配置**唯一入口**，
+27 个字段，变量名 `EA_<字段名大写>`；**不读 `.env`**、**不按环境加载配置文件**；
+三段优先级：构造参数 > 环境变量 > 默认值，空串视为「未设置」）、
+`infrastructure/redaction.py`（**类型驱动**的脱敏契约：机密类型字段自动受保护，
+掩码形态 `***`，无法安全脱敏时返回安全占位符 `<无法脱敏的连接串>`；
+判定原语 `is_secret_annotation` / `is_secret_field` / `is_secret_path` **公开**）、
+`infrastructure/config/settings.py` 的**模型级规则框架**（`MODEL_LEVEL_RULES`
+纯函数 + `_FieldView` 只读视图 —— 规则可在**原始输入**与**已校验实例**两种来源下求值，
+从而在 `mode="wrap"` 校验器内把字段级与模型级错误**合并成一条** `ValidationError`；
+依赖字段自身已出错的规则**跳过**，避免自相矛盾的两条提示）、
+`apps/api/main.py`（组合层把**应用对象**交给 uvicorn，**不再以字符串目标二次导入**
+应用模块 —— 后者会在导入期再构造一份配置，导致「监听地址」与 `app.state.settings`
+不是同一份对象）。
+**配置项清单**（27 项）：`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
+`EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
+`EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
+`EA_CORS_ALLOW_CREDENTIALS`、`EA_ENABLE_OPENAPI_DOCS`、`EA_REQUEST_ID_HEADER`、
+`EA_ACCEPT_INCOMING_REQUEST_ID`、`EA_MAX_REQUEST_ID_LENGTH`、`EA_DATABASE_URL`、
+`EA_DATABASE_POOL_SIZE`、`EA_DATABASE_MAX_OVERFLOW`、`EA_DATABASE_POOL_TIMEOUT`、
+`EA_DATABASE_POOL_RECYCLE`、`EA_DATABASE_CONNECT_TIMEOUT`、`EA_REDIS_URL`、
+`EA_REDIS_MAX_CONNECTIONS`、`EA_REDIS_SOCKET_CONNECT_TIMEOUT`、
+`EA_REDIS_SOCKET_TIMEOUT`、`EA_REDIS_HEALTH_CHECK_INTERVAL`。
+**环境矩阵摘要**（三环境 = dev / testing / production）：
+`testing` **默认只允许连本机地址**（`127.0.0.1` / `localhost` / `::1`），
+非本机需在 `EA_ALLOW_REMOTE_HOSTS` 中**显式列出**（空 = 不放行任何主机）；
+`production` **必须**配置 `EA_DATABASE_URL`，**禁止** `EA_CORS_ORIGINS=*` 与
+`EA_CORS_ALLOW_CREDENTIALS=true` 同时出现，**禁止**显式开启 OpenAPI 文档。
+**配置一致性守护**：`tests/unit/test_config_consistency.py`（模板 ↔ 模型**双向**对齐；
+**逐个**机密字段断言「可打印视图 / repr / 校验异常」三种形态均无明文；
+加载与优先级契约）、`tests/unit/test_architecture_imports.py` **规则七**
+（`ast` 静态判定：**除 `infrastructure/config/**` 外，任何模块不得直读环境变量**
+—— 覆盖 `os.environ` / `os.getenv` / `environ[...]` / `from os import environ`）。
+**不落地**：运行时配置中心 / 配置快照固化 / 热更新 / Vault 集成（属 Phase 1+ 与
+Phase 6）；RabbitMQ / Milvus / MinIO 的应用侧配置项（随各自客户端落地）；
+`EA_ALLOW_REMOTE_HOSTS` 仍按 host **精确匹配**（CIDR / 网段粒度**仍挂账**）。
+本阶段**不新增 ADR**（D1 / D3 / D5 / D6 均为 ADR-0020 / 0021 / 0022 / 0024 的
+具体化补齐）。
+**测试资产**：`tests/unit/test_settings.py`（错误可定位 / 多错聚合 / 环境矩阵 /
+两条启动期护栏 / 导入期失败）、`tests/unit/test_app_factory.py`（进程内**单一**
+配置实例）、`tests/unit/test_config_consistency.py`（配置一致性守护）。
+阶段规格与票面见 `docs/development/phase-0.5f-01-configuration-management.md`
+与 `docs/development/phase-0.5f-01-tickets.md`。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：

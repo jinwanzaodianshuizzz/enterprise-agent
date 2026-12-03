@@ -39,6 +39,12 @@
 的跨层件，**靠 ``shared/`` 位于所有层之下才成立** —— 一旦反向依赖，
 基础设施层就会经由 ``shared/`` 反向依赖接入层。
 
+**第七条规则（禁止直读环境变量）**：除 ``infrastructure/config/`` 外，
+任何模块都**不得**出现 ``os.environ`` / ``os.getenv`` / ``environ[...]``
+（Phase 0.5F-01 · EA-05F01-T06 · Issue #60）。配置入口必须唯一 ——
+业务模块自行读环境变量等于长出**第二个配置来源**，该项配置的覆盖优先级、
+脱敏口径与校验时机都会与 ``Settings`` 分道扬镳（规格 D7(4) / 验收项 A1）。
+
 本模块只做判定，不修改源码。
 """
 
@@ -521,6 +527,96 @@ def _相对键(路径: Path) -> str:
         return str(Path(路径).resolve())
 
 
+# --------------------------------------------------------------------------------------
+# 规则七：禁止直读环境变量（配置入口唯一）
+# --------------------------------------------------------------------------------------
+
+#: **配置读取的唯一合法归属** —— ``infrastructure/config/``。
+#:
+#: 只有配置模块可以把进程级配置读出来（ADR-0020 D3）；
+#: 其它任何模块自行读环境变量，都会长出**第二个配置入口**
+#: （规格 D7(4) / 验收项 A1）。
+配置模块路径段 = ("infrastructure", "config")
+
+
+def 是配置模块(路径: Path) -> bool:
+    """判断文件是否位于 ``infrastructure/config/`` 下（合法归属）。"""
+    return 归属路径段(路径)[: len(配置模块路径段)] == 配置模块路径段
+
+
+def 是组合层文件(路径: Path) -> bool:
+    """判断文件是否位于**组合层**（``backend/apps/``）下。
+
+    组合层没有 ``enterprise_agent`` 段 —— :func:`所属包` 对它返回 ``None``。
+    """
+    段 = 路径.parts
+    if "enterprise_agent" in 段:
+        return False
+    return "apps" in 段
+
+
+def _环境变量读取点(源码: str) -> list[tuple[int, str]]:
+    """收集源码里**直读环境变量**的位置。
+
+    覆盖的形态：
+
+    * ``os.environ`` / ``os.environ["X"]`` / ``os.environ.get("X")``；
+    * ``os.getenv("X")``；
+    * ``environ["X"]``（``from os import environ`` 之后）；
+    * ``from os import environ`` 本身。
+
+    **用 AST 判定而不是文本扫描** —— 注释与文档字符串里正当地提到
+    ``os.environ``（例如解释「为什么不允许直读」）会被误伤。
+    """
+    命中: list[tuple[int, str]] = []
+    树 = _解析(源码)
+    for 节点 in ast.walk(树):
+        if isinstance(节点, ast.Attribute) and 节点.attr in {"environ", "getenv"}:
+            基础 = 节点.value
+            if (isinstance(基础, ast.Name) and 基础.id in {"os", "environ"}) or (
+                isinstance(基础, ast.Attribute)
+                and isinstance(基础.value, ast.Name)
+                and 基础.value.id == "os"
+                and 基础.attr == "environ"
+            ):
+                命中.append((节点.lineno, ast.unparse(节点)))
+        elif isinstance(节点, ast.Subscript):
+            基础 = 节点.value
+            if isinstance(基础, ast.Name) and 基础.id == "environ":
+                命中.append((节点.lineno, ast.unparse(节点)))
+        elif isinstance(节点, ast.ImportFrom) and 节点.module == "os":
+            for 别名 in 节点.names:
+                if 别名.name == "environ":
+                    命中.append((节点.lineno, "from os import environ"))
+    return 命中
+
+
+def 规则七_禁止直读环境变量(路径: Path, 源码: str) -> list[违规记录]:
+    """除配置模块外，**不得直读环境变量**。
+
+    **为什么需要这条规则**：配置入口必须唯一（验收项 A1）。业务模块
+    自行 ``os.environ`` 读取，等于长出第二个配置来源 —— 该项配置的
+    覆盖优先级、脱敏口径、校验时机都会与 ``Settings`` 分道扬镳。
+    """
+    if 是配置模块(路径):
+        return []
+    if 所属包(路径) is None and not 是组合层文件(路径):
+        return []
+    违规: list[违规记录] = []
+    for 行号, 片段 in _环境变量读取点(源码):
+        违规.append(
+            违规记录(
+                规则="直读环境变量",
+                位置=f"{路径}:{行号}",
+                说明=(
+                    f"{片段} —— 配置入口必须唯一："
+                    "请经 infrastructure/config 的 Settings 获取配置"
+                ),
+            )
+        )
+    return 违规
+
+
 def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违规记录]:
     """扫描目录下的全部 ``.py`` 文件，返回全部违规。"""
     违规: list[违规记录] = []
@@ -532,6 +628,7 @@ def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违
         违规.extend(规则四_动态导入必须显式登记(路径, 源码, 白名单))
         违规.extend(规则五_Redis归属唯一(路径, 源码))
         违规.extend(规则六_shared不得越层依赖(路径, 源码))
+        违规.extend(规则七_禁止直读环境变量(路径, 源码))
     return 违规
 
 
@@ -1232,3 +1329,125 @@ def test_白名单登记项与真实源码一致() -> None:
         if 允许 - 实际动态导入.get(键, set())
     }
     assert not 陈旧, f"白名单中存在陈旧条目: {陈旧}"
+
+
+# --------------------------------------------------------------------------------------
+# 规则七：禁止直读环境变量（Phase 0.5F-01 · EA-05F01-T06 · Issue #60）
+# --------------------------------------------------------------------------------------
+
+
+def test_规则七_业务包直读环境变量被检出(tmp_path: Path) -> None:
+    """反例：业务包 ``os.environ`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "bad.py",
+        "bad.py",
+        "import os\n\n端口 = os.environ.get('EA_PORT')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "业务包直读 os.environ 未被检出"
+    assert 违规[0].规则 == "直读环境变量"
+    assert "bad.py" in 违规[0].位置
+
+
+def test_规则七_os_getenv被检出(tmp_path: Path) -> None:
+    """``os.getenv`` 同样是直读环境变量。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "application" / "bad.py",
+        "bad.py",
+        "import os\n\n端口 = os.getenv('EA_PORT')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_environ下标形态被检出(tmp_path: Path) -> None:
+    """``from os import environ`` 之后的 ``environ[...]`` 同样被检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        "bad.py",
+        "from os import environ\n\n端口 = environ['EA_PORT']\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_from_os_import_environ本身被检出(tmp_path: Path) -> None:
+    """``from os import environ`` 本身就是违规 —— 导入即准备直读。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "harness" / "bad.py",
+        "bad.py",
+        "from os import environ\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_其它基础设施子包直读被检出(tmp_path: Path) -> None:
+    """基础设施层**只有** ``infrastructure/config/`` 是合法归属。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "logging" / "bad.py",
+        "bad.py",
+        "import os\n\n值 = os.environ.get('EA_LOG_LEVEL')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_配置模块直读不违规(tmp_path: Path) -> None:
+    """配置模块是**合法归属** —— 它就是配置入口。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "config" / "ok.py",
+        "ok.py",
+        "import os\n\n值 = os.environ.get('EA_PORT')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规 == []
+
+
+def test_规则七_注释与文档字符串提到环境变量不误伤(tmp_path: Path) -> None:
+    """文档字符串里正当地提到 ``os.environ`` 不算违规。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        "ok.py",
+        '"""本模块不得使用 os.environ —— 配置入口唯一。"""\n\n'
+        "# 若需要读环境变量，请经 infrastructure/config 的 Settings。\n"
+        "值 = 1\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规 == []
+
+
+def test_规则七_组合层直读被检出(tmp_path: Path) -> None:
+    """组合层同样不得直读环境变量 —— 它也必须经 ``Settings``。"""
+    路径 = _写临时文件(
+        tmp_path / "apps" / "api" / "bad.py",
+        "bad.py",
+        "import os\n\n值 = os.environ.get('EA_PORT')\n",
+    )
+
+    违规 = 规则七_禁止直读环境变量(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+
+
+def test_规则七_真实源码树无直读环境变量() -> None:
+    """回归哨兵 —— ``src/`` 与组合层内**零命中**（验收项 A1）。"""
+    违规 = 扫描目录(源码根, 动态导入白名单) + 扫描目录(组合层根, 动态导入白名单)
+
+    assert 违规 == [], "架构违规:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
