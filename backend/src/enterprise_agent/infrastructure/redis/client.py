@@ -58,6 +58,18 @@ DEFAULT_REDIS_PORT = 6379
 #: Redis 默认 16 个库（``0..15``）—— 越界在配置期就拒绝。
 MAX_REDIS_DB_INDEX = 15
 
+#: 连接参数里**可能承载凭据**的键 —— ``repr`` 时一律以 ``***`` 占位。
+#:
+#: **为什么按「键集合」而不是单个字面量**：``connection_kwargs`` 是
+#: redis-py 的**可扩展**字典 —— 除 ``password`` 外还有 ``username`` /
+#: ``ssl_password`` / ``credential_provider`` 等凭据型参数。
+#: 只按字面量 ``'password'`` 掩码，等于把「新增一个凭据参数」变成
+#: 「新增一处明文泄露点」——而池的 ``repr`` 是这条防线上**唯一**的
+#: 可打印形态防线。
+敏感连接参数 = frozenset(
+    {"password", "username", "ssl_password", "credential_provider"}
+)
+
 
 class RedisConfigurationError(ValueError):
     """Redis 连接配置非法。
@@ -83,12 +95,17 @@ class RedactedConnectionPool(ConnectionPool):
 
     **口令仍在 ``connection_kwargs`` 里**（AUTH 需要它）—— 本类只保证
     **可打印形态**不含明文，不改变连接行为。
+
+    **掩码按「键集合」而非单个字面量** —— 见 :data:`敏感连接参数`：
+    只认 ``'password'`` 的话，将来往连接参数里加任何一个凭据型字段
+    （``username`` / ``ssl_password`` / ``credential_provider``），
+    都会变成一处新的明文泄露点。
     """
 
     def __repr__(self) -> str:
-        """返回**不含明文口令**的表示。"""
+        """返回**不含明文凭据**的表示。"""
         pieces = ", ".join(
-            f"{key}={'***' if key == 'password' and value else value!r}"
+            f"{key}={'***' if key in 敏感连接参数 and value else value!r}"
             for key, value in self.connection_kwargs.items()
         )
         return f"<{self.__class__.__module__}.{self.__class__.__name__}({pieces})>"
@@ -129,8 +146,13 @@ def parse_redis_url(url: str) -> RedisEndpoint:
     支持的形态：``redis://[:口令@]host[:port][/db]`` 与 ``rediss://``
     （TLS）。口令做百分号解码（``%40`` → ``@``）。
 
+    **带 query 字符串的连接串一律拒绝**：本工程把连接参数表达为独立的
+    ``EA_REDIS_*`` 配置项（ADR-0024 D2），URL 的 query 段**不被支持**。
+    静默忽略 query 是最坏的一种处理 —— 运维写 ``?db=5`` 会被无声地
+    连到 db 0，业务数据落错库且无人察觉。宁可启动期直接拒绝。
+
     :param url: 原始连接串。
-    :raises RedisConfigurationError: 协议 / 主机 / 端口 / 库号非法。
+    :raises RedisConfigurationError: 协议 / 主机 / 端口 / 库号 / query 非法。
     """
     raw = url.strip()
     if not raw:
@@ -150,6 +172,17 @@ def parse_redis_url(url: str) -> RedisEndpoint:
     if scheme not in ALLOWED_REDIS_SCHEMES:
         raise RedisConfigurationError(
             f"EA_REDIS_URL 只支持 redis / rediss 协议，收到: {scheme or '（空）'}"
+        )
+    if parts.query:
+        # **明确拒绝，而不是静默忽略** —— 静默降级会把配置错误
+        # 变成运行期的怪异行为（连到错误的库 / 用了错误的凭据）。
+        #
+        # **错误文本不回显 query 内容** —— query 里可能夹带凭据
+        # （``?password=...``），回显即泄露。
+        raise RedisConfigurationError(
+            "EA_REDIS_URL 不支持 query 参数 —— "
+            "连接参数一律用独立的 EA_REDIS_* 配置项表达"
+            "（请删除连接串中的 ?... 部分）"
         )
     if not host:
         raise RedisConfigurationError("EA_REDIS_URL 缺少主机名")
@@ -255,6 +288,10 @@ def redact_redis_url(url: str) -> str:
     :meth:`enterprise_agent.infrastructure.database.resource.DatabaseResource.redacted_url`
     同口径。
 
+    **兜底串是本函数的契约**：任何无法安全脱敏的输入都返回
+    ``<无法脱敏的连接串>``，**不抛裸异常** —— 这是「安全诊断出口」，
+    调用方不该因为一个写错的端口就拿到 ``ValueError``。
+
     :param url: 原始连接串。
     """
     raw = url.strip()
@@ -262,13 +299,17 @@ def redact_redis_url(url: str) -> str:
         return ""
     try:
         parts = urlsplit(raw)
+        # ``urlsplit`` **本身不校验端口** —— 是**访问 ``.port`` 属性时**
+        # 才抛 ``ValueError``（越界 / 非数字）。因此端口读取必须与
+        # ``urlsplit`` 放在同一个 ``try`` 里，否则兜底分支拦不住它。
+        port_number = parts.port
     except ValueError:
-        # 连拆分都失败时不回显原文 —— 原样输出可能带口令。
+        # 连拆分 / 端口读取都失败时不回显原文 —— 原样输出可能带口令。
         return "<无法脱敏的连接串>"
     host = parts.hostname or ""
     if ":" in host:  # IPv6 字面量
         host = f"[{host}]"
-    port = f":{parts.port}" if parts.port else ""
+    port = f":{port_number}" if port_number else ""
     path = parts.path if parts.path.startswith("/") else ""
     if parts.username or parts.password:
         return f"{parts.scheme}://:***@{host}{port}{path}"

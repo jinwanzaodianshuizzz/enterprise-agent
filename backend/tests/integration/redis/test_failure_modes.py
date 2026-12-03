@@ -20,7 +20,7 @@ from redis import exceptions as redis_exceptions
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.redis.client import create_redis_client
 
-from .conftest import TEST_REDIS_URL
+from ... import settings
 
 pytestmark = [pytest.mark.integration, pytest.mark.security]
 
@@ -37,12 +37,13 @@ def _错误口令连接串() -> str:
     替换会退化成空操作 → 用例拿**正确口令**去连，认证成功，
     ``pytest.raises`` 反而失败。URL 结构替换与实际口令无关。
     """
-    方案, 分隔, 余下 = TEST_REDIS_URL.partition("://")
+    原连接串 = settings.test_redis_url()
+    方案, 分隔, 余下 = 原连接串.partition("://")
     if not 分隔:
-        return TEST_REDIS_URL
+        return 原连接串
     凭据, 分隔, 主机部分 = 余下.rpartition("@")
     if not 分隔:
-        return TEST_REDIS_URL
+        return 原连接串
     # 凭据形如 ``:口令`` —— 只保留用户名部分（本工程无 ACL 用户名）。
     用户名 = 凭据.split(":", 1)[0]
     return f"{方案}://{用户名}:{错误口令}@{主机部分}"

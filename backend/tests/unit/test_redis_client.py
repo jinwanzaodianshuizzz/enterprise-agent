@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 from redis.asyncio.connection import Connection, SSLConnection
 
 from enterprise_agent.infrastructure.config.settings import Settings
@@ -110,6 +111,31 @@ def test_拒绝空连接串() -> None:
         parse_redis_url("   ")
 
 
+def test_拒绝带query的连接串() -> None:
+    """**带 query 字符串的连接串一律拒绝** —— 不静默忽略。
+
+    静默忽略是最坏的一种处理：运维写 ``?db=5`` 会被无声地连到 db 0，
+    业务数据落错库且无人察觉。库号写在路径里（``/16``）会报错，
+    写在 query 里却不报错 —— 同一个语义错误，两种相反的处理方式。
+    """
+    with pytest.raises(RedisConfigurationError):
+        parse_redis_url("redis://127.0.0.1:6379?db=5")
+
+
+def test_拒绝query的错误文本不含query内容() -> None:
+    """拒绝 query 的错误文本**不回显 query 内容** —— query 里可能夹带凭据。"""
+    with pytest.raises(RedisConfigurationError) as 异常:
+        parse_redis_url("redis://127.0.0.1:6379?password=绝密口令")
+
+    assert "绝密口令" not in str(异常.value)
+
+
+def test_拒绝query在配置校验期同样生效() -> None:
+    """``Settings`` 校验与建客户端共用同一份口径 —— query 在启动期即被拒。"""
+    with pytest.raises(ValidationError):
+        Settings(redis_url="redis://127.0.0.1:6379?db=5")
+
+
 def test_异常信息不含口令() -> None:
     """配置错误的文本里**不出现口令** —— 异常会进日志。"""
     with pytest.raises(RedisConfigurationError) as 异常:
@@ -155,6 +181,36 @@ def test_无口令连接串的脱敏() -> None:
     assert 脱敏 == "redis://127.0.0.1:16379/0"
 
 
+def test_IPv6地址的脱敏() -> None:
+    """IPv6 字面量加方括号 —— 否则拼出来的连接串是坏的。"""
+    脱敏 = redact_redis_url("redis://:绝密口令@[::1]:16379/0")
+
+    assert "绝密口令" not in 脱敏
+    assert "[::1]" in 脱敏
+    assert ":16379" in 脱敏
+
+
+def test_非法端口的脱敏返回兜底串() -> None:
+    """端口非法时返回**兜底串**，而不是抛裸 ``ValueError``。
+
+    ``urlsplit`` 本身不校验端口 —— 是**访问 ``.port`` 属性时**才抛
+    ``ValueError``。因此端口读取必须与 ``urlsplit`` 放在同一个
+    ``try`` 里，否则兜底分支拦不住它。
+
+    这是「安全诊断出口」：调用方不该因为一个写错的端口就拿到异常，
+    更不该拿到含明文口令的原文。
+    """
+    assert redact_redis_url("redis://:绝密口令@127.0.0.1:99999/0") == "<无法脱敏的连接串>"
+    assert redact_redis_url("redis://:绝密口令@127.0.0.1:notaport/0") == "<无法脱敏的连接串>"
+
+
+def test_非法端口的脱敏不泄露口令() -> None:
+    """兜底路径**不回显原文** —— 原文可能带口令。"""
+    脱敏 = redact_redis_url("redis://:绝密口令@127.0.0.1:99999/0")
+
+    assert "绝密口令" not in 脱敏
+
+
 def test_连接池repr不含口令() -> None:
     """连接池的 ``repr()`` **不含明文口令**。
 
@@ -180,6 +236,28 @@ def test_连接池repr保留非机密参数() -> None:
     表示 = repr(连接池)
     assert "127.0.0.1" in 表示
     assert "16379" in 表示
+
+
+def test_连接池repr掩码所有凭据型参数() -> None:
+    """掩码按**键集合**生效，不只认 ``password``。
+
+    ``connection_kwargs`` 是 redis-py 的可扩展字典 ——
+    ``username`` / ``ssl_password`` / ``credential_provider`` 同样是
+    凭据型参数。只认字面量 ``'password'`` 的话，
+    「新增一个凭据参数」就等于「新增一处明文泄露点」。
+    """
+    配置 = Settings(redis_url="redis://:绝密口令@127.0.0.1:16379/0")
+
+    连接池, _ = create_redis_client(配置)
+    # 模拟「将来往连接参数里加了一个凭据型字段」。
+    连接池.connection_kwargs["username"] = "绝密用户名"
+    连接池.connection_kwargs["ssl_password"] = "绝密SSL口令"
+
+    表示 = repr(连接池)
+
+    assert "绝密用户名" not in 表示
+    assert "绝密SSL口令" not in 表示
+    assert "***" in 表示
 
 
 # --------------------------------------------------------------------------------------

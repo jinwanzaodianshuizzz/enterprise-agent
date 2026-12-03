@@ -27,9 +27,6 @@ from enterprise_agent.infrastructure.redis.client import create_redis_client
 
 from ... import settings
 
-#: 测试用 Redis 连接串（读取入口见 ``tests/settings.py``）。
-TEST_REDIS_URL = settings.TEST_REDIS_URL
-
 #: 用例级 key 前缀的固定部分 —— 只有带此前缀的 key 才允许被本套件删除。
 KEY_PREFIX = "ea_test:"
 
@@ -108,7 +105,7 @@ async def redis_client() -> AsyncIterator[Redis]:
 
     Redis 不可用时**直接失败**而不是跳过：跳过等于用「没跑」掩盖问题。
     """
-    配置 = Settings(redis_url=TEST_REDIS_URL)
+    配置 = Settings(redis_url=settings.test_redis_url())
     连接池, 客户端 = create_redis_client(配置)
     try:
         try:

@@ -20,7 +20,8 @@ from redis.asyncio import Redis
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
-from .conftest import TEST_REDIS_URL, 按前缀扫描, 按前缀清理
+from ... import settings
+from .conftest import 按前缀扫描, 按前缀清理
 
 pytestmark = [pytest.mark.integration, pytest.mark.contract]
 
@@ -31,7 +32,7 @@ async def test_资源的ping成功(redis_client: Redis) -> None:
 
     走的是**生产代码路径**：``Settings`` → 资源 → 原生客户端。
     """
-    资源 = RedisResource(Settings(redis_url=TEST_REDIS_URL))
+    资源 = RedisResource(Settings(redis_url=settings.test_redis_url()))
     await 资源.start()
     try:
         assert await 资源.ping() is True

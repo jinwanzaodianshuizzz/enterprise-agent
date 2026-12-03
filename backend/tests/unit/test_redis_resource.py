@@ -3,7 +3,8 @@
 （Phase 0.5D-01 · EA-05D01-T04 · Issue #31）
 
 覆盖：未启用时**不产生任何 Redis 对象**、已配置时**不建立连接**、
-``stop()`` 幂等、释放后客户端不可用。
+``start()`` / ``stop()`` 幂等、释放后客户端不可用、
+两段释放都失败时抛的是**原始**异常。
 
 **不建连**：本文件全程不连接任何 Redis 实例 ——
 ``ping()`` 的真实往返在 ``tests/integration/redis/`` 里验证。
@@ -79,6 +80,41 @@ async def test_释放幂等() -> None:
 
 
 @pytest.mark.asyncio
+async def test_启动幂等不重复建池() -> None:
+    """``start()`` 重复调用**不新建连接池** —— 否则旧池被孤立、连接泄漏。
+
+    资源持有者是连接池的生命周期责任人：``stop()`` 写了幂等，
+    ``start()`` 也必须幂等，否则二次 ``start()`` 会把前一个池孤立 ——
+    它既不 ``aclose()`` 也不 ``disconnect()``，池里已建立的 TCP 连接
+    就此泄漏到进程退出。
+    """
+    资源 = RedisResource(Settings(redis_url="redis://:s3cr3t@127.0.0.1:16379/0"))
+    await 资源.start()
+    原池 = 资源._pool
+    原客户端 = 资源._client
+
+    await 资源.start()
+
+    assert 资源._pool is 原池, "二次 start() 重建了连接池 —— 旧池被孤立泄漏"
+    assert 资源._client is 原客户端
+
+    await 资源.stop()
+
+
+@pytest.mark.asyncio
+async def test_释放后可重新启动() -> None:
+    """``stop()`` 之后可以再次 ``start()`` —— 幂等判据是「当前有没有客户端」。"""
+    资源 = RedisResource(Settings(redis_url="redis://:s3cr3t@127.0.0.1:16379/0"))
+    await 资源.start()
+    await 资源.stop()
+
+    await 资源.start()
+
+    assert 资源.configured is True
+    await 资源.stop()
+
+
+@pytest.mark.asyncio
 async def test_释放后客户端不可用() -> None:
     """释放后取客户端抛错 —— 资源状态与实际对象一致。
 
@@ -133,6 +169,34 @@ async def test_客户端关闭失败时仍断开连接池(monkeypatch: pytest.Mo
         await 资源.stop()
 
     assert 断开次数 == 1, "连接池未被断开 —— 连接会泄漏"
+
+
+@pytest.mark.asyncio
+async def test_两段释放都失败时抛原始异常(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``aclose()`` 与 ``disconnect()`` **都**失败 → 抛的是 ``aclose()`` 的那个。
+
+    ``finally`` 里抛出的异常会**替换** try 块的异常（原异常只剩
+    ``__context__``）—— 于是排障看到的是清理期的噪音，而不是真正的
+    失败原因。连接池的断开失败只记日志。
+    """
+    资源 = RedisResource(Settings(redis_url="redis://:s3cr3t@127.0.0.1:16379/0"))
+    await 资源.start()
+
+    连接池 = 资源._pool
+    客户端 = 资源._client
+    assert 连接池 is not None and 客户端 is not None
+
+    async def _关闭失败(self: object) -> None:
+        raise RuntimeError("客户端关闭失败")
+
+    async def _断开失败(self: object) -> None:
+        raise OSError("连接池断开失败")
+
+    monkeypatch.setattr(type(客户端), "aclose", _关闭失败)
+    monkeypatch.setattr(type(连接池), "disconnect", _断开失败)
+
+    with pytest.raises(RuntimeError, match="客户端关闭失败"):
+        await 资源.stop()
 
 
 def test_脱敏连接串不含口令() -> None:

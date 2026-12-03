@@ -136,6 +136,13 @@
 | `EA-05D01-T06` | **接受**：`get_redis_client()` 在未装配 / 未启用时抛 `RuntimeError`，逃逸为未分类 500 | **接受为既定取舍** —— 与 `get_session_factory()` 的既有口径完全一致（同一份「不静默伪造不可用依赖」语义），单独为 Redis 换一套错误语义会制造两条分叉的依赖契约。真正的 HTTP 分类留待业务路由真正使用 Redis 时再定 | ADR-0024 D4；`deps.py` · `get_redis_client` |
 | `EA-05D01-T03` | `rediss://` 的 TLS 表达方式 | redis-py 的连接类**没有** `ssl=True` 参数 —— TLS 只能通过 `connection_class=SSLConnection` 表达（规格 D3 的「ssl 为真」按此落地） | ADR-0024 D3；`client.py` · `create_connection_pool` |
 | `EA-05D01-T01` | `redis://user:口令@host`（ACL 用户名）形态 | **明确拒绝**（配置错误）—— 与其静默丢弃用户名凭据，不如在启动阶段暴露；本工程只使用口令认证 | ADR-0024 D5-2；`client.py` · `parse_redis_url` |
+| `EA-05D01-T03` | URL **带 query 字符串**（`redis://host:6379?db=5`） | **明确拒绝**（配置错误）—— D2 已裁决「连接参数不进 query」，但**拒绝 ≠ 静默忽略**：静默忽略会让 `?db=5` 无声连成 db 0，业务数据落错库且无人察觉；同一语义错误，写在路径里报错、写在 query 里不报错，是最坏的组合。拒绝时的错误文本**不回显 query 内容**（query 里可能夹带凭据） | ADR-0024 D3；`client.py` · `parse_redis_url` |
+| `EA-05D01-T03` | `redact_redis_url` 的 `parts.port` 读取在 `try` 之外 —— `urlsplit` **本身不校验端口**，越界 / 非数字端口是**访问属性时**才抛 `ValueError`，兜底分支拦不住 | **端口读取纳入同一个 `try`** —— 这是「安全诊断出口」，调用方不该因为一个写错的端口拿到裸异常，更不该拿到含明文口令的原文 | `client.py` · `redact_redis_url` |
+| `EA-05D01-T03` | 连接池 `repr` 的掩码只认**字面量** `'password'` | **改为按凭据型键集合掩码**（`password` / `username` / `ssl_password` / `credential_provider`）—— `connection_kwargs` 是 redis-py 的**可扩展**字典，只认字面量等于把「新增一个凭据参数」变成「新增一处明文泄露点」，而池的 `repr` 是这条防线上唯一可打印的形态 | ADR-0024 D5-6；`client.py` · `敏感连接参数` / `RedactedConnectionPool.__repr__` |
+| `EA-05D01-T04` | `stop()` 用 `try/finally` 组织两段释放 → `finally` 里抛出的异常会**替换** try 块的异常（原异常只剩 `__context__`） | **两段释放都失败时抛的是 `aclose()` 的那个异常**，连接池的断开失败只记日志 —— 排障看到的应是真正的失败原因，而不是清理期噪音 | ADR-0024 D4；`resource.py` · `stop` |
+| `EA-05D01-T04` | `start()` **非幂等** → 二次调用把前一个池孤立，既不 `aclose()` 也不 `disconnect()`，池里已建立的连接就此泄漏 | **改为幂等**（已有客户端直接返回，不重复建池）；幂等判据是「当前有没有客户端」而非「历史上启没启过」—— `stop()` 之后仍可再次 `start()` | ADR-0024 D4；`resource.py` · `start` |
+| `EA-05D01-T02` | 测试配置存在「导入期快照」（`TEST_REDIS_URL`）与「每次读环境」（`test_redis_url()`）**两套口径**；且两个用例把「默认值」当成「不变式」—— 按文档用 `EA_TEST_REDIS_URL` 覆盖实例时**必然失败**（实测 2 failed） | **收敛为单一函数入口**（删除导入期快照）；断言「默认指向」前**先清掉覆盖变量**；补一条用例锁定「模块里不存在导入期快照」 | `tests/settings.py` · `test_redis_url()`；`tests/unit/test_redis_test_config.py` |
+| `EA-05D01-T03` | `infrastructure/redis/__init__.py` 的 docstring 宣称本包是 Redis SDK 的「**唯一合法归属**……由架构守卫拦下」—— 而守卫规则一只覆盖**业务包**（`runtime` / `application` / `harness`），`shared/` 与 `apps/` 不在其内 | **收窄表述** —— 改为「规范归属」，并**显式写明**守卫的实际覆盖范围与绕开本包自建裸连接池的泄露后果（绕过 `RedactedConnectionPool` 的 repr 脱敏） | `infrastructure/redis/__init__.py` · 模块 docstring |
 
 ---
 

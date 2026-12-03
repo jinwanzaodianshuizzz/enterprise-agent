@@ -16,8 +16,8 @@
 :func:`build_app_settings` —— 应用的 ``Settings`` 走 ``EA_*`` 前缀，
 但测试**不读环境变量**，而是显式构造一份确定性配置。
 
-Redis 测试配置同样集中在这里（``TEST_REDIS_URL``）—— 独立测试实例的
-地址与口令只此一处声明，其余模块一律从这里导入。
+Redis 测试配置同样集中在这里（``test_redis_url()``）—— 独立测试实例的
+地址与口令只此一处声明，其余模块一律从这里取用。
 """
 
 from __future__ import annotations
@@ -74,17 +74,15 @@ DEFAULT_TEST_REDIS_URL = "redis://:redis-test-only-pw@127.0.0.1:16379/0"
 def test_redis_url() -> str:
     """读取测试用 Redis 连接串。
 
-    **每次调用都读环境变量** —— 与 :data:`ADMIN_DATABASE_URL` 的模块常量
-    不同，这里刻意提供函数形式，便于「改了环境变量立刻生效」的用例
-    与「读一次就固化」的夹具共用同一份口径。
+    **每次调用都读环境变量** —— 这是本工程里 Redis 测试配置的**唯一**
+    读取入口。刻意**不**再提供「导入期求值一次」的模块常量：
+    两套口径并存时，同一份配置会在**两个不同的时机**生效
+    （夹具拿的是导入期快照、用例拿的是实时读取），
+    于是「改了环境变量却没生效」这类问题极难排查。
 
     只认 ``EA_TEST_REDIS_URL`` —— **绝不**读取 ``REDIS_URL`` 之类的通用变量。
     """
     return os.environ.get("EA_TEST_REDIS_URL") or DEFAULT_TEST_REDIS_URL
-
-
-#: 测试用 Redis 的连接串（读取入口见本模块，其余模块一律从这里导入）。
-TEST_REDIS_URL = test_redis_url()
 
 #: 允许在测试中使用的通用环境变量前缀 —— 仅用于**主动拒绝**，
 #: 保证测试不会因为外部环境里存在 ``DATABASE_URL`` 就被误导。

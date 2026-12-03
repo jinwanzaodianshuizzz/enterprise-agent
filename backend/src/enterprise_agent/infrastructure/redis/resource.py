@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from redis.asyncio import Redis
 
 from enterprise_agent.infrastructure.config.settings import Settings
@@ -30,6 +32,8 @@ from enterprise_agent.infrastructure.redis.client import (
     redact_redis_url,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class RedisResource:
     """Redis 连接池与客户端资源。
@@ -37,6 +41,7 @@ class RedisResource:
     * ``start()`` —— 建立连接池与客户端。**不建立连接**：
       redis-py 的连接池是惰性的，首次执行命令时才真正连库
       （Spec D3：Redis 故障不在启动阶段被放大成接入层故障）。
+      **幂等** —— 已建立客户端时直接返回，不重复建池。
     * ``stop()`` —— 先 ``client.aclose()`` 再 ``pool.disconnect()``。
       必须幂等。
 
@@ -64,8 +69,16 @@ class RedisResource:
         开发与单元测试环境因此不需要 Redis 即可启动。
         与数据库资源的差别是**有意的**：Redis 不是事实来源，生产环境
         也不强制配置（基线 §13.4 / Spec D2）。
+
+        **幂等**：已经建立了客户端时**直接返回**，不重复建池 ——
+        否则旧的池与客户端会被孤立，既不 ``aclose()`` 也不
+        ``disconnect()``，池里已建立的连接就此泄漏。
+        ``stop()`` 之后可以再次 ``start()``（判据是「当前有没有客户端」，
+        而不是「历史上启没启过」）。
         """
         if self._settings.redis_url is None:
+            return
+        if self._client is not None:
             return
         pool, client = create_redis_client(self._settings)
         self._pool = pool
@@ -80,7 +93,12 @@ class RedisResource:
 
         释放顺序与 redis-py 的所有权约定一致：先关客户端，再断连接池。
         ``client.aclose()`` 抛错时**仍会**执行 ``pool.disconnect()``
-        （``try/finally``）—— 否则连接池里的连接会泄漏。
+        —— 否则连接池里的连接会泄漏。
+
+        **两段释放都失败时，抛的是 ``aclose()`` 的那个异常** ——
+        连接池的断开失败只记日志。理由：``finally`` 里抛出的异常会
+        **替换** try 块的异常（原异常只剩 ``__context__``），
+        于是排障看到的会是清理期的噪音，而不是真正的失败原因。
 
         释放失败**不被吞掉**，由 ``ResourceManager`` 的异常保护兜住
         （与 ``DatabaseResource.stop()`` 同口径）。
@@ -91,7 +109,16 @@ class RedisResource:
         try:
             if client is not None:
                 await client.aclose()
-        finally:
+        except BaseException:
+            # 客户端关闭失败 —— 仍要断开连接池（否则连接泄漏），
+            # 但**不能让连接池的异常顶掉真正的失败原因**。
+            try:
+                if pool is not None:
+                    await pool.disconnect()
+            except Exception:
+                logger.exception("Redis 连接池断开失败（已忽略，原始异常优先向上抛）")
+            raise
+        else:
             if pool is not None:
                 await pool.disconnect()
 
