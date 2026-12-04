@@ -1,0 +1,173 @@
+# ADR-0028：CI 门禁流水线与文档一致性守护
+
+- **状态**：Accepted
+- **日期**：2026-12-04
+- **来源**：整体架构开发计划复核 —— 「缺 CI 导致文档漂移只能靠人工回查」
+- **关联**：[ADR-0027](0027-phase-numbering-mapping-and-phase1-acceptance-trim.md)（阶段编号映射与进度台账）、
+  [ADR-0022](0022-database-access-foundation.md)（数据库访问基础层）、
+  [ADR-0024](0024-redis-client-foundation.md)（Redis 客户端与基础访问能力）、
+  [Phase 0.5F-01 规格](../development/phase-0.5f-01-configuration-management.md)（配置一致性守护的既有范式）、
+  `.claude/skills/enterprise-backend-testing/SKILL.md` §12（CI 门禁与覆盖率）
+- **裁决人**：项目负责人
+
+## 问题
+
+仓库此前**没有任何 CI**（无 `.github/` 目录）。995 个测试全靠人手动跑，
+文档与代码的一致性全靠人回查。这带来两个已实际发生的后果：
+
+1. **文档漂移无人拦截**。本轮全量审阅查出四处漂移，
+   **每一处都不会触发任何编译期或运行期信号**：
+
+   | 漂移 | 实际后果 |
+   |---|---|
+   | `CLAUDE.md` 配置项清单停在 29 项，模型已 39 项 | 排障的人以为 `EA_MODEL_*` 等 10 项不存在 |
+   | 根 `README.md` 阶段表停在「Phase 1 未开始」，Phase 1.0 早已合并 | 对外状态失真，读者以为核心 Agent 未实现 |
+   | `ADR-0020` D1 / D2 无修订指针 | 只读该 ADR 的人拿到过时的探针路径 |
+   | `docs/development/README.md`（新台账）与根 README 各自维护状态 | 两处漂移后互相矛盾，无人发现 |
+
+2. **一个更隐蔽的问题：永远被跳过的用例**。
+   `destructive_allowed` 夹具声明返回 `None`、却未返回 `check_destructive_allowed()`
+   的判定结果 —— 值恒为假，于是**三个破坏性脚本守卫用例在本机实例上也永远被跳过**。
+   「脚本守卫在受保护库上确实会拒绝」这条断言**从未真正执行过**。
+   这类缺陷测试自己发现不了（跳过的用例不算失败），只有把跑批结果摊开看才发现。
+
+**同时**：项目的测试 Skill §12.1 已经写好了五段流水线的规范
+（lint / 无依赖 / 依赖 / e2e / load），
+但**规范与实际落地之间没有任何东西把它们连起来** —— 规范是纸面的。
+
+## 决策
+
+### D1 —— 按 Skill §12.1 建五段 GitHub Actions 流水线
+
+新增 `.github/workflows/ci.yml`，五段与 Skill §12.1 逐条对应：
+
+| 段 | job 名 | 命令 | 外部依赖 | 触发 | 阻塞 PR |
+|---|---|---|---|---|---|
+| ① | `lint` | `ruff check .` + `mypy` | 无 | push / PR | 是 |
+| ② | `unit` | `pytest -m unit` | 无 | push / PR | 是 |
+| ③ | `integration` | `pytest -m integration` | **有**（compose） | push / PR | 是 |
+| ④ | `e2e` | `pytest -m e2e` | 有 | main 分支 / 手动 | main 是，PR 否 |
+| ⑤ | `load` | `pytest -m load` | 有 | 手动 | **否** |
+
+三条硬规则直接落到配置里：
+
+- **③ 段 compose 起不来必须明确失败** —— 用 `docker compose up -d --wait`
+  与独立的健康确认步骤；**不得**用「跳过」掩盖。
+- **⑤ 段永不阻塞 PR** —— 只在 `workflow_dispatch` 下运行。
+- **④ 段在 PR 上不跑** —— `if` 条件显式限定 main 分支推送或手动触发。
+
+### D2 —— ③ 段复用仓库自己的 `compose.test.yaml`，不另写 service 容器
+
+GitHub Actions 的 `services:` 与本仓库的 `deploy/compose/compose.test.yaml`
+是**两套**实例定义。选后者，理由：
+
+| 维度 | 复用 compose.test.yaml | 另写 services |
+|---|---|---|
+| 镜像版本 | 与本地**同一份声明** | 需手工同步，易漂移 |
+| 端口与口令 | 同一份声明 | 需手工同步，易漂移 |
+| 「本地过、CI 挂」 | 不可能发生 | 可能发生 |
+| 编排本身是否正确 | **CI 顺带验证了 compose 文件** | 验证不到 |
+
+**这是本 ADR 最重要的一条** —— CI 不只是跑测试，它还**验证部署编排本身可用**。
+compose 文件里的 `healthcheck`、端口映射、口令注入在 CI 里都会被真实执行一遍。
+
+### D3 —— 新增文档一致性守护（`tests/unit/test_docs_consistency.py`）
+
+把上表那四处漂移变成**会失败的用例**。四条规则：
+
+| # | 规则 | 判定方式 |
+|---|---|---|
+| 1 | ADR 索引 ↔ ADR 文件一一对应 | 索引里的**列表条目形态**（`` - `NNNN` ``）与磁盘文件互校；区间写法（`` `0002` ~ `0014` ``）展开后比对 |
+| 2 | 阶段文档 ↔ 阶段台账无孤儿 | 「阶段文档清单」表的**全部列**（tickets 在「配套票据」列）；「命名约定」表里的示例值**不算登记** |
+| 3 | 配置项清单 ↔ `Settings` 模型字段名集合**双向**一致 | 只认**反引号包裹的完整变量名**（排除 `EA_MODEL_*` 这类通配写法）；另有独立用例核对清单声明的**数量** |
+| 4 | 根 README 阶段表 ↔ 阶段台账状态一致 | 两表解析「子阶段 → 完成/未完成」，**共同子阶段**逐个比对；另加一条覆盖「台账有、根 README 无」的漏列情形 |
+
+**为什么放在 `unit` 层**：全部是**静态**检查，不连任何外部服务，
+必须在 PR 门禁里跑 —— 这正是 Skill §9.8 对架构静态检查的同款定位。
+
+**守护自身的有效性必须被证明**：不能只写「守护存在」，
+还要证明「守护真能抓到漂移」。因此每条规则都做了**变异测试**
+（人为破坏文档 → 守护必须失败 → 还原 → 守护必须通过），
+并在测试文件内保留 `test_守护对漏登记的ADR确实报错` 一条自证用例。
+
+> **变异测试暴露并修正了三个守护缺陷**（这是本轮的实际收获）：
+> ① 「子串出现过就算登记」过弱 → 改为结构化判定；
+> ② 台账的「命名约定」表里**示例值**被误当成登记 → 限定到清单表；
+> ③ 只扫表格第一列 → 漏掉「配套票据」列里的 7 份 tickets 文档。
+
+### D4 —— 修复 `destructive_allowed` 夹具的返回值缺陷
+
+`tests/integration/database/conftest.py` 的该夹具声明 `-> None` 且未返回
+`check_destructive_allowed()` 的判定结果 —— 值恒为假，三个破坏性脚本守卫用例
+**在本机实例上也永远被跳过**。
+
+改为返回 `bool`。修复后三个用例**真正执行并通过**，
+集成段从「1196 通过 + 3 跳过」变为「**1199 通过 + 0 跳过**」。
+
+**为什么这是 CI 议题而不只是测试议题**：跳过的用例**不算失败**，
+所以这个缺陷在任何「只看红绿」的机制下都不可见。
+CI 的价值恰恰在于把「跑了什么」摊开 —— 跳过数的变化本身就是一个信号。
+
+### D5 —— CI 环境的具体约定
+
+| 项 | 约定 | 理由 |
+|---|---|---|
+| **psql 版本** | 显式从 PGDG 源装 **postgresql-client-16** + 版本断言 | `init_db.sql` 依赖 `\ir` 等 psql 元命令，非 psql 执行器会**静默跳过**；版本同源是 `deploy/compose/README.md` 的既定立场。**不依赖 runner 预装版本**（会随镜像漂移） |
+| **测试库地址** | 显式设 `EA_TEST_ADMIN_DATABASE_URL` / `EA_TEST_REDIS_URL`，并置 `EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL=1` | CI **禁止**依赖本机默认值（该开关就是为此准备的） |
+| **保留现场** | ③ 段失败时上传 compose 日志为 artifact | Skill §11.2：失败现场是排查缺陷的唯一证据 |
+| **并发** | 同分支新提交取消旧运行 | 避免排队浪费 |
+| **依赖安装** | `uv sync --all-groups --frozen` | `--frozen` 保证 lock 与 `pyproject.toml` 一致，不在 CI 里悄悄改锁文件 |
+| **覆盖率** | **不设阈值** | Skill §12.2：第一阶段无真实基线，拍数字即虚构。CI 用 `--no-cov` 跑门禁 |
+
+### D6 —— ④ ⑤ 两段的「零用例」处理
+
+当前 `tests/e2e/` 与 `tests/load/` 各只有一个 `__init__.py`（**零用例**）。
+pytest 遇到零收集时退出码为 **5**，会让 job 判失败。
+
+处理方式：**显式识别退出码 5 并输出 `::notice::` 说明**，
+而不是静默跳过、也不是删掉这两段。
+
+**为什么不删段**：这两段的位置是 Skill §12.1 规范的一部分，
+用例就位后应当自动生效、无需改 workflow。
+**为什么不静默跳过**：「没跑」与「跑过且通过」必须可区分
+（`CLAUDE.md` §6.4：未实际执行的测试必须写明「未跑」，不得写成「通过」）。
+
+## 影响
+
+- **仓库首次具备 CI 门禁**：lint / unit / integration 三段阻塞 PR。
+- **文档漂移从「靠人回查」变为「CI 拦截」** —— 规则 3 直接对应本轮发现的
+  「配置项清单 29 vs 39」，规则 4 对应「README 阶段表停在未开始」。
+- **集成段的跳过数归零** —— 三个从未真正执行的断言开始生效。
+- **CI 顺带验证部署编排** —— `compose.test.yaml` 的健康检查、端口、口令
+  在每次 PR 上被真实执行一遍。
+- **不新增任何运行时代码、配置项、表结构、生产依赖**。
+  CI 依赖（`astral-sh/setup-uv`、`actions/upload-artifact`）是 GitHub Actions 侧动作，
+  不进 `backend/pyproject.toml`。
+
+## 落地动作
+
+1. 新增 `.github/workflows/ci.yml`（五段）。
+2. 新增 `backend/tests/unit/test_docs_consistency.py`（四条规则 + 自证用例）。
+3. 修复 `backend/tests/integration/database/conftest.py` 的 `destructive_allowed` 返回值。
+4. `CLAUDE.md` §7 追加本阶段落地段落；`docs/development/README.md` 台账登记。
+5. `docs/adr/README.md` 索引补录本 ADR。
+
+## Further Notes
+
+- **未跑**：本 ADR 的落地动作为 **CI 配置 + 测试代码**，
+  **未在 GitHub Actions 上真实执行过** —— 仓库此前无 CI，本地也没有 Actions runner。
+  已在本地**逐段模拟**验证（见下），但**首次真实运行的结果待 CI 首次触发后确认**。
+- **本地逐段验证**：
+  | 段 | 本地验证方式 | 结果 |
+  |---|---|---|
+  | ① | `ruff check .` + `mypy` | 全绿（203 源文件） |
+  | ② | `pytest -m unit` | 1097 通过 / 4 跳过（ORM 既有豁免） |
+  | ③ | `pytest -m integration` + CI 环境变量 | 1199 通过 / **0 跳过** |
+  | ④⑤ | `pytest -m e2e` / `-m load` | 零收集（退出码 5）→ 已按 D6 处理 |
+  | compose | `up --wait` / `pg_isready` / `redis-cli ping` | 全部通过 |
+- **待确认**：`astral-sh/setup-uv@v5` 与 `actions/upload-artifact@v4` 的
+  具体版本需在 CI 首次运行时确认可用；`ubuntu-latest` 镜像若将来不再预装
+  Python 3.11，本流水线的 `PYTHON_VERSION` 需同步调整。
+- **后续可做**（本轮**不做**）：覆盖率 artifact 存档与基线对比
+  （Skill §12.2 要求先建立基线再防下降）；`slow` 类别标记的独立段
+  （当前无 `slow` 标记用例）。

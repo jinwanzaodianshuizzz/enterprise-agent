@@ -697,6 +697,28 @@ Q1 / Q3 的关闭回指、ADR-0015 ↔ ADR-0022 关于 UUIDv7 / `uuid6` 的交�
 `CLAUDE.md` §7 膨胀、ADR 粒度漂移、缺 CI 三项**已识别但未裁决**，各自单独立项。
 （其中「缺 CI」已由随后的 ADR-0028 落地。）
 
+**ADR-0028 已落地（CI 门禁流水线与文档一致性守护）**：
+新增 `.github/workflows/ci.yml` —— **仓库首次具备 CI 门禁**，
+五段按测试 Skill §12.1 落地（① lint/typecheck · ② `pytest -m unit` ·
+③ `pytest -m integration` · ④ e2e 仅 main/手动 · ⑤ load 仅手动、**永不阻塞 PR**）。
+**③ 段复用仓库自己的 `deploy/compose/compose.test.yaml`**（不另写 service 容器）——
+镜像版本、端口、口令与本地**同一份声明**，且 CI 顺带验证部署编排本身可用；
+compose 起不来**必须明确失败**，不得静默跳过集成测试。
+CI 环境：显式装 **postgresql-client-16**（`init_db.sql` 依赖 `\ir` 等 psql 元命令，
+不依赖 runner 预装版本）+ 显式设 `EA_TEST_ADMIN_DATABASE_URL` / `EA_TEST_REDIS_URL`
+并置 `EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL=1`（CI 禁止依赖本机默认值）；
+失败时上传 compose 日志为 artifact（保留现场）。
+新增 `tests/unit/test_docs_consistency.py` —— **文档一致性守护**（四条规则：
+ADR 索引 ↔ 文件一一对应 / 阶段文档 ↔ 台账无孤儿 / 配置项清单 ↔ `Settings` 字段名
+双向一致 / 根 README 阶段表 ↔ 台账状态一致），
+把「配置清单 29 vs 39」「README 停在未开始」这类**无任何运行期信号**的漂移
+变成会失败的用例；每条规则都经**变异测试**证明真能抓到漂移。
+**修复 `destructive_allowed` 夹具返回值缺陷** —— 原夹具声明 `-> None` 却未返回
+判定结果，值恒为假，三个破坏性脚本守卫用例**在本机也永远被跳过**；
+修复后集成段从「1196 通过 + 3 跳过」变为「**1199 通过 + 0 跳过**」。
+**不落地**：不设覆盖率阈值（无真实基线）；④⑤ 两段当前**零用例**，
+按退出码 5 显式输出 `::notice::`（**不静默跳过**——「没跑」与「跑过」必须可区分）。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：

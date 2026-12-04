@@ -1,0 +1,280 @@
+# Enterprise Agent V2.0 —— CI 门禁流水线
+#
+# 阶段划分遵循 `.claude/skills/enterprise-backend-testing/SKILL.md` §12.1：
+#
+#   ① lint / typecheck —— 静态检查 + 类型检查，无外部依赖
+#   ② 无依赖阶段       —— pytest -m unit，无外部依赖
+#   ③ 依赖阶段         —— pytest -m integration，compose 起真实 PG / Redis
+#   ④ e2e              —— main 分支 / 手动触发（当前用例集为空）
+#   ⑤ load             —— nightly / 手动触发，**永不阻塞 PR**（基线 §19 把压测放在 Phase 7）
+#
+# 两条硬规则：
+#   * **③ 段 compose 起不来必须明确失败** —— 静默跳过集成测试 = 门禁形同虚设；
+#   * **load 永不阻塞 PR**。
+#
+# ③ 段复用仓库自己的 `deploy/compose/compose.test.yaml` ——
+# **不另写一套 service 容器定义** —— 本地与 CI 跑的是同一份实例定义，
+# 镜像版本、口令、端口三者天然一致，不会出现「本地过、CI 挂」。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的新提交取消旧运行 —— 避免排队浪费。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Python 版本与 backend/.python-version 一致（3.11.15）。
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # ① lint / typecheck
+  # ---------------------------------------------------------------------------
+  lint:
+    name: ① lint / typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖（dev 组 = test + integration + ruff + mypy）
+        working-directory: backend
+        run: uv sync --all-groups --frozen
+
+      - name: ruff check
+        working-directory: backend
+        run: uv run ruff check .
+
+      - name: mypy
+        working-directory: backend
+        run: uv run mypy
+
+  # ---------------------------------------------------------------------------
+  # ② 无依赖阶段（unit）
+  # ---------------------------------------------------------------------------
+  unit:
+    name: ② unit（无依赖）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖
+        working-directory: backend
+        run: uv sync --all-groups --frozen
+
+      # 按**层标记**执行（SKILL §12.1 执行方式 a）。
+      # `-m unit` 会命中叠加了 contract / security 标签的 unit 用例 ——
+      # 类别标签不决定阶段，那些用例仍在这一段跑。
+      - name: pytest -m unit
+        working-directory: backend
+        run: uv run pytest -m unit --no-cov -q
+
+  # ---------------------------------------------------------------------------
+  # ③ 依赖阶段（integration）—— 真实 PostgreSQL + Redis
+  # ---------------------------------------------------------------------------
+  integration:
+    name: ③ integration（真实 PG / Redis）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖
+        working-directory: backend
+        run: uv sync --all-groups --frozen
+
+      # init_db.sql 依赖 psql 的 \ir 元命令（非 psql 执行器会静默跳过
+      # 版本化脚本）—— CI 必须装与**服务端同版本**的 psql 客户端。
+      #
+      # 显式从 PGDG 源装 PG16 客户端，**不依赖 runner 预装版本**
+      # （runner 镜像的 PostgreSQL 版本会随时间漂移）。
+      # 版本同源是 deploy/compose/README.md 的既定立场：客户端与服务端同大版本。
+      - name: 安装 psql 客户端（PG16，与服务端同大版本）
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+          https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-16
+
+      - name: 确认 psql 版本匹配
+        run: |
+          set -euo pipefail
+          psql --version
+          psql --version | grep -qE ' 16(\.|$)' \
+            || { echo "::error::psql 主版本必须是 16（与服务端 postgres:16-alpine 一致）"; exit 1; }
+
+      # 起测试实例 —— 用仓库自己的 compose 文件，端口与口令与本地完全一致。
+      - name: 启动测试基础设施
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose/compose.test.yaml up -d --wait
+          docker compose -f deploy/compose/compose.test.yaml ps
+
+      # ③ 段的 compose 起不来必须**明确失败** —— 不得静默跳过。
+      - name: 确认实例健康
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose/compose.test.yaml ps --format '{{.Name}} {{.Status}}'
+          docker compose -f deploy/compose/compose.test.yaml exec -T postgres-test \
+            pg_isready -U ea_test -d postgres
+          docker compose -f deploy/compose/compose.test.yaml exec -T redis-test \
+            redis-cli ping | grep -q PONG
+
+      # `EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL=1` —— CI 场景**禁止**依赖本机默认值，
+      # 必须显式给出地址（tests/settings.py 里的这个开关就是为 CI 准备的）。
+      - name: pytest -m integration
+        working-directory: backend
+        env:
+          EA_TEST_ADMIN_DATABASE_URL: postgresql://ea_test:testpass@127.0.0.1:15432/postgres
+          EA_TEST_REDIS_URL: redis://:redis-test-only-pw@127.0.0.1:16379/0
+          EA_TEST_REQUIRE_EXPLICIT_ADMIN_URL: "1"
+        run: uv run pytest -m integration --no-cov -q
+
+      # 失败时保留现场（SKILL §11.2）—— 临时库与 Redis key 前缀的清单
+      # 已由 pytest 钩子打印到日志，这里把容器日志一并留存为 artifact。
+      - name: 留存测试实例日志（失败时排障）
+        if: failure()
+        run: |
+          docker compose -f deploy/compose/compose.test.yaml logs --no-color > /tmp/compose-test.log 2>&1 || true
+          cat /tmp/compose-test.log
+
+      - name: 上传排障日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-logs
+          path: /tmp/compose-test.log
+          retention-days: 7
+
+      - name: 停止测试基础设施
+        if: always()
+        run: docker compose -f deploy/compose/compose.test.yaml down -v
+
+  # ---------------------------------------------------------------------------
+  # ④ e2e —— main 分支 / 手动触发
+  # ---------------------------------------------------------------------------
+  # 当前 e2e 目录只有 __init__.py（**零用例**）—— 保留位置，
+  # 用例就位后本段才有实际内容。空集合不视为失败。
+  e2e:
+    name: ④ e2e
+    runs-on: ubuntu-latest
+    # main 分支推送后跑，或手动触发；**PR 上不跑**（Skill §12.1）。
+    # 括号显式给出 —— `&&` 优先级高于 `||`，不写括号虽语义相同但易被误读。
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖
+        working-directory: backend
+        run: uv sync --all-groups --frozen
+
+      - name: pytest -m e2e
+        working-directory: backend
+        run: |
+          set -uo pipefail
+          uv run pytest -m e2e --no-cov -q
+          状态=$?
+          if [ "$状态" -eq 5 ]; then
+            echo "::notice::e2e 段当前**零用例**（e2e 目录只有 __init__.py）—— 本段未执行任何用例。"
+            echo "::notice::用例就位后本段自动生效，无需改 workflow。"
+            exit 0
+          fi
+          exit "$状态"
+
+  # ---------------------------------------------------------------------------
+  # ⑤ load —— nightly / 手动触发，**永不阻塞 PR**
+  # ---------------------------------------------------------------------------
+  load:
+    name: ⑤ load（nightly，不阻塞 PR）
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 同步依赖
+        working-directory: backend
+        run: uv sync --all-groups --frozen
+
+      # 当前 load 目录只有 __init__.py（**零用例**）——
+      # 压测属 Phase 7，此段现在跑的是空集合。
+      - name: pytest -m load
+        working-directory: backend
+        run: |
+          set -uo pipefail
+          uv run pytest -m load --no-cov -q
+          状态=$?
+          if [ "$状态" -eq 5 ]; then
+            echo "::notice::load 段当前**零用例**（压测属 Phase 7）—— 本段未执行任何用例。"
+            exit 0
+          fi
+          exit "$状态"
