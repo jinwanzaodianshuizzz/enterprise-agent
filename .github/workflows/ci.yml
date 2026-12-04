@@ -128,8 +128,14 @@ jobs:
       # 版本化脚本）—— CI 必须装与**服务端同版本**的 psql 客户端。
       #
       # 显式从 PGDG 源装 PG16 客户端，**不依赖 runner 预装版本**
-      # （runner 镜像的 PostgreSQL 版本会随时间漂移）。
+      # （runner 镜像的 PostgreSQL 版本会随时间漂移 —— 实测 ubuntu-latest
+      # 预装的是 psql 18.x）。
       # 版本同源是 deploy/compose/README.md 的既定立场：客户端与服务端同大版本。
+      #
+      # ⚠ **必须显式前置 PATH** —— PGDG 装的客户端在
+      # `/usr/lib/postgresql/16/bin`，而 `/usr/bin/psql` 是 alternatives
+      # 软链，**指向 runner 预装的最高版本**。不前置 PATH，装了 16 也
+      # 仍然命中 18（这是 CI 首次真实运行实际踩到的坑）。
       - name: 安装 psql 客户端（PG16，与服务端同大版本）
         run: |
           set -euo pipefail
@@ -141,10 +147,13 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client-16
+          # 前置到 PATH 首位 —— 见上方说明。
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
 
       - name: 确认 psql 版本匹配
         run: |
           set -euo pipefail
+          which psql
           psql --version
           psql --version | grep -qE ' 16(\.|$)' \
             || { echo "::error::psql 主版本必须是 16（与服务端 postgres:16-alpine 一致）"; exit 1; }
