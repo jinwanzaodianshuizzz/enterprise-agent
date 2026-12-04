@@ -18,20 +18,35 @@ Worker 类进程**不得**因为复用了 API 的构建函数而顺带建立 Red
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from enum import StrEnum
 
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
-from enterprise_agent.infrastructure.lifecycle import ManagedResource
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, find_resource
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
-#: **API 进程**角色 —— 接入层进程，对外提供 HTTP 接口。
-API角色 = "api"
 
-#: **Worker 类进程**角色 —— Agent Worker / Tool Worker / RAG Worker 等
-#: 后台进程（规格 §5.2）。
-#:
-#: 本阶段**只落地资源集合的划分**，进程入口属 Phase 2。
-WORKER角色 = "worker"
+class ProcessRole(StrEnum):
+    """进程角色（规格 §5.2）。
+
+    **用枚举而不是裸字符串**：角色是**领域概念**（决定一个进程持有哪些
+    基础设施资源），不是任意文本。裸字符串会让「拼错角色名」与
+    「角色不存在」在运行期难以区分，也让「哪些角色是合法的」这一事实
+    散落在调用点而不是集中在一处。
+
+    :class:`StrEnum` 的取值与字符串等价 —— ``ProcessRole.API == "api"``，
+    因此按裸字符串调用 :func:`build_resources` 仍然可用（兼容既有调用方），
+    但**推荐**直接用枚举成员，让类型检查能挡住拼写错误。
+    """
+
+    #: **API 进程**角色 —— 接入层进程，对外提供 HTTP 接口。
+    API = "api"
+
+    #: **Worker 类进程**角色 —— Agent Worker / Tool Worker / RAG Worker 等
+    #: 后台进程（规格 §5.2）。
+    #:
+    #: 本阶段**只落地资源集合的划分**，进程入口属 Phase 2。
+    WORKER = "worker"
 
 
 def build_api_resources(settings: Settings) -> list[ManagedResource]:
@@ -64,23 +79,28 @@ def build_worker_resources(settings: Settings) -> list[ManagedResource]:
 #:
 #: 新增进程角色时**必须**先在此登记 —— 否则角色与资源集合的关系
 #: 就散落到各个入口里，迟早出现「某个进程顺带建了用不到的资源」。
-角色资源集合构建器: dict[str, Callable[[Settings], list[ManagedResource]]] = {
-    API角色: build_api_resources,
-    WORKER角色: build_worker_resources,
+ROLE_RESOURCE_BUILDERS: dict[ProcessRole, Callable[[Settings], list[ManagedResource]]] = {
+    ProcessRole.API: build_api_resources,
+    ProcessRole.WORKER: build_worker_resources,
 }
 
 
-def build_resources(role: str, settings: Settings) -> list[ManagedResource]:
+def build_resources(role: str | ProcessRole, settings: Settings) -> list[ManagedResource]:
     """按**进程角色**构造资源集合 —— 资源集合的**唯一构建入口**。
 
-    :param role: 进程角色（见 :data:`角色资源集合构建器` 的键）。
+    :param role: 进程角色（见 :data:`ROLE_RESOURCE_BUILDERS` 的键）。
+        接受 :class:`ProcessRole` 成员或与之等值的字符串。
     :param settings: 进程配置。
     :raises ValueError: 角色未登记 —— 装配异常，不猜。
     """
-    builder = 角色资源集合构建器.get(role)
-    if builder is None:
-        known = "、".join(sorted(角色资源集合构建器))
-        raise ValueError(f"未登记的进程角色：{role}（已知角色：{known}）")
+    try:
+        resolved_role = ProcessRole(role)
+    except ValueError:
+        known = "、".join(sorted(item.value for item in ROLE_RESOURCE_BUILDERS))
+        raise ValueError(
+            f"未登记的进程角色：{role}（已知角色：{known}）"
+        ) from None
+    builder = ROLE_RESOURCE_BUILDERS[resolved_role]
     return builder(settings)
 
 
@@ -90,10 +110,10 @@ def find_database_resource(resources: Sequence[ManagedResource]) -> DatabaseReso
     :param resources: 资源集合（通常来自 :func:`build_resources`）。
     :raises RuntimeError: 集合中没有数据库资源 —— 装配异常。
     """
-    for resource in resources:
-        if isinstance(resource, DatabaseResource):
-            return resource
-    raise RuntimeError("资源集合中缺少数据库资源 —— build_resources 装配异常")
+    resource = find_resource(resources, DatabaseResource)
+    if resource is None:
+        raise RuntimeError("资源集合中缺少数据库资源 —— build_resources 装配异常")
+    return resource
 
 
 def find_redis_resource(resources: Sequence[ManagedResource]) -> RedisResource:
@@ -104,19 +124,18 @@ def find_redis_resource(resources: Sequence[ManagedResource]) -> RedisResource:
     :param resources: 资源集合（通常来自 :func:`build_resources`）。
     :raises RuntimeError: 集合中没有 Redis 资源 —— 装配异常。
     """
-    for resource in resources:
-        if isinstance(resource, RedisResource):
-            return resource
-    raise RuntimeError("资源集合中缺少 Redis 资源 —— build_resources 装配异常")
+    resource = find_resource(resources, RedisResource)
+    if resource is None:
+        raise RuntimeError("资源集合中缺少 Redis 资源 —— build_resources 装配异常")
+    return resource
 
 
 __all__ = [
-    "API角色",
-    "WORKER角色",
+    "ROLE_RESOURCE_BUILDERS",
+    "ProcessRole",
     "build_api_resources",
     "build_resources",
     "build_worker_resources",
     "find_database_resource",
     "find_redis_resource",
-    "角色资源集合构建器",
 ]

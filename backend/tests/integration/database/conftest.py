@@ -71,6 +71,14 @@ RETAINED_DATABASES: list[str] = []
 #: 本次会话**实际创建过**的临时库名 —— 删除前的第二道白名单。
 CREATED_DATABASES: set[str] = set()
 
+#: 保留现场清单**是否已经汇总输出过**。
+#:
+#: 同一份清单可能被多个 ``pytest_sessionfinish`` 触达 —— 本模块作为插件
+#: 会被 pytest 调用一次，``tests/integration/lifecycle/`` 的 conftest 也会
+#: 显式调用一次（那边的失败用例同样会往本模块的清单里写）。
+#: 重复打印同一份清单只会制造噪音，因此这里做**幂等保护**：整场会话只输出一次。
+_保留现场已汇总 = False
+
 
 # --------------------------------------------------------------------------------------
 # 失败现场保留
@@ -95,9 +103,19 @@ def pytest_runtest_makereport(item, call):  # type: ignore[no-untyped-def]
 
 
 def pytest_sessionfinish(session, exitstatus) -> None:  # type: ignore[no-untyped-def]
-    """会话结束时打印被保留的临时库与清理方式。"""
+    """会话结束时打印被保留的临时库与清理方式。
+
+    **幂等**：同一份清单可能被触达两次 —— 本模块作为 pytest 插件会被
+    pytest 调用一次，``tests/integration/lifecycle/`` 的 conftest 也会显式
+    调用一次（那边的失败用例同样会往本模块的清单里写）。重复输出同一份
+    清单只是噪音，因此整场会话**只打印一次**。
+    """
+    global _保留现场已汇总
+    if _保留现场已汇总:
+        return
     if not RETAINED_DATABASES:
         return
+    _保留现场已汇总 = True
     reporter = session.config.pluginmanager.getplugin("terminalreporter")
     message = [
         "以下临时库因存在失败用例被保留（未自动删除），可手动查看或清理：",

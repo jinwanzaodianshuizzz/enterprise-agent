@@ -204,5 +204,6 @@ async def test_装配异常仍为500() -> None:
     assert 响应.status_code == 500
     主体 = 响应.json()
     assert set(主体) == {"error"}
-    assert 主体["error"]["code"] != "DEPENDENCY_UNAVAILABLE"
+    assert 主体["error"]["code"] == "INTERNAL_ERROR"
+    assert 主体["error"]["category"] == "INTERNAL_ERROR"
     assert "Traceback" not in 响应.text

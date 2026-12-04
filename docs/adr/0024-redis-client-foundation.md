@@ -157,8 +157,8 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
   **两段释放都失败时抛的是 `aclose()` 的那个异常**，连接池的断开失败只记日志 ——
   `finally` 里抛出的异常会**替换** try 块的异常（原异常只剩 `__context__`），
   排障看到的会是清理期的噪音而不是真正的失败原因。
-- **登记位置**：`application/api/lifespan.py` 的 `build_resources()` 增
-  `RedisResource(settings)`，顺序为 `AppResources → DatabaseResource →
+- **登记位置**：**`infrastructure/resource_sets.py`** 的 `build_resources()` 增
+  `RedisResource(settings)`，顺序为 `DatabaseResource →
   RedisResource`（释放时逆序）；新增 `find_redis_resource()`，与
   `find_database_resource()` 同构。
 - **应用状态**：`app.state.redis`（与 `app.state.database` 对称）。
@@ -179,6 +179,14 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
   `DatabaseResource.redacted_url()` 同口径）—— redis-py 的客户端 repr 含明文口令，
   需要在日志里标识连的是哪个 Redis 时走这个出口，**不要** `repr(client)`。
   它不是业务访问能力，不属于上面的最小集。
+
+> **修订**：2026-12-04 —— **Phase 0.6-01**（Issue #62～#71）**D4 补充**：
+> 登记位置由 `application/api/lifespan.py` **下沉**到
+> `infrastructure/resource_sets.py` —— 资源集合构建入口随编排器一并下沉到
+> 基础设施层（`application/api/lifespan.py` 已删除）。
+> 同时 `AppResources` 这一层已不再单独存在（基础设施资源不再经由接入层聚合），
+> 登记顺序简化为 `DatabaseResource → RedisResource`。
+> **决策本身（登记 `ManagedResource`、惰性建连、幂等 start/stop）不变。**
 
 **替代方案**：
 

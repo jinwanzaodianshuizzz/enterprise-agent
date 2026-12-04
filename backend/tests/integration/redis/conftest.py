@@ -40,6 +40,14 @@ FAILED_TESTS: set[str] = set()
 #: 走 terminal reporter 才能保证**一定**被看到（与数据库夹具同构）。
 RETAINED_PREFIXES: list[str] = []
 
+#: 保留现场清单**是否已经汇总输出过**。
+#:
+#: 同一份清单可能被触达两次 —— 本模块作为 pytest 插件会被 pytest 调用一次，
+#: ``tests/integration/lifecycle/`` 的 conftest 也会显式调用一次（那边的失败
+#: 用例同样会往本模块的清单里写）。重复输出同一份清单只是噪音，
+#: 因此整场会话**只打印一次**。
+_保留现场已汇总 = False
+
 
 # --------------------------------------------------------------------------------------
 # 失败现场保留
@@ -68,9 +76,17 @@ def pytest_sessionfinish(session, exitstatus) -> None:  # type: ignore[no-untype
     ``finally`` 根本不会执行（它依赖的 ``redis_client`` 已先失败），
     现场清单无处可查。走 terminal reporter 保证**一定**被看到
     （与数据库夹具同构）。
+
+    **幂等**：同一份清单可能被触达两次（本模块作为 pytest 插件 + 被
+    ``tests/integration/lifecycle/`` 的 conftest 显式调用），整场会话
+    **只打印一次**。
     """
+    global _保留现场已汇总
+    if _保留现场已汇总:
+        return
     if not RETAINED_PREFIXES:
         return
+    _保留现场已汇总 = True
     reporter = session.config.pluginmanager.getplugin("terminalreporter")
     message = [
         "以下 Redis key 前缀因存在失败用例被保留（未自动删除），可手动查看或清理：",

@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import psycopg
 import pytest
@@ -84,6 +84,45 @@ async def test_lifespan内可访问真实依赖(生命周期应用: Any) -> None
 
     客户端 = 生命周期应用.state.redis.client
     assert await 客户端.ping() is True
+
+
+@pytest.mark.asyncio
+async def test_退出后资源状态为已释放且引用被清空(
+    initialized_database: dict[str, str],
+) -> None:
+    """规格 I1 / I8：退出 lifespan → 资源状态 ``RELEASED``，``app.state`` 引用被清空。
+
+    **I8（夹具自身不残留资源）的断言放在夹具里**（见
+    ``tests/integration/lifecycle/conftest.py`` 的 ``生命周期应用``）——
+    夹具退出后由夹具自己断言「资源已释放、引用已清空」。
+    之所以不能放在用例体里：夹具退出的时机在**用例体之后**，
+    用例体内断言不到「退出后」的状态；而依赖夹具的其它夹具**先于**它退出，
+    同样断言不到。
+
+    本用例覆盖的是**手工管理的** lifespan 的同一组不变量
+    （退出 → 状态已释放 → 引用已清空）。
+    """
+    应用 = create_app(_应用配置(initialized_database["url"]))
+
+    async with LifespanManager(应用):
+        数据库资源 = 应用.state.database
+        Redis资源 = 应用.state.redis
+        assert 数据库资源.state is ResourceState.ACTIVE
+        assert Redis资源.state is ResourceState.ACTIVE
+        assert 应用.state.database is not None
+        assert 应用.state.redis is not None
+
+    # 用 ``cast`` 读状态：直接读 ``资源.state`` 会让类型检查器把
+    # 「此前断言过 ``is ResourceState.ACTIVE``」的窄化结论带到后面 ——
+    # 退出后断言 ``is ResourceState.RELEASED`` 就会被误判为「恒不重叠」。
+    assert cast(ResourceState, 数据库资源.state) is ResourceState.RELEASED, (
+        "退出后资源状态必须是已释放"
+    )
+    assert cast(ResourceState, Redis资源.state) is ResourceState.RELEASED, (
+        "退出后资源状态必须是已释放"
+    )
+    assert 应用.state.database is None, "释放后 app.state 上的引用必须被清空"
+    assert 应用.state.redis is None, "释放后 app.state 上的引用必须被清空"
 
 
 @pytest.mark.asyncio

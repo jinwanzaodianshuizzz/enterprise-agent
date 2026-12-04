@@ -31,8 +31,10 @@ PostgreSQL 是「连接池 + 会话工厂」，Redis 是「客户端 + 池」—
 from __future__ import annotations
 
 import logging
+from abc import abstractmethod
+from collections.abc import Sequence
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypeVar, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -73,25 +75,63 @@ class ManagedResource(Protocol):
 
     **本协议由基础设施层定义** —— 资源实现方与定义方同层，
     实现方**显式继承**本协议（不再依赖结构化类型的鸭子契合）。
+
+    **四个成员一律 ``@abstractmethod``** —— 显式继承本协议的资源
+    **必须实现全部成员**，否则 mypy 与运行期都会拒绝实例化。
+    只写 ``...`` 的协议体对「显式继承」是**没有约束力**的：
+    漏实现的方法会静默继承成 ``None``（调用即 ``TypeError``），
+    漏实现的属性会静默返回 ``None`` —— 契约形同虚设。
     """
 
     @property
+    @abstractmethod
     def name(self) -> str:
         """资源的**稳定标识**（用于诊断与就绪报告，如 ``database``）。"""
         ...
 
     @property
+    @abstractmethod
     def state(self) -> ResourceState:
         """资源当前状态（内存态查询，不触发远端 IO）。"""
         ...
 
+    @abstractmethod
     async def start(self) -> None:
         """建立资源。"""
         ...
 
+    @abstractmethod
     async def stop(self) -> None:
         """释放资源。"""
         ...
+
+
+_ResourceT = TypeVar("_ResourceT", bound=ManagedResource)
+
+
+def find_resource(
+    resources: Sequence[ManagedResource],
+    resource_type: type[_ResourceT],
+) -> _ResourceT | None:
+    """按类型从资源集合中取出**第一个**匹配的资源。
+
+    **为什么住在生命周期模块**：它只依赖 :class:`ManagedResource` 协议，
+    与「角色 → 资源集合」无关 —— 放在构建模块里会让接入层为了一个
+    通用查找而依赖整个资源构建模块。
+
+    **找不到时返回 ``None`` 而不是抛错** —— 「集合里没有这种资源」
+    在不同调用点有不同的处置方式（接入层依赖注入要区分「已释放」与
+    「从未装配」，资源集合入口则直接视为装配异常），
+    抛错的策略留给调用方决定。
+
+    :param resources: 资源集合（通常来自资源构建入口）。
+    :param resource_type: 目标资源类型。
+    :return: 匹配的资源；没有则 ``None``。
+    """
+    for resource in resources:
+        if isinstance(resource, resource_type):
+            return resource
+    return None
 
 
 class ResourceManager:
@@ -148,7 +188,7 @@ class ResourceManager:
                 await resource.start()
             except Exception:
                 logger.exception(
-                    "资源启动失败，开始释放已建立资源: %s", type(resource).__name__
+                    "资源启动失败，开始释放已建立资源: %s", resource.name
                 )
                 await self.stop_all()
                 raise
@@ -166,7 +206,7 @@ class ResourceManager:
             try:
                 await resource.stop()
             except Exception:
-                logger.exception("资源释放失败（已忽略）: %s", type(resource).__name__)
+                logger.exception("资源释放失败（已忽略）: %s", resource.name)
 
 
-__all__ = ["ManagedResource", "ResourceManager"]
+__all__ = ["ManagedResource", "ResourceManager", "find_resource"]

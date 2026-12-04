@@ -35,7 +35,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
-from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceState
+from enterprise_agent.infrastructure.lifecycle import (
+    ManagedResource,
+    ResourceState,
+    find_resource,
+)
 from enterprise_agent.infrastructure.redis.client import Redis
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
@@ -88,9 +92,9 @@ def _resolve_resource(
 
     manager = getattr(request.app.state, "resources", None)
     if manager is not None:
-        for candidate in manager.resources:
-            if isinstance(candidate, resource_type):
-                return candidate
+        candidate = find_resource(manager.resources, resource_type)
+        if candidate is not None:
+            return candidate
 
     raise RuntimeError(f"应用未装配 {label} —— create_app() 装配流程异常")
 

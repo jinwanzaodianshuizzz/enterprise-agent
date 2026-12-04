@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
 from enterprise_agent.infrastructure.resource_sets import (
-    WORKER角色,
+    ProcessRole,
     build_resources,
     find_database_resource,
 )
@@ -58,7 +58,7 @@ class DatabaseSessionProvider:
         :param settings: 进程配置。
         """
         self._manager = ResourceManager()
-        self._resources: list[ManagedResource] = build_resources(WORKER角色, settings)
+        self._resources: list[ManagedResource] = build_resources(ProcessRole.WORKER, settings)
         for resource in self._resources:
             self._manager.add(resource)
         self._database = find_database_resource(self._resources)

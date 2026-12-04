@@ -111,10 +111,18 @@
 
 ```
 ManagedResource:
+    name -> str              # 稳定标识（诊断与就绪报告用，如 "database"）
     async start() -> None
     async stop()  -> None
     额外提供：状态查询（见 3.3）
 ```
+
+> **`name` 是实施阶段追加的契约成员**（见偏差表第 9 条）：就绪报告与诊断日志
+> 需要一个**稳定标识**来指称资源，而 `type(resource).__name__` 是**实现类名**
+> （会随重构变化、且不同实现的类名不统一）—— 不适合作为对外契约。
+> 该成员在协议上一律声明为 `@abstractmethod`，
+> **显式继承**本协议的资源必须实现全部成员，否则 mypy 与运行期都会拒绝实例化
+> （只写 `...` 的协议体对显式继承没有约束力）。
 
 **`start()` 语义**：
 
@@ -143,6 +151,8 @@ ManagedResource:
 
 - **`stop_all` 幂等**：第二次调用不重复释放（当前 `stop_all` 通过 `pop()` 已天然满足）。
 - **注册期校验**：`ResourceManager` 只接受满足 `ManagedResource` 协议的实例（`isinstance` + `runtime_checkable`），注册时即刻校验，**不等到启动时才炸**。
+
+> **校验口径（实施后澄清）**：`runtime_checkable` Protocol 的 `isinstance` **只校验成员是否存在**，不校验签名 —— 因此它拦得住「完全不是资源」的对象，拦不住「方法签名写歪」的类。契约的**完整性**由**显式继承 + `@abstractmethod`** 保证：实现方 `class X(ManagedResource)` 后，漏实现成员会被 mypy 拒绝，漏实现还会在实例化时被 `abstractmethod` 拒绝。`issubclass` 对 Protocol 会抛 `TypeError`（协议可被结构化实现），故采用**属性存在性**的运行期校验 + **显式继承**的静态保证，二者分工。
 
 ### 3.3 资源状态三态
 
@@ -298,6 +308,18 @@ ManagedResource:
 - **readiness 本阶段不加入外部资源连通性探测**。理由与 ADR-0024 D7 一致：探针每次都做一次 Redis/PG 往返，会把外部依赖的延迟引入**每一次**健康检查；而在 k8s 语境下，「依赖不可用」的正确表达是**请求返回 503**（由 `deps` 访问器翻译），不是「容器不健康」。
 - **readiness 改为反映「资源状态」而非「外部连通性」**：readiness 判定为「**配置可用，且已启用资源均处于 `ACTIVE` 状态**」。这一判定**不触发任何远端 IO**（资源状态是内存态查询），因此既回答了「进程现在能不能用」，又不会把外部延迟引入探针。
   - 例：Redis 资源在 lifespan 关闭阶段被释放后，若仍有请求进入，readiness 应报告不就绪 —— 这正是「`RELEASED` 状态要可见」的实用价值。
+  - **「`DISABLED` 一律不算不就绪」的前提必须写清楚**（否则 §5.2 的「PostgreSQL 必需」会被读成矛盾）：
+    `DISABLED` 被忽略，**只对「可选依赖」成立** —— 本阶段唯一可选依赖是 Redis
+    （基线 §13.4：Redis 不是事实来源，生产环境不强制配置）。
+    **必需依赖（PostgreSQL）处于 `DISABLED` 不是探针该管的事** ——
+    它由**配置期**保证：`Settings` 构造时即校验 `EA_DATABASE_URL`，
+    **生产环境缺该配置直接拒绝启动**（ADR-0022 D3），因此生产进程根本不会带着
+    「PostgreSQL 未启用」活到探针阶段；开发 / 测试环境未配置数据库属正常形态。
+    换言之：**必需性由启动期的配置校验兑现，可选性由探针的 `DISABLED` 豁免兑现**，
+    两者不重叠。探针**不承担**判定「这个依赖是不是必需的」的职责 ——
+    那需要一份「依赖必需性」清单，是配置模型的事，不在本阶段范围内。
+    **遗留**：一旦将来出现「生产可选但运行期必需」的依赖（例如某阶段强依赖 Redis），
+    需在本节显式登记其必需性，届时 readiness 需要一个新的状态语义。
 - 这一改动**不改变 readiness 的响应形状**（仍是现有的依赖检查列表结构），只改判定内容。
 
 ---
@@ -330,6 +352,10 @@ ManagedResource:
 
 - 资源处于 `DISABLED` → `DependencyUnavailableError` → **HTTP 503**（`DEPENDENCY_UNAVAILABLE` / `UPSTREAM_ERROR`）。语义是「服务正常，该依赖在此部署形态下不可用」。
 - 资源处于 `RELEASED` → 同样 503，但**理由文本不同**（区分「未配置」与「已释放」）—— 503 相同，诊断信息不同。
+- **资源「从未装配」→ HTTP 500**（`INTERNAL_ERROR`）。这是**实施阶段追加**的第三种分支（见偏差表第 10 条）：
+  `app.state` 上根本没有编排器登记，说明 `create_app()` 的装配流程没走到该步 ——
+  那是**代码缺陷**，不是部署形态，落 500 才对。
+  判据与 ADR-0024 D4 的既有口径一致：**「已释放」与「未配置」是 503，「从未装配」是 500**。
 - 错误信息**不含**堆栈、连接串、口令（`CLAUDE.md` §4 红线 14；ADR-0021 D2）。
 
 ### 6.4 测试实例与应用实例之间的隔离
@@ -426,6 +452,11 @@ ManagedResource:
 | I7 | liveness 不受影响 | 资源全部不可用时 liveness 仍返回存活 |
 | I8 | 测试夹具自身不残留资源 | 用例结束后资源状态为 `RELEASED` |
 
+> **矩阵外的补充用例**（修复轮次新增）：`tests/integration/lifecycle/test_failure_retention_hooks.py`
+> 是 **H2 修复本身的回归守卫** —— 它验证的是**测试基础设施**（失败留痕钩子是否真的写进两侧失败集合）
+> 的正确性，而非产品行为，因此**不新增**矩阵场景；`tests/unit/test_lifespan.py` 中
+> 「释放异常后再次释放」等补充用例则是矩阵内 U6 的**路径补全**，不是新场景。
+
 ### 8.3 测试纪律（对齐 `enterprise-backend-testing`）
 
 - **Mock 白名单**：LLM / Embedding、MCP、目标业务系统、外部 HTTP、时间。
@@ -434,6 +465,18 @@ ManagedResource:
   - 单元测试里使用的「可控替身资源」**不是**对被测对象的 mock，而是**注入的协作者** —— 被测对象（`ResourceManager`）的逻辑（顺序、失败处理）被完整执行。
 - **层级 / 类别标记**：层标记唯一（`unit` / `integration`），类别标记可叠加（`contract` / `security` / `slow` / `database`）。
 - **最小充分测试集**：本阶段只跑与改动直接相关的用例（`tests/unit/test_lifespan.py`、新增的生命周期单元测试、架构守卫测试、`tests/integration/api/`、`tests/integration/database/`、`tests/integration/redis/` 的相关子集）。**不跑全量回归**；报告里未实际执行的段落写「未跑」，不得写成「通过」。
+  - **补充说明（实施阶段回写）**：本阶段的**基线要求**是最小充分测试集；
+    实际执行中**额外**跑了 `uv run pytest tests/unit tests/integration -q`（修复轮次后 1927 passed, 7 skipped）。
+    这**不是**把「不跑全量回归」推翻，而是**在基线之上多做了一件已记录的事**——
+    理由：本阶段触及了**架构守卫**（规则五数据化、新增规则八），
+    守卫的判定范围覆盖**整个 `src/` + `apps/`**，单元测试集无法证明守卫改动没误伤其它模块，
+    因此在交付前跑了一次 `unit + integration` 全集作为**兜底验证**。
+    **代价**：该次运行约 **1 分钟**（真实 PostgreSQL / Redis 测试实例在场）——
+    代价可控，且这是本阶段的**最后一次**全量运行。
+    该次运行的结果已如实记入「实施结果（回写）」的测试表。
+    **纪律不变**：最小充分测试集**始终**是必跑项；全量回归是**可选的额外确认**，
+    不得反过来把「跑全量」当作「可以不跑最小集」的借口；
+    后续小改动默认**只跑**最小充分测试集。
 - **隔离**：Redis 逐用例 key 前缀 + `SCAN` 清理；PG 逐用例临时库 + 事务回滚；失败用例保留现场并输出脱敏清理命令。
 
 ### 8.4 先例
@@ -534,7 +577,12 @@ ManagedResource:
 ## 12. Further Notes
 
 - **本规格不新增 ADR**：所有决策都是 ADR-0020 / 0021 / 0022 / 0024 的具体化与补齐，符合「不新增大量 ADR、审计报告或决策文档」的约束。若实施中出现「基础设施层反向依赖」等结构性调整，再按编号约定单独记录。
-- **与既有 ADR 的一致性**：惰性连接原则沿用 ADR-0022 D3 / ADR-0024 D3；liveness 零依赖沿用 ADR-0021 D1 与 ADR-0024 D7；错误信封与 503 语义沿用 ADR-0021 D2；配置唯一入口沿用 ADR-0020 / Phase 0.5F-01。**与既有 ADR 无冲突**。
+- **与既有 ADR 的一致性**：惰性连接原则沿用 ADR-0022 D3 / ADR-0024 D3；liveness 零依赖沿用 ADR-0021 D1 与 ADR-0024 D7；错误信封与 503 语义沿用 ADR-0021 D2；配置唯一入口沿用 ADR-0020 / Phase 0.5F-01。
+  - **唯一需要修订的既有 ADR**：ADR-0022 D3 与 ADR-0024 D4 原写作「登记进 `application/api/lifespan.py` 的 `build_resources()`」——
+    资源集合构建入口随编排器一并**下沉**到 `infrastructure/resource_sets.py` 后该路径失效。
+    **两条 ADR 的决策内容本身不变**（登记 `ManagedResource`、惰性建连、生产缺配置拒绝启动），
+    已在 ADR-0022 D3 / ADR-0024 D4 内以「修订」字段就地标注（沿用 ADR-0024 的既有修订格式）。
+    除这两处**路径引用**外，与既有 ADR 无冲突。
 - **回写约定**：实施完成后，按既有阶段文档惯例在本文件末尾追加「实施结果（回写）」小节，记录实际落地的模块、实际执行的测试与其结果。
 - **下一阶段衔接**：Phase 0.6-01 落地后，Phase 2（Runtime 与异步执行）可以直接复用「角色 → 资源集合」机制新增 `agent_worker` 角色，只需新增一个构建函数，不需要改动编排器。
 
@@ -550,7 +598,7 @@ ManagedResource:
 | 层 | 产物 |
 |---|---|
 | 基础设施 · 生命周期 | `infrastructure/lifecycle.py`（`ManagedResource` 协议 + `ResourceState` 三态 + `ResourceManager` 编排器）—— **由应用层下沉**（原 `application/api/lifespan.py` 已删除，应用层只保留 FastAPI 装配职责） |
-| 基础设施 · 资源集合 | `infrastructure/resource_sets.py`（`build_resources(role, settings)` 唯一入口；`api` / `worker` 两个角色；`find_database_resource` / `find_redis_resource`） |
+| 基础设施 · 资源集合 | `infrastructure/resource_sets.py`（`build_resources(role, settings)` 唯一入口；`ProcessRole` 枚举定义 `api` / `worker` 两个角色；`find_resource` 通用查找 + `find_database_resource` / `find_redis_resource`） |
 | 基础设施 · 资源实现 | `database/resource.py`、`redis/resource.py` 改为**显式继承** `ManagedResource`；`start()` 幂等、`stop()` 幂等且先清引用、状态三态 |
 | 基础设施 · 未来契约 | `infrastructure/future_contracts.py`（`ResourceContract` 契约表：RabbitMQ / Milvus / MinIO 三类接入契约，**只定义不实现**） |
 | 接入层 · 应用工厂 | `application/api/app.py` 的 lifespan：按角色取资源 → `start_all()` **成功后才挂** `app.state` → 关闭时逆序 `stop` 并**清空** `app.state.database` / `app.state.redis`（**保留** `app.state.resources`） |
@@ -558,7 +606,7 @@ ManagedResource:
 | 接入层 · 健康探针 | `application/api/routers/health.py`：readiness 反映**资源状态**（内存态，**零远端 IO**）；只有**失败**的资源出现在 `checks` 里；liveness 不变 |
 | 组合层 | `apps/assembly.py` 的 `DatabaseSessionProvider` 改为只请求 **Worker 角色**资源（只含 PostgreSQL，**不顺带建 Redis**） |
 | 架构守卫 | `tests/unit/test_architecture_imports.py` 规则五**数据化**：SDK 归属表；预留条目**由未来资源契约派生**（单一来源）；新增规则八「连接池参数不得硬编码」 |
-| 测试资产 | `tests/unit/test_lifespan.py`（扩展）、`tests/unit/test_future_resource_contracts.py`（新增）、`tests/integration/api/test_resource_dependency.py`（新增）、`tests/integration/api/test_readiness_resource_state.py`（新增）、`tests/integration/lifecycle/`（新增包：真实 PG + 真实 Redis 生命周期与多实例隔离） |
+| 测试资产 | `tests/unit/test_lifespan.py`（扩展）、`tests/unit/test_future_resource_contracts.py`（新增）、`tests/integration/api/test_resource_dependency.py`（新增）、`tests/integration/api/test_readiness_resource_state.py`（新增）、`tests/integration/lifecycle/`（新增包：真实 PG + 真实 Redis 生命周期与多实例隔离）、`tests/integration/lifecycle/test_failure_retention_hooks.py`（失败留痕钩子的回归守卫） |
 
 **未落地**（按规格 §10 的范围约束刻意不做）：RabbitMQ / Milvus / MinIO 客户端、
 其 SDK 依赖、其配置项与 `.env.example` 条目、测试栈实例；Redis 业务语义
@@ -568,11 +616,13 @@ ManagedResource:
 
 | 命令 | 结果 |
 |---|---|
-| `uv run pytest tests/unit/test_lifespan.py tests/unit/test_architecture_imports.py tests/unit/test_future_resource_contracts.py -q --no-cov` | **118 passed** |
-| `uv run pytest tests/integration/api/test_resource_dependency.py tests/integration/api/test_readiness_resource_state.py tests/integration/lifecycle -q --no-cov` | **20 passed**（`tests/integration/lifecycle/` 对**真实** PostgreSQL 与**真实** Redis 测试实例） |
-| `uv run pytest tests/unit tests/integration -q --no-cov` | **1912 passed, 7 skipped**（7 项 skip 均为既有项：4 项 ORM CHECK 约束断言、3 项「未授权在非本机实例执行破坏性脚本」，与本阶段无关） |
+| `uv run pytest tests/unit/test_lifespan.py tests/unit/test_architecture_imports.py tests/unit/test_future_resource_contracts.py -q --no-cov` | **123 passed** |
+| `uv run pytest tests/integration/api/test_resource_dependency.py tests/integration/api/test_readiness_resource_state.py tests/integration/lifecycle -q --no-cov` | **30 passed**（`tests/integration/lifecycle/` 对**真实** PostgreSQL 与**真实** Redis 测试实例） |
+| `uv run pytest tests/unit -q --no-cov` | **785 passed, 4 skipped** |
+| `uv run pytest tests/integration -q --no-cov` | **1142 passed, 3 skipped** |
+| `uv run pytest tests/unit tests/integration -q --no-cov` | **1927 passed, 7 skipped**（7 项 skip 均为既有项：4 项 ORM CHECK 约束断言、3 项「未授权在非本机实例执行破坏性脚本」，与本阶段无关） |
 | `uv run ruff check .` | 通过 |
-| `uv run mypy` | 通过（148 个源文件无告警） |
+| `uv run mypy` | 通过（149 个源文件无告警） |
 
 **未跑**：`pytest tests/` 全目录（含 `tests/e2e/` 与 `tests/load/` —— 这两个目录
 当前**只有空 `__init__.py`，无对应用例**）；`pytest --cov` 全量覆盖率报告
@@ -590,6 +640,11 @@ ManagedResource:
 | 6 | §6.2 守卫边界：「新增基础设施时必须先在归属表中登记 —— 依赖未落地前该条目**留空**即可」 | 预留条目**由 `future_contracts.py` 派生**（`已落地=False`） | 「留空」与「派生」择一即可满足「必须先登记」；派生保证契约改了归属路径而守卫表**不会漂移**，并新增一条断言校验二者一一对应（SDK 名**与**归属路径都校验） |
 | 7 | §4.2「未来资源的接入契约」：写在规格表格里 | 固化为**代码里的契约表** `infrastructure/future_contracts.py` | 票 #70 的实施目标就是「从文档里的约定变成仓库里可执行的扩展点」—— 文档不被评审门禁拦住，代码可以 |
 | 8 | §5.2 角色表列出 `agent_worker` / `tool_worker` / `rag_worker` / `scheduler` / `maintenance_worker` | 只落地 `api` 与 `worker` **两个**角色 | 规格 §5.2 自身写明 Worker 角色「**待 Phase 2 决策**」—— Phase 2 只需新增构建函数，不改编排器。`worker` 角色是这些 Worker 的**共同最小集**（只含 PG） |
+| 9 | §3.1「协议形状（语义以散文约定，形状保持最小）」只列 `start()` / `stop()` / 状态查询 | **追加 `name` 属性**（稳定标识，如 `"database"`），并在协议上一律声明 `@abstractmethod` | 就绪报告与诊断日志需要一个**稳定标识**指称资源，而 `type(resource).__name__` 是**实现类名**（随重构变化、不同实现不统一），不适合作为对外契约。`@abstractmethod` 则让「显式继承本协议就必须实现全部成员」由编译器与运行期共同守护 —— 只写 `...` 的协议体对显式继承**没有约束力**（漏实现的方法会静默继承成 `None`，调用即 `TypeError`）。协议**语义**（start/stop/状态三态）未变 |
+| 10 | §6.3 访问器错误契约只列 `DISABLED` → 503、`RELEASED` → 503 | **追加第三分支：「从未装配」→ 500**（`INTERNAL_ERROR`） | `app.state` 上根本没有编排器登记 ⇒ `create_app()` 的装配流程没走到该步 —— 那是**代码缺陷**而非部署形态，落 500 才对。判据与 ADR-0024 D4 的既有口径一致（「已释放」与「未配置」是 503，「从未装配」是 500）。503 / 500 的既有分支未变 |
+| 11 | §5.2「引入「角色 → 资源集合」的映射」未规定表示形式 | 角色用 **`ProcessRole`（`StrEnum`）** 表示（`ProcessRole.API` / `ProcessRole.WORKER`），`build_resources()` 仍接受等值字符串 | 角色是**领域概念**而非任意文本 —— 裸字符串让「拼错角色名」与「角色不存在」在运行期难以区分，也让「哪些角色合法」这一事实散落到调用点。`StrEnum` 保证与字符串等价，既有按字符串调用**不受影响** |
+| 12 | §6.1「创建点唯一」只约束创建行为 | 资源**查找**逻辑也收敛到唯一实现：`lifecycle.find_resource(resources, 类型)`，`find_database_resource` / `find_redis_resource` 与接入层 `deps._resolve_resource` **共用**它 | 原先三处各写一遍 `isinstance` 扫描 —— 同一段逻辑在多处重复，改一处漏两处的典型温床。合并不改变任何对外行为。**通用查找放在生命周期模块**（它只依赖 `ManagedResource` 协议，与「角色 → 资源集合」无关）—— 放在资源构建模块会让接入层为了一个通用查找而依赖整个构建模块 |
+| 13 | §5.2「引入「角色 → 资源集合」的映射」未规定映射表的**公开程度**与命名 | 映射表命名为 `ROLE_RESOURCE_BUILDERS` 并**列入 `__all__`**（原为模块内中文名 `角色资源集合构建器`） | 映射表是**角色与资源集合之间的事实** —— 组合层与接入层需要能查「有哪些合法角色、每个角色带哪些资源」，公开化让这份事实只有一处可查；同时它是**注册表**，新增角色必须先在此登记，公开可检验。公开化不改变任何既有行为（此前无外部调用方） |
 
 ### 遗留 / 挂账
 
@@ -603,3 +658,47 @@ ManagedResource:
 - **`worker` 角色尚未有进程入口**：`apps/agent_worker/` 等属 Phase 2。
 - **`EA_ALLOW_REMOTE_HOSTS` 的 CIDR / 网段粒度**仍挂账（沿自 Phase 0.5F-01，
   与本阶段无关）。
+
+### 验收审查后的修复轮次（2026-12-04）
+
+模块级验收审查发现 **15 项**待处理问题（2 项硬伤 + 5 项覆盖缺口 +
+3 项偏差未登记 + 5 项健壮性/风格），已**逐项修复**。本轮**未新增功能**，
+只补覆盖、补登记、修健壮性 —— 修复本身也记在偏差表里（见上表第 9～13 条）。
+下表按**问题类别**归并成若干行，一行可能对应多项问题。
+
+| 类别 | 问题 | 修复 |
+|---|---|---|
+| 硬伤 | ADR-0022 D3 / ADR-0024 D4 指向已删除的 `application/api/lifespan.py`；规格 §12 的「与既有 ADR 无冲突」断言为假 | 两条 ADR 就地加「修订」字段；规格 §12 改为「除两处**路径引用**外无冲突」并说明修订内容；`CLAUDE.md` 的 Phase 0.5D-01 段落同步刷新 |
+| 硬伤 | 生命周期目录的失败钩子**只生效 Redis 一侧** → PG 临时库在失败时被静默删除 | 改为在生命周期 conftest **本地定义包装钩子**，显式写进两侧的失败集合；两侧 `pytest_sessionfinish` 加**幂等保护**；新增 `test_failure_retention_hooks.py` 作回归守卫 |
+| 覆盖 | U1/U2 未断言**全局调用顺序**（各自列表拼接 ≠ 全局顺序）；U5 未断言释放失败**日志**；U6 未覆盖重复释放（**正常**释放后再释放）；U8 未覆盖重复启动；U4 未覆盖「多成功 + 1 失败」 | 逐条补齐（`_假资源` 支持**共享流水**以断言全局顺序） |
+| 覆盖 | U6 还缺「**释放抛异常**后再释放」这条路径（`pop()` 先于 `await stop()` 的时序无人守护）；I8 缺「夹具 teardown 后资源状态为 `RELEASED`」的断言 | 补 `test_释放异常后再次释放仍是空操作`（单元）；I8 的断言放进 `生命周期应用` **夹具自身**的 teardown 段 —— pytest **先终结依赖者再终结被依赖者**，依赖它的其它夹具**观察不到**释放后的状态，只有夹具自己知道 |
+| 覆盖 | §6.3「从未装配 → 500」只断言 `code != "DEPENDENCY_UNAVAILABLE"`，未断言**具体**错误码 | 收紧为 `code == "INTERNAL_ERROR"` 且 `category == "INTERNAL_ERROR"` |
+| 偏差 | `name` 属性、「从未装配 → 500」分支未登记 | 补入偏差表第 9、10 条，并在 §3.1 / §6.3 正文同步说明；另补第 11～13 条（`ProcessRole` / 查找收敛 / 映射表公开化） |
+| 偏差 | 规格 §8.3「不跑全量回归」与回写记录的全量运行矛盾 | §8.3 补充说明：最小充分测试集**始终**必跑，全量是**可选的额外确认**（本次因架构守卫改动覆盖面广而额外跑了） |
+| 健壮性 | `ManagedResource` 协议的成员只是 `...` → 显式继承无约束力（漏实现会静默继承成 `None`） | 四个成员一律 `@abstractmethod` |
+| 健壮性 | 资源查找逻辑在 `deps` 与 `resource_sets` 各写一遍 | 收敛为唯一实现 `find_resource(resources, 类型)`，三处共用 |
+| 风格 | 生产代码用中文标识符；进程角色用裸字符串 | 标识符改英文；角色改 `ProcessRole`（`StrEnum`，与字符串等价，不破坏既有调用） |
+| 健壮性 | 就绪探针的「`DISABLED` 一律豁免」与 §5.2 的「PostgreSQL 必需」读起来矛盾 | §5.4 与 `health.py` 文档串明确：**豁免只对可选依赖成立**，必需依赖由**启动期配置校验**兑现（生产缺 `EA_DATABASE_URL` 直接拒绝启动） |
+
+### 双轴复审后的第二轮修复（2026-12-04）
+
+对本轮改动做**双轴复审**（Standards 轴 / Spec 轴各一个子代理）后，又发现并修复：
+
+| 类别 | 问题 | 修复 |
+|---|---|---|
+| **缺陷** | I8 的夹具断言是**死代码** —— 退出 lifespan 时应用的 `finally` 已把 `app.state` 上的引用置空，夹具再从 `app.state` 取只剩 `None`，「资源是否已释放」那条断言从未执行 | 在 `async with` **内部**先抓住资源引用，退出后再对**抓到的引用**断言 `RELEASED`；`app.state` 被清空的断言保持原样 |
+| 覆盖 | 失败留痕守卫是**手工驱动钩子函数体**（`next(gen)` / `gen.send(...)`），绕过了 pytest 的插件注册与派发 —— 挡不住「钩子因同名覆盖而**从未被 pytest 调用**」这类真正的 H2 回归形态 | 补一条**子进程真跑 pytest** 的守卫：临时工程里用 `pytest_plugins = ['tests.integration.lifecycle.conftest']` 注册插件 → 跑一个故意失败的用例 → 断言**数据库侧失败集合**确实收到了记录。已用「故意写坏钩子」验证过该守卫**会失败**（有鉴别力） |
+| 结构 | 通用查找 `find_resource` 放在**资源构建模块** —— 接入层为了一个通用查找而依赖整个构建模块（Feature Envy） | 下沉到 `lifecycle.py`（它只依赖 `ManagedResource` 协议，与「角色 → 资源集合」无关）；`deps.py` 改从生命周期模块 import |
+| 收敛 | `build_resources()` 的未知角色分支绕了一圈（`try` → `None` → `get` → `None`） | 直接在 `except` 里抛领域错误（并列出已知角色） |
+| 断言 | §6.3「从未装配 → 500」只断言 `code != "DEPENDENCY_UNAVAILABLE"` | 收紧为 `code == "INTERNAL_ERROR"` 且 `category == "INTERNAL_ERROR"` |
+| 文档 | 规格 §3.2 把 `isinstance` 校验说成「注册时即刻校验」，但 `runtime_checkable` Protocol 的 `isinstance` **只校验成员是否存在** | 补口径说明：`isinstance` 拦「完全不是资源」的对象，契约**完整性**由「显式继承 + `@abstractmethod`」保证（mypy + 运行期） |
+| 文档 | 「修复轮次」小节自称「8 项问题」，括号内各项合计 15；且「偏差」行只声明补第 9、10 条 | 改为 15 项、下表按类别归并；偏差补登记到第 13 条（`ROLE_RESOURCE_BUILDERS` 公开化） |
+| 分层 | `test_failure_retention_hooks.py` 标 `integration` 但不连 PG / Redis | **保留** `integration`：它要 import 两侧 conftest，而 `tests/integration/database/conftest.py` **顶层** `import psycopg`（属 **integration 依赖组**）—— 放进 `tests/unit/` 会让 CI ② 无依赖阶段**收集期就 ImportError**。已在文件头写明理由 |
+
+**本轮额外修复的两处实现细节**（审查时顺带发现）：
+
+- 编排器的失败日志原先用 `type(resource).__name__`（**实现类名**），
+  改为 `resource.name`（**稳定标识**）—— 与新增的 `name` 契约成员一致，
+  排障时能直接对上就绪报告里的资源名。
+- `build_resources()` 对未知角色的报错信息原为固定文案，改为列出**已知角色**
+  （`ProcessRole` 化之后才知道有哪些）。

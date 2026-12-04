@@ -31,8 +31,7 @@ from enterprise_agent.infrastructure.lifecycle import (
 )
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 from enterprise_agent.infrastructure.resource_sets import (
-    API角色,
-    WORKER角色,
+    ProcessRole,
     build_resources,
     find_redis_resource,
 )
@@ -48,14 +47,31 @@ class _假资源:
     **这是注入的协作者，不是对被测对象的 mock** ——
     被测对象（``ResourceManager``）的顺序、失败回滚、异常隔离逻辑
     被完整执行。
+
+    **记录调用顺序**：只记次数无法区分「按顺序释放」与「按任意顺序释放」——
+    顺序是编排器的核心契约，必须能被断言。
     """
 
-    def __init__(self, 名称: str, *, 启动失败: bool = False, 释放失败: bool = False) -> None:
+    def __init__(
+        self,
+        名称: str,
+        *,
+        启动失败: bool = False,
+        释放失败: bool = False,
+        流水: list[str] | None = None,
+    ) -> None:
         self.名称 = 名称
         self.启动失败 = 启动失败
         self.释放失败 = 释放失败
         self.启动次数 = 0
         self.释放次数 = 0
+        #: 调用顺序流水（``"启动:<名称>"`` / ``"释放:<名称>"``）。
+        #:
+        #: **多个假资源共用同一份流水** 才能断言**全局**顺序 ——
+        #: 各自持有一份的话，拼接两个列表得到的只是「各自内部的顺序」，
+        #: 无法区分「按登记顺序建立、逆序释放」与「任意顺序」。
+        #: 不传时各自独立（只需要看单资源行为的用例用得上）。
+        self.调用顺序: list[str] = [] if 流水 is None else 流水
         self._状态 = ResourceState.DISABLED
 
     @property
@@ -71,6 +87,7 @@ class _假资源:
     async def start(self) -> None:
         """模拟建立资源。"""
         self.启动次数 += 1
+        self.调用顺序.append(f"启动:{self.名称}")
         if self.启动失败:
             raise RuntimeError(f"{self.名称} 启动失败")
         self._状态 = ResourceState.ACTIVE
@@ -78,6 +95,7 @@ class _假资源:
     async def stop(self) -> None:
         """模拟释放资源。"""
         self.释放次数 += 1
+        self.调用顺序.append(f"释放:{self.名称}")
         self._状态 = ResourceState.RELEASED
         if self.释放失败:
             raise RuntimeError(f"{self.名称} 释放失败")
@@ -134,10 +152,15 @@ async def test_配置连接串后数据库资源随生命周期启用与释放()
 
 @pytest.mark.asyncio
 async def test_资源管理按建立顺序注册与释放() -> None:
-    """资源按登记顺序建立、按相反顺序释放。"""
+    """资源按登记顺序建立、按相反顺序释放。
+
+    **断言的是顺序，不只是次数** —— 只数次数的话，
+    「按顺序释放」与「按任意顺序释放」无法区分。
+    """
     管理器 = ResourceManager()
-    第一个 = _假资源("第一个")
-    第二个 = _假资源("第二个")
+    流水: list[str] = []
+    第一个 = _假资源("第一个", 流水=流水)
+    第二个 = _假资源("第二个", 流水=流水)
     管理器.add(第一个)
     管理器.add(第二个)
 
@@ -148,6 +171,12 @@ async def test_资源管理按建立顺序注册与释放() -> None:
     assert 第二个.启动次数 == 1
     assert 第一个.释放次数 == 1
     assert 第二个.释放次数 == 1
+    assert 流水 == [
+        "启动:第一个",
+        "启动:第二个",
+        "释放:第二个",
+        "释放:第一个",
+    ], "建立顺序必须等于登记顺序，释放顺序必须与之相反"
 
 
 @pytest.mark.asyncio
@@ -168,19 +197,107 @@ async def test_启动失败时已建立资源被释放() -> None:
 
 
 @pytest.mark.asyncio
-async def test_释放异常不影响其余资源() -> None:
-    """单个资源释放抛异常时，其余资源仍被释放，且异常不外泄。"""
+async def test_多个资源成功后失败则全部已成功资源都被释放() -> None:
+    """**多个**资源已成功、随后一个失败 → 全部已成功资源都被释放。
+
+    只覆盖「1 成功 + 1 失败」是不够的：第二个资源成功时，
+    逆序释放路径要连续弹栈两次 —— 只测一个成功资源无法暴露
+    「弹栈只弹一次」这类缺陷。
+    """
+    管理器 = ResourceManager()
+    第一个 = _假资源("第一个")
+    第二个 = _假资源("第二个")
+    失败资源 = _假资源("失败资源", 启动失败=True)
+    管理器.add(第一个)
+    管理器.add(第二个)
+    管理器.add(失败资源)
+
+    with pytest.raises(RuntimeError, match="失败资源 启动失败"):
+        await 管理器.start_all()
+
+    assert 第一个.释放次数 == 1, "第一个资源已成功建立，必须被释放"
+    assert 第二个.释放次数 == 1, "第二个资源已成功建立，必须被释放"
+    assert 失败资源.释放次数 == 0, "启动失败的资源本身没有被建立，无需释放"
+    assert 第一个.调用顺序 == ["启动:第一个", "释放:第一个"]
+    assert 第二个.调用顺序 == ["启动:第二个", "释放:第二个"]
+
+
+@pytest.mark.asyncio
+async def test_释放异常不影响其余资源(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """单个资源释放抛异常时，其余资源仍被释放，且异常不外泄。
+
+    **异常必须留下日志痕迹** —— 释放失败被吞掉是契约的一部分，
+    但「被吞掉且无迹可寻」等于把故障藏起来：排障时无从得知
+    哪个资源没能正常释放。
+    """
     管理器 = ResourceManager()
     正常资源 = _假资源("正常资源")
     异常资源 = _假资源("异常资源", 释放失败=True)
     管理器.add(异常资源)
     管理器.add(正常资源)
 
-    await 管理器.start_all()
-    await 管理器.stop_all()
+    with caplog.at_level(logging.ERROR):
+        await 管理器.start_all()
+        await 管理器.stop_all()
 
     assert 异常资源.释放次数 == 1
     assert 正常资源.释放次数 == 1
+
+    释放日志 = [
+        记录 for 记录 in caplog.records if "资源释放失败" in 记录.getMessage()
+    ]
+    assert 释放日志, "释放失败必须留下日志"
+    assert 释放日志[0].exc_info is not None, "日志必须带异常栈，否则无从定位原因"
+    assert "异常资源" in 释放日志[0].getMessage(), "日志必须指出是哪个资源释放失败"
+
+
+@pytest.mark.asyncio
+async def test_编排器重复释放是空操作() -> None:
+    """``stop_all()`` 第二次调用是**空操作** —— 不重复释放、不抛异常。
+
+    幂等在编排器这一层与在资源自身那一层**都要成立**：
+    资源自己的 ``stop()`` 幂等只保证「重复调用不炸」，
+    编排器不重复调用才是「资源不被释放两次」的保证
+    （释放两次意味着关闭的连接被再关一次、状态被二次改写）。
+    """
+    管理器 = ResourceManager()
+    资源 = _假资源("资源")
+    管理器.add(资源)
+
+    await 管理器.start_all()
+    await 管理器.stop_all()
+    await 管理器.stop_all()
+
+    assert 资源.释放次数 == 1, "重复释放不得重复调用资源的 stop()"
+    assert 资源.调用顺序 == ["启动:资源", "释放:资源"]
+    assert 管理器.started == (), "释放后已建立列表必须为空"
+
+
+@pytest.mark.asyncio
+async def test_释放异常后再次释放仍是空操作() -> None:
+    """**释放抛过异常**之后再次 ``stop_all()`` —— 仍是空操作、不抛异常。
+
+    规格 U6 的原文是「**释放异常后**再次释放」——
+    只覆盖「正常释放后再释放」少了一半：释放抛异常的那条路径
+    同样会把资源从已建立列表里摘除，第二次调用必须照样是空操作。
+    """
+    管理器 = ResourceManager()
+    异常资源 = _假资源("异常资源", 释放失败=True)
+    正常资源 = _假资源("正常资源")
+    管理器.add(异常资源)
+    管理器.add(正常资源)
+
+    await 管理器.start_all()
+    await 管理器.stop_all()  # 异常资源的 stop() 抛错，被编排器吞掉
+
+    # 第二次释放：不得抛异常，也不得重复调用 stop()。
+    await 管理器.stop_all()
+
+    assert 异常资源.释放次数 == 1, "释放失败后再次释放不得重复调用 stop()"
+    assert 正常资源.释放次数 == 1, "释放失败后再次释放不得重复调用 stop()"
+    assert 管理器.started == ()
 
 
 # --------------------------------------------------------------------------------------
@@ -244,7 +361,7 @@ def test_API角色资源集合登记顺序固定() -> None:
     资源集合 = 一组需要生命周期管理的外部资源，
     混入不持有外部连接的配置容器会稀释这一语义（规格 §2.5 P4）。
     """
-    资源集合 = build_resources(API角色, settings.build_app_settings())
+    资源集合 = build_resources(ProcessRole.API, settings.build_app_settings())
 
     assert [type(资源).__name__ for 资源 in 资源集合] == [
         "DatabaseResource",
@@ -254,7 +371,7 @@ def test_API角色资源集合登记顺序固定() -> None:
 
 def test_可从资源集合取出Redis资源() -> None:
     """``find_redis_resource`` 与 ``find_database_resource`` 同构。"""
-    资源集合 = build_resources(API角色, settings.build_app_settings())
+    资源集合 = build_resources(ProcessRole.API, settings.build_app_settings())
 
     assert isinstance(find_redis_resource(资源集合), RedisResource)
 
@@ -415,6 +532,32 @@ async def test_重复启动不产生第二个引擎() -> None:
 
 
 @pytest.mark.asyncio
+async def test_重复启动不产生第二个Redis客户端() -> None:
+    """重复 ``start()`` **不重建 Redis 客户端** —— 旧客户端与旧池被孤立。
+
+    **数据库侧的同类断言不能替代这一条** —— 两者是不同的资源实现
+    （不同的幂等判据、不同的释放路径）。池与客户端一旦被孤立，
+    既不会被 ``aclose()`` 也不会被 ``disconnect()``，连接就此泄漏。
+    """
+    资源 = RedisResource(
+        settings.build_app_settings(redis_url="redis://:绝密口令@127.0.0.1:16379/0")
+    )
+
+    await 资源.start()
+    原客户端 = 资源._client
+    原连接池 = 资源._pool
+    assert 原客户端 is not None
+    assert 原连接池 is not None
+
+    await 资源.start()
+
+    assert 资源._client is 原客户端, "二次 start() 重建了客户端 —— 旧客户端被孤立泄漏"
+    assert 资源._pool is 原连接池, "二次 start() 重建了连接池 —— 旧连接池被孤立泄漏"
+
+    await 资源.stop()
+
+
+@pytest.mark.asyncio
 async def test_状态查询不触发远端IO(monkeypatch: pytest.MonkeyPatch) -> None:
     """查询资源状态**不发起任何远端 IO**（规格 §3.3）。
 
@@ -552,7 +695,7 @@ def test_WORKER角色资源集合只含数据库() -> None:
     此前组合层的会话提供者复用了 API 的整串资源，
     于是 Worker 进程会顺带建立一个自己根本不用的 Redis 客户端（规格 §2.5 P2）。
     """
-    资源集合 = build_resources(WORKER角色, settings.build_app_settings())
+    资源集合 = build_resources(ProcessRole.WORKER, settings.build_app_settings())
 
     assert [type(资源).__name__ for 资源 in 资源集合] == ["DatabaseResource"]
     assert not any(isinstance(资源, RedisResource) for 资源 in 资源集合)
@@ -562,6 +705,29 @@ def test_未登记的角色被拒绝() -> None:
     """未登记的进程角色**直接拒绝** —— 不猜资源集合。"""
     with pytest.raises(ValueError, match="未登记的进程角色"):
         build_resources("不存在的角色", settings.build_app_settings())
+
+
+def test_进程角色是枚举且与字符串等价() -> None:
+    """角色是**枚举**而非裸字符串 —— 且与字符串取值等价。
+
+    **枚举**：角色是领域概念（决定一个进程持有哪些基础设施资源），
+    裸字符串会让「拼错角色名」与「角色不存在」难以区分。
+
+    **与字符串等价**：既有调用方按裸字符串传角色仍然可用 ——
+    枚举化不应成为破坏性变更。
+    """
+    assert ProcessRole.API.value == "api"
+    assert ProcessRole.WORKER.value == "worker"
+    # StrEnum 成员就是 str 的子类 —— 赋给 str 变量后与同值字符串相等。
+    api_别名: str = ProcessRole.API
+    assert api_别名 == "api"
+
+    枚举集合 = build_resources(ProcessRole.API, settings.build_app_settings())
+    字符串集合 = build_resources("api", settings.build_app_settings())
+
+    assert [type(资源).__name__ for 资源 in 枚举集合] == [
+        type(资源).__name__ for 资源 in 字符串集合
+    ]
 
 
 def test_进程配置的取用路径未变() -> None:

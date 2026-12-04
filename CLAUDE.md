@@ -371,9 +371,10 @@ enterprise-agent/
 **Phase 0.5D-01 已落地（Redis 客户端与基础访问能力）**：
 `infrastructure/redis/client.py`（URL 解析、连接池与客户端创建）、
 `infrastructure/redis/resource.py`（`RedisResource`，与 `DatabaseResource` 同构）、
-`application/api/lifespan.py`（`build_resources()` 登记 `RedisResource`、
-`find_redis_resource()`）、`application/api/deps.py`（`get_redis_resource` /
+`application/api/deps.py`（`get_redis_resource` /
 `get_redis_client`）、`app.state.redis`。
+**（Phase 0.6-01 起，`build_resources()` / `find_redis_resource()` 已随编排器
+下沉到 `infrastructure/resource_sets.py`，`application/api/lifespan.py` 已删除。）**
 配置项：`EA_REDIS_URL`（`SecretStr`，**留空 = 未启用**）+
 `EA_REDIS_MAX_CONNECTIONS` / `EA_REDIS_SOCKET_CONNECT_TIMEOUT` /
 `EA_REDIS_SOCKET_TIMEOUT` / `EA_REDIS_HEALTH_CHECK_INTERVAL`。
