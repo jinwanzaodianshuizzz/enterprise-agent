@@ -3,6 +3,9 @@
 - **状态**：Accepted
 - **日期**：2026-12-02
 - **来源**：Phase 0.4A 应用骨架现状分析（只读分析，结论见 [Phase 0.4A 阶段文档](../development/phase-0.4a-fastapi-application-skeleton.md)）
+- **修订**：D1（探针路径）由 [ADR-0021](0021-fastapi-skeleton-supplementary-decisions.md) D1 修订；
+  D2（错误信封 `details` 字段）由 ADR-0021 D2 扩展 —— **原文一律保留**，
+  就地追加修订指引（修订指引由 [ADR-0027](0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) D3 补记）
 - **裁决人**：项目负责人
 - **需要用户确认**：是 —— 已于 2026-12-02 逐条确认，全部采纳建议方案
 
@@ -44,6 +47,11 @@ Phase 1 需要以 FastAPI 作为外部接入层，但后端工程当前**没有�
 
 业务 API 统一挂 `/api/v1` 前缀；健康探针为 `/healthz`（存活）与 `/readyz`（就绪），**不放在版本前缀之下**。
 
+> **修订（2026-12-03 · ADR-0021 D1）**：探针的**规范路径**为
+> `/health/live`（存活）与 `/health/ready`（就绪）；`/healthz` 与 `/readyz`
+> 降为**弃用别名**（继续可用，不进 OpenAPI）。
+> **不变的部分**：探针**不在** `/api/v1` 版本前缀之下 —— 本条决策的核心意图继续有效。
+
 理由：版本前缀是业务契约的一部分，未来 Admin API、Python SDK 与外部业务系统接入并存，需要明确的版本边界；探针路径不应随业务版本变动而失效，否则编排系统的探针配置需要跟着业务版本改。
 
 **D2 —— HTTP 错误信封独立于 `ToolResult` / `ToolError`，但共享错误码枚举**
@@ -53,6 +61,10 @@ Phase 1 需要以 FastAPI 作为外部接入层，但后端工程当前**没有�
 ```json
 { "error": { "code": "...", "category": "...", "message": "...", "request_id": "..." } }
 ```
+
+> **修订（2026-12-03 · ADR-0021 D2）**：信封新增**可选** `details` 字段
+> （422 参数校验失败时返回字段级明细；生产环境对业务异常恒省略）。
+> 上述四个**必需**字段不变。
 
 两者**共用** `CLAUDE.md` §5.6 的统一错误分类枚举（`VALIDATION_ERROR` / `AUTHENTICATION_ERROR` / `PERMISSION_DENIED` / `APPROVAL_REQUIRED` / `RESOURCE_NOT_FOUND` / `RATE_LIMITED` / `TIMEOUT` / `UPSTREAM_ERROR` / `INTERNAL_ERROR`），**但不共用数据结构**。
 

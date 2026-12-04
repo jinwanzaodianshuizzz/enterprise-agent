@@ -86,17 +86,30 @@ enterprise-agent/
 
 ## 当前阶段
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| Phase 0.2A | 仓库整理与工程目录初始化 | **已完成** |
-| Phase 0.2B | 依赖清单、SQL 脚本、前端脚手架、测试基础设施 | **已完成** |
-| Phase 0.3 | 本地基础设施栈（Docker Compose：PostgreSQL / Redis / RabbitMQ / Milvus / MinIO） | **已完成** |
-| Phase 0.4A | FastAPI 应用骨架接入契约裁决（[ADR-0020](docs/adr/0020-fastapi-application-skeleton.md)） | **已完成** |
-| Phase 0.4B | FastAPI 应用骨架实施（应用工厂 / 配置 / 日志 / 错误信封 / 健康探针） | **已完成** |
-| Phase 0.5A | 公共基础能力现状分析与最小建设方案 | **已完成** |
-| Phase 0.5B | 数据库访问基础层（引擎 / 会话工厂 / 显式事务边界 / 连接池生命周期，[ADR-0022](docs/adr/0022-database-access-foundation.md)） | **已完成** |
-| Phase 1 | 工程基础与核心 Agent（含最小聊天前端） | 未开始 |
-| Phase 2 – 7 | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
+**基线 Phase 1 ~ 7** 是架构级里程碑（见正式架构基线第十九章）；
+实施过程派生的**子阶段**是各基线 Phase 的切片。
+完整的**基线 Phase ↔ 子阶段映射与进度台账**见
+[`docs/development/README.md`](docs/development/README.md)。
+
+| 基线 Phase | 子阶段 | 内容 | 状态 |
+|---|---|---|---|
+| 工程前置 | Phase 0.2A ~ 0.5B | 仓库整理 / 依赖 / 基础设施栈 / FastAPI 骨架 / 数据库访问层 | **已完成** |
+| 工程前置 | Phase 0.5C-01 | ORM 映射基线、业务层 Repository 与数据库测试守卫 | **已完成** |
+| 工程前置 | Phase 0.5D-01 | Redis 客户端与基础访问能力 | **已完成** |
+| 工程前置 | Phase 0.5E-01 | 统一请求上下文与中间件 | **已完成** |
+| 工程前置 | Phase 0.5F-01 | 统一配置管理与环境配置规范 | **已完成** |
+| 工程前置 | Phase 0.6-01 | 基础设施资源生命周期管理 | **已完成** |
+| 工程前置 | Phase 0.7-01 | 应用健康检查与基础设施就绪状态管理 | **已完成** |
+| **Phase 1** | **Phase 1.0** | Agent 核心执行运行时（LangGraph / Agent Engine / Agent State / 执行上下文 / `POST /api/v1/agent/execute`） | **已落地** |
+| **Phase 1** | Phase 1.1 | IAM 登录与令牌签发校验 | 未开始 |
+| **Phase 1** | Phase 1.2 | Session 最小持久化 | 未开始 |
+| **Phase 1** | Phase 1.3 | 最小聊天前端（6 项，同步请求-响应） | 未开始 |
+| Phase 2 – 7 | — | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
+
+> **基线 Phase 1 尚未完成**：4 个子阶段中仅 Phase 1.0 落地。
+> Phase 1.0 与基线 Phase 1 **不是同一件事**（见
+> [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) D1 / D2）。
+> 聊天前端的「SSE 流式接收」与「生成中断」两项后置 Phase 2。
 
 完整阶段划分与验收标准见正式架构基线第十九章。
 

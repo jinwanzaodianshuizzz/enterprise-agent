@@ -364,8 +364,15 @@ enterprise-agent/
 驱动直连 / 层级违规 / `create_all` / Alembic / 动态导入白名单）、
 `tests/unit/test_repository_contract.py`（**基于 `ast`** 的仓储契约守卫：
 无 `commit()`/`rollback()`、不吞异常、返回注解不得是 ORM 模型、不持有连接）。
-**未落地**：`app.*` 之外的 `approval.*` / `knowledge.*` 表映射、Worker 进程入口
-（`apps/agent_worker/` 等）、RabbitMQ / Milvus 客户端。
+**未落地**（DDL 41 张，**ORM 只映射 13 张**，未映射 28 张）：
+`approval.*` 4 张、`knowledge.*` 7 张、`app.*` 8 张（`model_provider` /
+`tool_definition` / `model_config` / `prompt_template` / `tool_revision` /
+`knowledge_base` / `knowledge_permission` / `tool_permission` —— `app.*` **并非全部落地**）、
+`iam.*` 5 张（`permission` / `role` / `role_permission` / `user_role` / `user_department`）、
+`runtime.*` 4 张（`agent_message` / `agent_task_context` / **`session_lock`** /
+`tool_execution` —— 其中 `session_lock` 是 Session 互斥的关键表，**Phase 2 前需补**）；
+另：Worker 进程入口（`apps/agent_worker/` 等，仅有 docstring）、
+RabbitMQ / Milvus 客户端。
 表结构变更的唯一路径仍是**版本化 SQL 脚本**（ADR-0006 / ADR-0023 D13）。
 
 **Phase 0.5D-01 已落地（Redis 客户端与基础访问能力）**：
@@ -424,7 +431,8 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 
 **Phase 0.5F-01 已落地（统一配置管理与环境配置规范）**：
 `infrastructure/config/settings.py`（`Settings` —— 进程级配置**唯一入口**，
-**27 个字段（Phase 0.7-01 增至 29 —— 新增两项健康检查配置）**，
+**本阶段落地 27 个字段**（Phase 0.7-01 增至 29 —— 新增两项健康检查配置；
+**Phase 1.0 再增至 39** —— 新增 10 项模型与 Agent 执行参数，**当前总数 39**），
 变量名 `EA_<字段名大写>`；**不读 `.env`**、**不按环境加载配置文件**；
 三段优先级：构造参数 > 环境变量 > 默认值，空串视为「未设置」）、
 `infrastructure/redaction.py`（**类型驱动**的脱敏契约：机密类型字段自动受保护，
@@ -438,10 +446,12 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 应用模块 —— 后者会在导入期再构造一份配置，导致「监听地址」与 `app.state.settings`
 不是同一份对象）、
 `application/api/app.py`（**lifespan 启动期**输出**脱敏配置摘要**
-`extra={"config": settings.redacted()}` —— 29 字段全量、机密项为 `***`；
+`extra={"config": settings.redacted()}` —— 39 字段全量、机密项为 `***`；
 容器部署与本地调试**两条路径共用**该 lifespan，每进程一次 —— 排障不必去猜环境变量）。
-**配置项清单**（29 项 —— Phase 0.7-01 新增 `EA_HEALTH_PROBE_TIMEOUT_SECONDS`
-与 `EA_HEALTH_PROBE_CACHE_TTL_SECONDS`）：`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
+**配置项清单**（**当前 39 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
+`EA_HEALTH_PROBE_TIMEOUT_SECONDS` 与 `EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，
+Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
+`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
 `EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
 `EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
 `EA_CORS_ALLOW_CREDENTIALS`、`EA_ENABLE_OPENAPI_DOCS`、`EA_REQUEST_ID_HEADER`、
@@ -450,7 +460,11 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 `EA_DATABASE_POOL_RECYCLE`、`EA_DATABASE_CONNECT_TIMEOUT`、`EA_REDIS_URL`、
 `EA_REDIS_MAX_CONNECTIONS`、`EA_REDIS_SOCKET_CONNECT_TIMEOUT`、
 `EA_REDIS_SOCKET_TIMEOUT`、`EA_REDIS_HEALTH_CHECK_INTERVAL`、
-`EA_HEALTH_PROBE_TIMEOUT_SECONDS`、`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`。
+`EA_HEALTH_PROBE_TIMEOUT_SECONDS`、`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`、
+`EA_MODEL_BASE_URL`、`EA_MODEL_NAME`、`EA_MODEL_API_KEY`、`EA_MODEL_TIMEOUT_SECONDS`、
+`EA_AGENT_MAX_ITERATIONS`、`EA_AGENT_EXECUTION_TIMEOUT_SECONDS`、
+`EA_AGENT_MAX_QUERY_LENGTH`、`EA_DEV_IDENTITY_TENANT_ID`、`EA_DEV_IDENTITY_USER_ID`、
+`EA_DEV_IDENTITY_ROLES`。
 **环境矩阵摘要**（三环境 = dev / testing / production）：
 `testing` **默认只允许连本机地址**（`127.0.0.1` / `localhost` / `::1`），
 非本机需在 `EA_ALLOW_REMOTE_HOSTS` 中**显式列出**（空 = 不放行任何主机）；
@@ -667,6 +681,21 @@ API 服务层换成 Agent Worker，`AgentEngine.execute()` 的签名、返回类
 阶段规格与票面见 `docs/development/phase-1.0-agent-runtime-core.md`
 与 `docs/development/phase-1.0-agent-runtime-core-tickets.md`；
 决策留痕见 `docs/adr/0026-agent-core-runtime-phase-1.0.md`。
+
+**ADR-0027 已落地（阶段编号映射与 Phase 1 验收裁剪 · 纯文档）**：
+确立「**基线 Phase 1 ~ 7 是架构级里程碑**、实施子阶段是其切片」的口径；
+**映射表与实施进度台账**落在 `docs/development/README.md`（唯一台账），
+基线 §十九 只留里程碑定义与指针，**不记录仓库进度**。
+**基线 Phase 1 拆为四个子阶段**：1.0（✅ 已落地）/ 1.1（IAM 登录与令牌）/
+1.2（Session 最小持久化）/ 1.3（最小聊天前端 6 项，走同步请求-响应）。
+**「SSE 流式接收」与「生成中断」后置 Phase 2** —— SSE Gateway / Event Manager
+与 Run 取消本就属 Runtime，Phase 1 客观上无可流之事件、无可取消之 Run；
+**不为这两项另造临时 SSE 实现**（ADR-0003 的决策本身保留，功能范围 8 → 6 项）。
+同时补齐三处**单向追溯缺口**：ADR-0020 的 D1 / D2 修订指针、ADR-0021 D7 挂账项
+Q1 / Q3 的关闭回指、ADR-0015 ↔ ADR-0022 关于 UUIDv7 / `uuid6` 的交叉引用。
+**不落地**：本轮**不引入任何运行时代码、配置项、表结构、依赖**；
+`CLAUDE.md` §7 膨胀、ADR 粒度漂移、缺 CI 三项**已识别但未裁决**，各自单独立项。
+（其中「缺 CI」已由随后的 ADR-0028 落地。）
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 

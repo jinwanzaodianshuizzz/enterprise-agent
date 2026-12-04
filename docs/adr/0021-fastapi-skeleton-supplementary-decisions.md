@@ -103,12 +103,17 @@ Phase 0.4A 阶段文档中「`uvicorn enterprise_agent.application.api.main:app`
 
 ### D7 —— 挂账项（不在本阶段裁决）
 
-以下两项与本阶段无关，**继续挂账**，由 Phase 1 接入 PostgreSQL 之前单独裁决：
+以下两项与本阶段无关，**在本阶段继续挂账**，由 Phase 1 接入 PostgreSQL 之前单独裁决。
 
-| # | 事项 | 裁决时点 |
-|---|---|---|
-| Q1 | PostgreSQL 驱动：`asyncpg` vs `psycopg[binary]` 3 async | Phase 1 接入 DB 前 |
-| Q3 | 目标 PostgreSQL 版本（PG 18 有原生 `uuid7()`，影响 `uuid6` 是否保留） | Phase 1 接入 DB 前 |
+> **修订（2026-12-04 · ADR-0027 D3）**：Q1 与 Q3 **均已关闭**，裁决方为
+> [ADR-0022](0022-database-access-foundation.md) D1 / D2 —— Q3（目标 PG 版本）由
+> ADR-0022 D1 裁决为 **PG 16**；Q1（驱动选型）由 ADR-0022 D2 裁决为
+> **`psycopg[binary]` 3 async**。原文保留以便追溯，下表「状态」列标注当前结果。
+
+| # | 事项 | 裁决时点 | 状态 |
+|---|---|---|---|
+| Q1 | PostgreSQL 驱动：`asyncpg` vs `psycopg[binary]` 3 async | Phase 1 接入 DB 前 | ✅ 已关闭 —— ADR-0022 D2：选 `psycopg[binary]` 3 async |
+| Q3 | 目标 PostgreSQL 版本（PG 18 有原生 `uuid7()`，影响 `uuid6` 是否保留） | Phase 1 接入 DB 前 | ✅ 已关闭 —— ADR-0022 D1：目标 **PG 16**，`uuid6` 依赖保留并收敛为 `new_uuid7()` |
 
 ## 影响
 
