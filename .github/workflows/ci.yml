@@ -237,16 +237,22 @@ jobs:
 
       - name: pytest -m e2e
         working-directory: backend
+        # ⚠ **必须显式声明 `shell: bash`** —— GitHub Actions 的默认 shell 是
+        # `bash -e {0}`（**强制带 errexit**），会让 pytest 的非零退出码
+        # 直接终止脚本，下面的 `|| rc=$?` 根本没机会执行。
+        # 这是本段在 main 分支首次运行时实际踩到的坑（CI 首次真实运行）。
+        shell: bash
         run: |
           set -uo pipefail
-          uv run pytest -m e2e --no-cov -q
-          状态=$?
-          if [ "$状态" -eq 5 ]; then
+          # 变量名用 ASCII —— 避免依赖 runner shell 的 locale 对非 ASCII 标识符的处理。
+          rc=0
+          uv run pytest -m e2e --no-cov -q || rc=$?
+          if [ "$rc" -eq 5 ]; then
             echo "::notice::e2e 段当前**零用例**（e2e 目录只有 __init__.py）—— 本段未执行任何用例。"
             echo "::notice::用例就位后本段自动生效，无需改 workflow。"
             exit 0
           fi
-          exit "$状态"
+          exit "$rc"
 
   # ---------------------------------------------------------------------------
   # ⑤ load —— nightly / 手动触发，**永不阻塞 PR**
@@ -278,12 +284,14 @@ jobs:
       # 压测属 Phase 7，此段现在跑的是空集合。
       - name: pytest -m load
         working-directory: backend
+        # 同 e2e 段：默认 shell 是 `bash -e`，会让非零退出码直接终止脚本。
+        shell: bash
         run: |
           set -uo pipefail
-          uv run pytest -m load --no-cov -q
-          状态=$?
-          if [ "$状态" -eq 5 ]; then
+          rc=0
+          uv run pytest -m load --no-cov -q || rc=$?
+          if [ "$rc" -eq 5 ]; then
             echo "::notice::load 段当前**零用例**（压测属 Phase 7）—— 本段未执行任何用例。"
             exit 0
           fi
-          exit "$状态"
+          exit "$rc"
