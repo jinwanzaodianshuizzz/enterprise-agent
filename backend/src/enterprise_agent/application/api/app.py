@@ -66,12 +66,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 这里只注入「阶段提供器 + 缓存 TTL」，**不注入任何具体探测**：
     # 探测实现依赖资源对象，而资源在 lifespan 里才建立。
     #
-    # **超时边界不在这里**（规格 §6.1 / §6.3，票面 T05 / T06 §5）：
+    # **超时边界分两层**（规格 §6.1 / §6.3，票面 T05 / T06 §5）：
     # 每个探测实现**自带**超时边界 —— 装配时把配置值注入探测实现，
-    # 由探测实现用 ``asyncio.timeout()`` 包裹整次探测。
+    # 由探测实现用 ``asyncio.timeout()`` 包裹整次探测；
+    # 判定内核另有**更宽**的兜底超时（由这里注入的探测超时推算）。
     health_service = HealthService(
         phase_provider=lambda: phase_tracker.phase,
         cache_ttl_seconds=resolved.health_probe_cache_ttl_seconds,
+        probe_timeout_seconds=resolved.health_probe_timeout_seconds,
     )
 
     @asynccontextmanager
@@ -113,8 +115,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 判定内核只对**已建立**的资源发起探测。
         #
         # **超时边界注入到探测实现**（规格 §6.1 / §6.3，票面 T05 / T06 §5）——
-        # 探测实现自己用 ``asyncio.timeout()`` 包裹整次探测，
-        # 判定内核不再套第二层超时。
+        # 探测实现自己用 ``asyncio.timeout()`` 包裹整次探测；
+        # 判定内核另有**更宽**的兜底超时（探测实现违反契约时兜住）。
         health_service.bind(
             probes=[
                 DatabaseProbe(

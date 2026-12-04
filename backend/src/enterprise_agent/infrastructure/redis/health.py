@@ -12,7 +12,7 @@
 因此探测失败**不阻断就绪**，结果落在响应的 ``optional`` 分区。
 
 **超时边界在探测实现内部**（规格 §6.1 / §6.3，票面 T06 §5）：
-由 :func:`~enterprise_agent.infrastructure.health.contracts.execute_probe`
+由 :func:`~enterprise_agent.infrastructure.health.execution.execute_probe`
 用 ``asyncio.timeout()`` 包裹**整次探测**。
 """
 
@@ -24,18 +24,19 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from enterprise_agent.infrastructure.health.contracts import (
     ProbeReason,
     ProbeResult,
-    ProbeStatus,
     classify_reason,
-    execute_probe,
 )
-from enterprise_agent.infrastructure.lifecycle import ResourceState
+from enterprise_agent.infrastructure.health.execution import (
+    execute_probe,
+    skipped_result_if_unavailable,
+)
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 
 def _classify_redis_error(error: BaseException) -> ProbeReason:
     """把 redis-py 的异常归一化为共享原因枚举。
 
-    **按异常类型判定，不靠消息文本**（票面 T06 §5）：
+    **主路径按异常类型判定**（异常链 + 错误码），**兜底层才看消息文本**：
 
     * ``AuthenticationError`` —— 口令错误 / 权限不足；
     * ``redis.exceptions.TimeoutError`` —— **不是**内置 ``TimeoutError``，
@@ -79,10 +80,12 @@ class RedisProbe:
         **未启用返回 ``skipped``** —— 未配置连接串是部署形态，不是故障。
         失败日志由**判定内核统一记录**（规格 §8.4）—— 本模块不重复记日志。
         """
-        if not self._resource.configured:
-            return ProbeResult(status=ProbeStatus.SKIPPED)
-        if self._resource.state is ResourceState.RELEASED:
-            return ProbeResult(status=ProbeStatus.SKIPPED)
+        skipped = skipped_result_if_unavailable(
+            configured=self._resource.configured,
+            state=self._resource.state,
+        )
+        if skipped is not None:
+            return skipped
 
         async def _run_ping() -> None:
             await self._resource.ping()

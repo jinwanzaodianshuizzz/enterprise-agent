@@ -25,10 +25,15 @@ from enterprise_agent.infrastructure.health.contracts import (
     ProbeResult,
     ProbeStatus,
     classify_reason,
-    execute_probe,
 )
+from enterprise_agent.infrastructure.health.execution import execute_probe
 from enterprise_agent.infrastructure.health.service import HealthService
 from enterprise_agent.infrastructure.lifecycle import ProcessPhase
+from enterprise_agent.shared.request_context import (
+    RequestContext,
+    bind_request_context,
+    reset_request_context,
+)
 
 from .._support.probes import 计数探测
 
@@ -42,8 +47,11 @@ class 替身探测(计数探测):
 
     **超时边界由替身自己带**（契约要求：``check()`` 必须自带超时，
     规格 §6.1 / §6.3，票面 T05 / T06 §5）—— 替身用**同一个公共入口**
-    :func:`~enterprise_agent.infrastructure.health.contracts.execute_probe`
+    :func:`~enterprise_agent.infrastructure.health.execution.execute_probe`
     包裹自己的协程，与真实探测实现的行为一致。
+
+    ``违反超时契约=True`` 时**故意不带**自己的超时边界 ——
+    用来验证判定内核的**兜底超时**能兜住这种实现。
     """
 
     def __init__(
@@ -54,11 +62,13 @@ class 替身探测(计数探测):
         结果: ProbeResult | None = None,
         异常: BaseException | None = None,
         永不完成: bool = False,
+        违反超时契约: bool = False,
         超时: float = 0.05,
     ) -> None:
         super().__init__(名字, 关键=关键, 结果=结果)
         self._异常 = 异常
         self._永不完成 = 永不完成
+        self._违反超时契约 = 违反超时契约
         self._超时 = 超时
         #: 开始执行时置位 —— 并发用例据此确认探测已在执行。
         self.已开始 = asyncio.Event()
@@ -76,6 +86,11 @@ class 替身探测(计数探测):
             # 判定内核必须兜底归一化，绝不外抛（规格 §13.6）。
             raise self._异常
         if self._永不完成:
+            if self._违反超时契约:
+                # **违反超时契约**：探测实现没有自带超时边界 ——
+                # 判定内核的兜底超时必须兜住它。
+                await asyncio.Event().wait()
+
             async def _永不完成() -> None:
                 await asyncio.Event().wait()
 
@@ -88,12 +103,14 @@ def _服务(
     *,
     阶段: ProcessPhase = ProcessPhase.SERVING,
     缓存时长: float = 5.0,
+    探测超时: float = 2.0,
     时钟=None,
 ) -> HealthService:
     """构造一个绑定了替身探测的健康服务。"""
     服务 = HealthService(
         phase_provider=lambda: 阶段,
         cache_ttl_seconds=缓存时长,
+        probe_timeout_seconds=探测超时,
         **({"clock": 时钟} if 时钟 is not None else {}),
     )
     服务.bind(探测列表, [])
@@ -234,6 +251,66 @@ async def test_失败日志只记一处且不含异常原文(caplog: pytest.LogC
     assert ProcessPhase.SERVING.value in 文本, "日志必须含阶段"
     assert "10.0.0.7" not in 文本, "日志不得含异常原文"
     assert "password" not in 文本, "日志不得含异常原文"
+
+
+@pytest.mark.asyncio
+async def test_失败日志含请求标识(caplog: pytest.LogCaptureFixture) -> None:
+    """失败日志**含 ``request_id``** —— 排障时要能把这条日志与请求对上。
+
+    ``request_id`` 由**判定内核显式写入日志**（规格 §8.4）——
+    不依赖日志过滤器（过滤器只挂在根 Handler 上，探针日志的采集方
+    未必经过它）。
+    """
+    探测 = 替身探测(
+        "database",
+        结果=ProbeResult(status=ProbeStatus.FAILED, reason=ProbeReason.CONNECTION_REFUSED),
+    )
+    上下文 = RequestContext(
+        request_id="req-探针-001",
+        method="GET",
+        path="/health/ready",
+    )
+    令牌 = bind_request_context(上下文)
+    try:
+        with caplog.at_level(logging.WARNING):
+            await _服务([探测]).evaluate()
+    finally:
+        reset_request_context(令牌)
+
+    失败日志 = [记录 for 记录 in caplog.records if 记录.levelno >= logging.WARNING]
+    assert len(失败日志) == 1
+    assert "req-探针-001" in 失败日志[0].getMessage(), "失败日志必须含 request_id"
+
+
+@pytest.mark.asyncio
+async def test_探测违反超时契约时内核兜底超时兜住() -> None:
+    """探测实现**违反契约**（没有自带超时）→ 内核兜底超时兜住。
+
+    **为什么必须有兜底**：探测实现不遵守契约时，就绪请求会**无限期挂住** ——
+    比返回 503 危险得多。兜底超时保证最坏情况是「超时失败」。
+    """
+    探测 = 替身探测("database", 永不完成=True, 违反超时契约=True)
+    # 探测超时 0.05 秒 → 内核兜底 0.1 秒（严格宽于探测超时）。
+    报告 = await _服务([探测], 探测超时=0.05).evaluate()
+
+    项 = _查项(报告, "checks", "database")
+    assert 项.status is ProbeStatus.FAILED
+    assert 项.reason is ProbeReason.TIMEOUT, "兜底超时必须归一化为 timeout"
+
+
+@pytest.mark.asyncio
+async def test_探测自带超时时由探测实现给出原因() -> None:
+    """探测实现**遵守契约**时，失败原因由**它自己**给出。
+
+    内核兜底**严格宽于**探测超时 —— 两层同值会互相掩盖，
+    失败原因可能从 ``timeout`` 退化成 ``unknown``。
+    """
+    探测 = 替身探测("database", 永不完成=True, 超时=0.05)
+    报告 = await _服务([探测], 探测超时=0.05).evaluate()
+
+    项 = _查项(报告, "checks", "database")
+    assert 项.status is ProbeStatus.FAILED
+    assert 项.reason is ProbeReason.TIMEOUT
 
 
 def test_异常归一化按异常链判定() -> None:

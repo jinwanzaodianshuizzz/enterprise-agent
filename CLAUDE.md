@@ -541,16 +541,23 @@ PostgreSQL **关键**（失败 → 503 摘流）、Redis **可选**（失败 →
 （`timeout` / `connection_refused` / `connection_reset` /
 `authentication_failed` / `dns_failure` / `not_ready` / `unknown`）——
 **异常原文既不进响应也不进日志**（只记依赖名 + 归一化原因 + 异常类型名）。
+**归一化主路径是异常链与错误码**（按异常**类型**判定），驱动丢失结构化
+信息时按**封闭签名表**兜底（只产出枚举值）。
+**执行入口与契约分开住**：`infrastructure/health/execution.py`
+（`execute_probe` = 超时 + 归一化的**唯一实现**，探测实现与测试替身共用；
+`skipped_result_if_unavailable` = 两个探测实现共用的前置判定）。
 **缓存与并发合并**（`HealthService`）：**成功与失败都按 TTL 缓存**
 （`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，默认 5.0 秒）、同一依赖的并发探测
 **合并为一次**（**在途任务表 + `asyncio.shield`** —— 与 TTL 缓存**解耦**，
 TTL=0 时合并依然成立）、**拉取式失效**（不引入后台
 定时任务）、**阶段门控**（非 `SERVING` 时不执行任何探测）。
-**超时边界只有一处**（`asyncio.timeout`，`EA_HEALTH_PROBE_TIMEOUT_SECONDS`，
-默认 2.0 秒）—— **落在探测实现内部**（`health/contracts.execute_probe()`
-是唯一实现，探测实现与测试替身共用同一入口）；判定内核**不再套第二层
-超时**，只保留**异常兜底归一化**。**失败日志只记一处**（判定内核），
-含依赖名 / 归一化原因 / 异常类型名 / 阶段，**不含异常原文**。
+**超时边界分两层**（`EA_HEALTH_PROBE_TIMEOUT_SECONDS`，默认 2.0 秒）：
+①**探测实现内部**的 `asyncio.timeout`（主，`health/execution.execute_probe()`
+是唯一实现）；②**判定内核的兜底超时** = 探测超时 × `KERNEL_FALLBACK_TIMEOUT_FACTOR`
+（2.0，**严格宽于**①）—— 只在探测实现**违反契约**时兜住，避免就绪请求挂死；
+两层同值会互相掩盖，故兜底必须更宽。判定内核另保留**异常兜底归一化**。
+**失败日志只记一处**（判定内核），含依赖名 / 归一化原因 / 异常类型名 /
+阶段 / `request_id`（**显式写入**，不只依赖日志过滤器），**不含异常原文**。
 **探测实现复用 Phase 0.6 的已有资源**（**不新建客户端 / 连接池**）：
 `infrastructure/database/health.py`（只读 `SELECT 1`，复用
 `DatabaseResource.engine`）、`infrastructure/redis/health.py`（复用
@@ -560,6 +567,8 @@ TTL=0 时合并依然成立）、**拉取式失效**（不引入后台
 Application 层**不写判定逻辑**，只做「服务结果 → HTTP JSON」的映射。
 **架构守卫新增规则九**：**生产代码标识符一律英文**（AST 判定，含
 模块级常量）—— `ruff` 的命名规则不覆盖模块级变量，只靠 ruff 守不住。
+规则的开关**无默认值**（`扫描目录(..., 检查标识符=...)` 必须显式传）——
+默认 `False` 会让真实源码树哨兵一旦忘传就**静默失效**。
 **错误契约**：探测内部异常**不冒泡**（归一化为 `ProbeResult`）；
 就绪探针**自身**故障 → **500 错误信封**（503 = 依赖不可用，
 500 = 应用缺陷，**不可混同**）。

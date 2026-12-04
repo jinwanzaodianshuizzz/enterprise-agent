@@ -21,6 +21,10 @@
 * **并发合并** —— 同一依赖的并发探测合并为一次实际执行；
 * **拉取式失效** —— 下一个请求触发重探测，**不引入后台定时任务**
   （不新增线程 / 定时器，无额外资源面）。
+
+**超时边界分两层**（规格 §6.1 / §6.3）：探测实现**自带**超时边界
+（与配置同值），判定内核另有**更宽的兜底超时** —— 详见
+:class:`HealthService` 的类说明。
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 
 from enterprise_agent.infrastructure.health.contracts import (
     DependencyProbe,
@@ -44,11 +49,36 @@ from enterprise_agent.infrastructure.lifecycle import (
     ProcessPhase,
     ResourceState,
 )
+from enterprise_agent.shared.request_context import current_request_id
 
 logger = logging.getLogger(__name__)
 
 #: 配置检查项的名称 —— 响应里恒存在（规格 §8.3）。
 CONFIGURATION_CHECK_NAME = "configuration"
+
+#: **判定内核兜底超时**相对探测超时的倍数。
+#:
+#: **必须严格大于 1**：内核兜底比探测实现自身的超时**更宽**，
+#: 这样探测实现正常遵守契约时，**它自己的**超时先触发 ——
+#: 归一化结果由探测实现给出（能区分 ``timeout`` 与其他原因）；
+#: 内核兜底只在探测实现**违反契约**（没有自带超时）时兜住，
+#: 不会与探测实现的超时**同值互相掩盖**。
+KERNEL_FALLBACK_TIMEOUT_FACTOR = 2.0
+
+
+class CheckKind(StrEnum):
+    """检查项的**种类**（规格 §8.2 / §8.3）。
+
+    **为什么是枚举而不是布尔标志**：「这一项是配置说明还是依赖探测结果」
+    是个**有名字的概念** —— 用 ``is_probe: bool`` 表达它，读代码的人
+    只能靠猜。枚举让「种类」成为**类型**，响应映射按种类分派，
+    拼装逻辑**按数据**而不是按名字硬编码。
+    """
+
+    #: 配置说明项 —— **不是**探测结果，没有探测耗时。
+    CONFIGURATION = "configuration"
+    #: 依赖探测项 —— 有 ``critical`` / ``latency_ms``，失败时附 ``reason``。
+    PROBE = "probe"
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +92,10 @@ class CheckItem:
     :param latency_ms: **本次探测的耗时**（毫秒）—— 由**探测实现自己测量**
         （它才知道超时边界在哪、超时发生在哪一步）；判定内核只在探测实现
         **违反契约抛异常**的兜底路径上补测耗时。``skipped`` 时为 ``0``。
-    :param is_probe: 是否来自**依赖探测**。
-
-        ``configuration`` 项**不是**探测结果 —— 它没有探测耗时，
-        响应里只含 ``name`` / ``status``（规格 §8.2 的示例形态）。
-        这个标志让响应映射**按数据拼装**，而不是按名字硬编码。
+    :param kind: 检查项的**种类** —— :attr:`CheckKind.CONFIGURATION` 的项
+        **不是**探测结果，响应里只含 ``name`` / ``status``
+        （规格 §8.2 的示例形态）；:attr:`CheckKind.PROBE` 的项附
+        ``critical`` / ``latency_ms``，失败时附 ``reason``。
     """
 
     name: str
@@ -74,7 +103,7 @@ class CheckItem:
     critical: bool
     reason: ProbeReason | None = None
     latency_ms: int = 0
-    is_probe: bool = True
+    kind: CheckKind = CheckKind.PROBE
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,17 +140,29 @@ class HealthService:
     ``bind`` 在 lifespan 中装配探测实现，``unbind`` 在释放之前调用。
     解绑同时**清空缓存** —— 否则进程重启后可能复用上一次运行的探测结果。
 
-    **超时边界只有一处**（规格 §6.1「有超时」）：由**探测实现内部**的
-    :func:`~enterprise_agent.infrastructure.health.contracts.execute_probe`
-    用 ``asyncio.timeout()`` 包裹**整次探测**（票面 T05 / T06 §5）。
-    判定内核**不再套第二层超时** —— 两层同值超时会互相掩盖，
-    且只有探测实现自己知道超时后该如何释放资源
-    （如 SQLAlchemy 的 ``async with engine.connect()`` 退出路径）。
-    判定内核保留的是**异常兜底**：探测实现违反契约抛出原始异常时，
-    一律归一化为失败原因，绝不外抛（规格 §13.6）。
+    **超时边界分两层**（规格 §6.1「有超时」，票面 T05 / T06 §5）：
+
+    1. **探测实现自己的超时边界**（第一层，主）——
+       由 :func:`~enterprise_agent.infrastructure.health.execution.execute_probe`
+       用 ``asyncio.timeout()`` 包裹**整次探测**。只有探测实现自己知道
+       超时后该如何释放资源（如 SQLAlchemy 的
+       ``async with engine.connect()`` 退出路径回滚并归还连接）。
+    2. **判定内核的兜底超时**（第二层，宽）——
+       本层再包一层 ``asyncio.timeout()``，其值是**探测超时的
+       :data:`KERNEL_FALLBACK_TIMEOUT_FACTOR` 倍**，因此**严格宽于**第一层。
+
+    **为什么两层**：探测实现**违反契约**（没有自带超时）时，
+    就绪请求会**无限期挂住** —— 探针把编排系统的就绪检查变成一个
+    永远不返回的请求，比返回 503 危险得多。兜底超时保证这种实现
+    最坏情况是「超时失败」，而不是「请求挂死」。
+
+    **为什么兜底必须更宽**：两层**同值**会互相掩盖 —— 探测实现与内核
+    同时到点，谁先取消对方是不确定的，失败原因可能从 ``timeout``
+    退化成 ``unknown``。兜底**严格宽于**探测超时，才能保证正常路径下
+    **探测实现的超时先触发**，由它给出准确的归一化原因。
 
     **失败日志只记一处**（规格 §8.4）：依赖名、归一化原因、异常类型名、
-    阶段 —— **不含异常原文**（原文含 host / user / 库名）。
+    阶段、``request_id`` —— **不含异常原文**（原文含 host / user / 库名）。
     """
 
     def __init__(
@@ -129,18 +170,27 @@ class HealthService:
         *,
         phase_provider: Callable[[], ProcessPhase],
         cache_ttl_seconds: float,
+        probe_timeout_seconds: float,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """构造健康服务。
 
         :param phase_provider: 提供当前进程阶段的回调。
         :param cache_ttl_seconds: 探测结果缓存 TTL（秒）；``0`` 表示不缓存。
+        :param probe_timeout_seconds: **探测实现自身**的超时边界（秒）——
+            与装配进各探测实现的配置值同源
+            （``EA_HEALTH_PROBE_TIMEOUT_SECONDS``）。判定内核据此推算
+            **更宽**的兜底超时（见 :data:`KERNEL_FALLBACK_TIMEOUT_FACTOR`）。
         :param clock: **缓存到期判定**用的单调时钟 —— 便于测试注入。
             探测耗时另有自己的测量（见 :meth:`_execute`）—— 两件事
             不共用一个时钟，否则测试注入假时钟会把耗时也算成假值。
         """
         self._phase_provider = phase_provider
         self._cache_ttl_seconds = cache_ttl_seconds
+        #: **兜底超时** —— 严格宽于探测实现自身的超时边界。
+        self._fallback_timeout_seconds = (
+            probe_timeout_seconds * KERNEL_FALLBACK_TIMEOUT_FACTOR
+        )
         self._clock = clock
         self._probes: tuple[DependencyProbe, ...] = ()
         self._resources: tuple[ManagedResource, ...] = ()
@@ -195,7 +245,7 @@ class HealthService:
                 name=CONFIGURATION_CHECK_NAME,
                 status=ProbeStatus.OK,
                 critical=True,
-                is_probe=False,
+                kind=CheckKind.CONFIGURATION,
             )
         ]
         optional: list[CheckItem] = []
@@ -256,14 +306,19 @@ class HealthService:
             )
         if item.status is ProbeStatus.FAILED:
             # **失败日志只记这一处**（规格 §8.4）：依赖名、归一化原因、
-            # 异常类型名、阶段。**不含异常原文** —— 原文带 host / user / 库名。
-            # ``request_id`` 由日志过滤器按当前请求上下文补写。
+            # 异常类型名、阶段、``request_id``。
+            # **不含异常原文** —— 原文带 host / user / 库名。
+            #
+            # ``request_id`` **显式写入**而不是依赖日志过滤器：过滤器只挂在
+            # 根 Handler 上（进程启动时配置），探针日志的 ``request_id``
+            # 必须是这条日志自己的字段，不能依赖「谁在采集这条日志」。
             logger.warning(
-                "依赖探测失败：依赖=%s 原因=%s 异常类型=%s 阶段=%s",
+                "依赖探测失败：依赖=%s 原因=%s 异常类型=%s 阶段=%s 请求=%s",
                 item.name,
                 item.reason.value if item.reason is not None else "未知",
                 result.error_type or "无",
                 phase.value,
+                current_request_id() or "无",
             )
         return item
 
@@ -329,19 +384,40 @@ class HealthService:
             del self._inflight[name]
 
     async def _execute(self, probe: DependencyProbe) -> ProbeResult:
-        """执行一次探测 —— **兜底归一化**在此。
+        """执行一次探测 —— **兜底超时与兜底归一化**都在此。
 
-        **超时边界不在本层**（规格 §6.3 / 票面 T05 / T06 §5）：
-        探测实现自己用 ``asyncio.timeout()`` 包裹整次探测 ——
-        只有探测实现自己知道超时后该如何释放资源。
+        **两层超时**（规格 §6.1 / §6.3）：
 
-        本层只保留**兜底**：探测实现**违反契约**抛出原始异常时，
-        一律归一化为失败原因，绝不外抛（规格 §13.6）。
-        正常路径下探测结果**原样透传**（含探测实现自测的耗时）。
+        * **探测实现自己的超时边界**（第一层，主）—— 在探测实现内部，
+          只有它知道超时后该如何释放资源；
+        * **本层的兜底超时**（第二层，宽）—— 值是探测超时的
+          :data:`KERNEL_FALLBACK_TIMEOUT_FACTOR` 倍，**严格宽于**第一层。
+          探测实现**违反契约**（没有自带超时）时，就绪请求最坏情况是
+          「超时失败」，而不是**无限期挂住**。
+
+        **为什么兜底必须更宽**：两层**同值**会互相掩盖 ——
+        探测实现与内核同时到点时失败原因可能从 ``timeout`` 退化成
+        ``unknown``。兜底**严格宽于**探测超时，正常路径下永远由探测实现
+        先触发，给出准确的归一化原因。
+
+        本层另外保留**兜底归一化**：探测实现抛出原始异常时一律归一化，
+        绝不外抛（规格 §13.6）。正常路径下探测结果**原样透传**
+        （含探测实现自测的耗时）。
         """
         started_at = time.monotonic()
         try:
-            return await probe.check()
+            async with asyncio.timeout(self._fallback_timeout_seconds):
+                return await probe.check()
+        except TimeoutError:
+            # **兜底超时触发** —— 探测实现没有自己的超时边界，
+            # 或它自己的边界比内核兜底还宽（违反配置契约）。
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            return ProbeResult(
+                status=ProbeStatus.FAILED,
+                reason=ProbeReason.TIMEOUT,
+                latency_ms=elapsed_ms,
+                error_type=TimeoutError.__name__,
+            )
         except Exception as error:  # 兜底归一化，不外抛
             reason = classify_reason(error)
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
@@ -355,7 +431,9 @@ class HealthService:
 
 __all__ = [
     "CONFIGURATION_CHECK_NAME",
+    "KERNEL_FALLBACK_TIMEOUT_FACTOR",
     "CheckItem",
+    "CheckKind",
     "HealthReport",
     "HealthService",
 ]

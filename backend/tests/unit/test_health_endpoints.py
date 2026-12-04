@@ -16,6 +16,13 @@ import pytest
 from asgi_lifespan import LifespanManager
 
 from enterprise_agent.application.api.app import create_app
+from enterprise_agent.infrastructure.health.contracts import ProbeStatus
+from enterprise_agent.infrastructure.health.service import (
+    CheckItem,
+    CheckKind,
+    HealthReport,
+)
+from enterprise_agent.infrastructure.lifecycle import ProcessPhase
 
 from .. import settings
 from .._support.asgi import asgi_client
@@ -71,6 +78,74 @@ async def test_运行时就绪探针返回就绪状态() -> None:
     assert 主体["phase"] == "SERVING"
     assert 主体["environment"] == "testing"
     assert 主体["checks"], "就绪探针必须报告检查项"
+
+
+@pytest.mark.asyncio
+async def test_关键依赖全部正常时就绪返回二百() -> None:
+    """关键依赖探测**全部正常** → 就绪 **200**（验收 A6）。
+
+    **用替身而不是真实依赖** —— 本文件是单元测试；真实依赖的连通性
+    由集成测试（``tests/integration/api/test_health_contract.py``）负责。
+    这里的断言是「判定内核给出 ready 时，HTTP 层确实映射成 200」。
+    """
+    app = create_app(settings.build_app_settings())
+
+    class 全绿服务:
+        """判定内核的替身 —— 关键依赖全部正常。"""
+
+        async def evaluate(self):  # type: ignore[no-untyped-def]
+            return HealthReport(
+                ready=True,
+                phase=ProcessPhase.SERVING,
+                checks=(
+                    CheckItem(
+                        name="configuration",
+                        status=ProbeStatus.OK,
+                        critical=True,
+                        kind=CheckKind.CONFIGURATION,
+                    ),
+                    CheckItem(
+                        name="database",
+                        status=ProbeStatus.OK,
+                        critical=True,
+                        latency_ms=3,
+                    ),
+                ),
+                optional=(),
+            )
+
+    async with LifespanManager(app):
+        app.state.health_service = 全绿服务()
+        async with asgi_client(app) as client:
+            响应 = await client.get("/health/ready")
+
+    assert 响应.status_code == 200
+    主体 = 响应.json()
+    assert 主体["status"] == "ready"
+    assert 主体["phase"] == "SERVING"
+    assert [项["name"] for 项 in 主体["checks"]] == ["configuration", "database"]
+
+
+@pytest.mark.asyncio
+async def test_排空阶段就绪不就绪且存活仍成功() -> None:
+    """进程处于 ``DRAINING``（正在优雅停机）→ 就绪 **503**、存活 **200**。
+
+    **HTTP 层的阶段可见性**（验收 A2 / A7）—— 排障时要能一眼区分
+    「刚起来还没连上库」「正在优雅停机」「资源已释放」三种 503。
+    """
+    app = create_app(settings.build_app_settings())
+
+    async with LifespanManager(app), asgi_client(app) as client:
+        # 手动推进到 ``DRAINING`` —— 模拟关闭期。
+        app.state.phase_tracker.advance(ProcessPhase.DRAINING)
+        存活 = await client.get("/health/live")
+        就绪 = await client.get("/health/ready")
+
+    assert 存活.status_code == 200, "排空期仍在正常响应 HTTP —— 存活恒 200"
+    assert 存活.json()["phase"] == "DRAINING"
+    assert 就绪.status_code == 503, "排空期不得接流量"
+    assert 就绪.json()["phase"] == "DRAINING"
+    assert 就绪.json()["status"] == "not_ready"
 
 
 @pytest.mark.asyncio

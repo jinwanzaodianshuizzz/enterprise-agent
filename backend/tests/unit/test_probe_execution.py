@@ -20,8 +20,8 @@ import pytest
 from enterprise_agent.infrastructure.health.contracts import (
     ProbeReason,
     ProbeStatus,
-    execute_probe,
 )
+from enterprise_agent.infrastructure.health.execution import execute_probe
 
 pytestmark = [pytest.mark.unit, pytest.mark.contract]
 

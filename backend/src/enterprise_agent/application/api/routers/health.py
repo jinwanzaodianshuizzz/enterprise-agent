@@ -35,7 +35,7 @@ from enterprise_agent.application.api.deps import (
     get_settings,
 )
 from enterprise_agent.infrastructure.health.contracts import ProbeStatus
-from enterprise_agent.infrastructure.health.service import CheckItem
+from enterprise_agent.infrastructure.health.service import CheckItem, CheckKind
 
 router = APIRouter(tags=["health"])
 
@@ -60,7 +60,7 @@ def _item_to_dict(item: CheckItem) -> dict[str, Any]:
     **失败原因只取归一化枚举** —— 异常原文绝不进响应。
     """
     payload: dict[str, Any] = {"name": item.name, "status": item.status.value}
-    if not item.is_probe:
+    if item.kind is CheckKind.CONFIGURATION:
         return payload
     payload["critical"] = item.critical
     payload["latency_ms"] = item.latency_ms

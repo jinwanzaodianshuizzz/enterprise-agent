@@ -13,18 +13,25 @@ from enterprise_agent.infrastructure.health.contracts import (
     ProbeResult,
     ProbeStatus,
     classify_reason,
+)
+from enterprise_agent.infrastructure.health.execution import (
     execute_probe,
+    skipped_result_if_unavailable,
 )
 from enterprise_agent.infrastructure.health.service import (
     CONFIGURATION_CHECK_NAME,
+    KERNEL_FALLBACK_TIMEOUT_FACTOR,
     CheckItem,
+    CheckKind,
     HealthReport,
     HealthService,
 )
 
 __all__ = [
     "CONFIGURATION_CHECK_NAME",
+    "KERNEL_FALLBACK_TIMEOUT_FACTOR",
     "CheckItem",
+    "CheckKind",
     "DependencyProbe",
     "HealthReport",
     "HealthService",
@@ -33,4 +40,5 @@ __all__ = [
     "ProbeStatus",
     "classify_reason",
     "execute_probe",
+    "skipped_result_if_unavailable",
 ]

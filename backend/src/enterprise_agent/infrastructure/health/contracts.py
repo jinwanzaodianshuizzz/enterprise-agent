@@ -19,16 +19,18 @@
 异常消息普遍带 host、user、库名，甚至连接串片段。健康检查是**高频**
 且**响应体常被日志与前端消费**的路径 —— 在这里保留异常原文，
 等于开了一条稳定的凭据泄露通道。归一化原因已经足够定位问题类型。
+
+**本模块只放「契约」**：协议、枚举、结果数据类与**归一化规则**。
+真正**执行**一次探测的入口（超时包裹 + 归一化）住在
+:mod:`enterprise_agent.infrastructure.health.execution` ——
+契约与执行是两种变化原因，分开住免得一个文件为两种理由被改。
 """
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import socket
-import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
@@ -107,9 +109,14 @@ class DependencyProbe(Protocol):
       :class:`ProbeResult`（规格 §6.1「异常归一化」）。
       判定内核另有兜底，但实现方自己归一化才是本分；
     * ``check()`` **必须自带超时边界**（规格 §6.1 / §6.3，票面 T05 / T06 §5）
-      —— 用 :func:`execute_probe` 包裹**整次探测**即可。
-      **判定内核不再套第二层超时** —— 两层超时会互相掩盖，
-      且只有探测实现自己知道超时后该如何释放资源
+      —— 用
+      :func:`~enterprise_agent.infrastructure.health.execution.execute_probe`
+      包裹**整次探测**即可。
+      判定内核**另有更宽的兜底超时**（严格宽于探测超时）——
+      只在探测实现**违反契约**（没有自带超时）时兜住，
+      不与探测实现的超时同值互相掩盖。
+      **超时的收尾由探测实现自己负责** ——
+      只有它知道超时后该如何释放资源
       （如 SQLAlchemy 的 ``async with engine.connect()`` 退出路径）；
     * ``check()`` 必须**只读**、**轻量**、**不新建客户端**。
     """
@@ -225,52 +232,10 @@ def _normalize_by_signature(error: BaseException) -> ProbeReason:
     return ProbeReason.UNKNOWN
 
 
-async def execute_probe(
-    timeout_seconds: float,
-    operation: Callable[[], Awaitable[None]],
-    *,
-    classifier: Callable[[BaseException], ProbeReason] = classify_reason,
-) -> ProbeResult:
-    """在**超时边界内**执行一次探测动作，并归一化其结果。
-
-    **超时边界在探测实现内部**（规格 §6.1 / §6.3，票面 T05 / T06 §5）：
-    ``asyncio.timeout()`` 包裹**整次探测** —— 探测实现因此能保证
-    「连接借出 → 超时取消 → 退出路径回滚并归还连接」的语义完整
-    （规格 §6.3 的 PostgreSQL 连接语义）。
-
-    :param timeout_seconds: 超时边界（秒）。
-    :param operation: 被执行的探测动作（无返回值 —— 失败以异常表达）。
-    :param classifier: 异常 → 原因的分类器；默认按通用规则归一化，
-        组件特有语义（Redis 认证失败等）由实现方传入自己的分类器。
-    :return: 归一化结果 —— 异常与超时都**不外抛**。
-    """
-    started_at = time.monotonic()
-    try:
-        async with asyncio.timeout(timeout_seconds):
-            await operation()
-    except TimeoutError:
-        result = ProbeResult(
-            status=ProbeStatus.FAILED,
-            reason=ProbeReason.TIMEOUT,
-            error_type=TimeoutError.__name__,
-        )
-    except Exception as error:  # 异常归一化，不外抛
-        result = ProbeResult(
-            status=ProbeStatus.FAILED,
-            reason=classifier(error),
-            error_type=type(error).__name__,
-        )
-    else:
-        result = ProbeResult(status=ProbeStatus.OK)
-    elapsed_ms = int((time.monotonic() - started_at) * 1000)
-    return replace(result, latency_ms=elapsed_ms)
-
-
 __all__ = [
     "DependencyProbe",
     "ProbeReason",
     "ProbeResult",
     "ProbeStatus",
     "classify_reason",
-    "execute_probe",
 ]

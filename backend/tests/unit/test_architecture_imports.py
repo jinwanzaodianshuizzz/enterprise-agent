@@ -929,14 +929,17 @@ def 扫描目录(
     根: Path,
     白名单: Mapping[str, frozenset[str]],
     *,
-    检查标识符: bool = False,
+    检查标识符: bool,
 ) -> list[违规记录]:
     """扫描目录下的全部 ``.py`` 文件，返回全部违规。
 
     :param 检查标识符: 是否启用**规则九**（生产标识符必须英文）。
         规则九只对**生产代码**成立 —— 测试代码按 ``pyproject.toml``
-        的 ``per-file-ignores`` 统一使用中文标识符，因此默认关闭，
-        由真实源码树哨兵显式开启。
+        的 ``per-file-ignores`` 统一使用中文标识符。
+
+        **这个参数没有默认值 —— 必须显式声明**。给了默认值 ``False``，
+        真实源码树哨兵一旦忘记传 ``True``，规则九就**静默失效**，
+        而哨兵依然绿灯 —— 守卫失去作用却不留痕迹。
     """
     违规: list[违规记录] = []
     for 路径 in sorted(根.rglob("*.py")):
@@ -1469,7 +1472,7 @@ def test_扫描目录能检出注入的违规(tmp_path: Path) -> None:
         "import psycopg\n\nBase.metadata.create_all(engine)\n",
     )
 
-    违规 = 扫描目录(tmp_path, {})
+    违规 = 扫描目录(tmp_path, {}, 检查标识符=False)
 
     规则集 = {项.规则 for 项 in 违规}
     assert "业务包驱动直连" in 规则集
@@ -1628,7 +1631,7 @@ def test_规则六_扫描目录能检出注入的shared越层依赖(tmp_path: Pa
         "from enterprise_agent.application.api.deps import get_settings\n",
     )
 
-    违规 = 扫描目录(tmp_path, {})
+    违规 = 扫描目录(tmp_path, {}, 检查标识符=False)
 
     assert "shared 越层依赖" in {项.规则 for 项 in 违规}
 
@@ -2140,7 +2143,7 @@ def test_扫描目录能检出注入的归属与池参数违规(tmp_path: Path) 
         "create_async_engine(url, pool_size=5)\n",
     )
 
-    规则集 = {项.规则 for 项 in 扫描目录(tmp_path, {})}
+    规则集 = {项.规则 for 项 in 扫描目录(tmp_path, {}, 检查标识符=False)}
 
     assert "第三方 SDK 未登记" in 规则集
     assert "SDK 归属越界" in 规则集
