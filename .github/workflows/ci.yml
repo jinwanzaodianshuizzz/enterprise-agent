@@ -239,7 +239,7 @@ jobs:
         working-directory: backend
         # ⚠ **必须显式声明 `shell: bash`** —— GitHub Actions 的默认 shell 是
         # `bash -e {0}`（**强制带 errexit**），会让 pytest 的非零退出码
-        # 直接终止脚本，下面的 `|| 状态=$?` 根本没机会执行。
+        # 直接终止脚本，下面的 `|| rc=$?` 根本没机会执行。
         # 这是本段在 main 分支首次运行时实际踩到的坑（CI 首次真实运行）。
         shell: bash
         run: |
