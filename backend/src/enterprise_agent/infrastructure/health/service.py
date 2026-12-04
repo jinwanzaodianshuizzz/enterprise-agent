@@ -42,8 +42,8 @@ from enterprise_agent.infrastructure.health.contracts import (
     ProbeReason,
     ProbeResult,
     ProbeStatus,
-    classify_reason,
 )
+from enterprise_agent.infrastructure.health.execution import run_bounded
 from enterprise_agent.infrastructure.lifecycle import (
     ManagedResource,
     ProcessPhase,
@@ -309,16 +309,20 @@ class HealthService:
             # 异常类型名、阶段、``request_id``。
             # **不含异常原文** —— 原文带 host / user / 库名。
             #
-            # ``request_id`` **显式写入**而不是依赖日志过滤器：过滤器只挂在
-            # 根 Handler 上（进程启动时配置），探针日志的 ``request_id``
-            # 必须是这条日志自己的字段，不能依赖「谁在采集这条日志」。
+            # ``request_id`` **显式作为 ``extra`` 字段写入**（工程惯例 ——
+            # ``JsonFormatter`` 把 ``extra`` 字段输出为**顶层键**，
+            # 不塞进消息文本）。**不依赖日志过滤器补写**：过滤器挂在
+            # 根 Handler 上（进程启动时才配置），而这条日志的 ``request_id``
+            # 必须**自己带上** —— 不能指望「谁在采集这条日志」。
+            # 过滤器只在字段**缺失**时补写，显式值优先，两者不冲突。
+            request_id = current_request_id()
             logger.warning(
-                "依赖探测失败：依赖=%s 原因=%s 异常类型=%s 阶段=%s 请求=%s",
+                "依赖探测失败：依赖=%s 原因=%s 异常类型=%s 阶段=%s",
                 item.name,
                 item.reason.value if item.reason is not None else "未知",
                 result.error_type or "无",
                 phase.value,
-                current_request_id() or "无",
+                extra={"request_id": request_id} if request_id is not None else {},
             )
         return item
 
@@ -403,30 +407,12 @@ class HealthService:
         本层另外保留**兜底归一化**：探测实现抛出原始异常时一律归一化，
         绝不外抛（规格 §13.6）。正常路径下探测结果**原样透传**
         （含探测实现自测的耗时）。
+
+        **实现**：兜底超时与兜底归一化复用
+        :func:`~enterprise_agent.infrastructure.health.execution.run_bounded`
+        —— 与探测实现自己的超时边界**同一段代码**，两条路径行为不会漂移。
         """
-        started_at = time.monotonic()
-        try:
-            async with asyncio.timeout(self._fallback_timeout_seconds):
-                return await probe.check()
-        except TimeoutError:
-            # **兜底超时触发** —— 探测实现没有自己的超时边界，
-            # 或它自己的边界比内核兜底还宽（违反配置契约）。
-            elapsed_ms = int((time.monotonic() - started_at) * 1000)
-            return ProbeResult(
-                status=ProbeStatus.FAILED,
-                reason=ProbeReason.TIMEOUT,
-                latency_ms=elapsed_ms,
-                error_type=TimeoutError.__name__,
-            )
-        except Exception as error:  # 兜底归一化，不外抛
-            reason = classify_reason(error)
-            elapsed_ms = int((time.monotonic() - started_at) * 1000)
-            return ProbeResult(
-                status=ProbeStatus.FAILED,
-                reason=reason,
-                latency_ms=elapsed_ms,
-                error_type=type(error).__name__,
-            )
+        return await run_bounded(self._fallback_timeout_seconds, probe.check)
 
 
 __all__ = [

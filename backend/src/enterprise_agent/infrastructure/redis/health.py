@@ -24,11 +24,12 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from enterprise_agent.infrastructure.health.contracts import (
     ProbeReason,
     ProbeResult,
+    ProbeStatus,
     classify_reason,
 )
 from enterprise_agent.infrastructure.health.execution import (
     execute_probe,
-    skipped_result_if_unavailable,
+    is_probe_skipped,
 )
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
@@ -80,12 +81,11 @@ class RedisProbe:
         **未启用返回 ``skipped``** —— 未配置连接串是部署形态，不是故障。
         失败日志由**判定内核统一记录**（规格 §8.4）—— 本模块不重复记日志。
         """
-        skipped = skipped_result_if_unavailable(
+        if is_probe_skipped(
             configured=self._resource.configured,
             state=self._resource.state,
-        )
-        if skipped is not None:
-            return skipped
+        ):
+            return ProbeResult(status=ProbeStatus.SKIPPED)
 
         async def _run_ping() -> None:
             await self._resource.ping()

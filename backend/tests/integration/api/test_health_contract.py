@@ -6,6 +6,7 @@
 
 * 关键依赖**真实不可达** → 503 且判定项 ``failed`` + 带归一化原因；
 * 可选依赖**真实不可达** → 200，失败项落在 ``optional``；
+* 关键依赖**真实可达** → **200**、``status == "ready"``（验收 A6）；
 * liveness **不触发任何探测**（零外部 IO）；
 * 并发打 ``/health/ready`` → 实际探测**执行 1 次**（并发合并）；
 * 响应全文**不含敏感特征串**。
@@ -18,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from asgi_lifespan import LifespanManager
@@ -35,6 +37,41 @@ pytestmark = [pytest.mark.integration, pytest.mark.contract]
 
 #: 指向**关闭端口**的 Redis 连接串 —— 可选依赖真实不可达。
 不可达Redis连接串 = "redis://:某口令@127.0.0.1:1/0"
+
+
+def _可达数据库连接串(库名: str) -> str:
+    """把管理库的 URL 换成目标库名 —— **URL 形态**。
+
+    ``initialized_database`` 给的是 psycopg 的 conninfo（``key=value`` 串），
+    而 ``Settings`` 校验的是 **URL 形态**的连接串（方言 / scheme / host /
+    port / db 五项）—— 这里按 URL 重新拼一份。
+    """
+    部分 = urlsplit(settings.ADMIN_DATABASE_URL)
+    return urlunsplit(部分._replace(path=f"/{库名}"))
+
+
+@pytest.mark.asyncio
+async def test_关键依赖全部正常时就绪返回二百(initialized_database: dict[str, str]) -> None:
+    """关键依赖**真实可达** → **200**、``status == "ready"``（验收 A6）。
+
+    **打的是真实库** —— 不是替身：替身只证明「HTTP 映射正确」，
+    证明不了「真实依赖正常时就绪」。
+    """
+    app = create_app(
+        settings.build_app_settings(
+            database_url=_可达数据库连接串(initialized_database["name"])
+        )
+    )
+
+    async with LifespanManager(app), asgi_client(app) as 客户端:
+        响应 = await 客户端.get("/health/ready")
+
+    assert 响应.status_code == 200
+    载荷 = 响应.json()
+    assert 载荷["status"] == "ready"
+    检查 = {项["name"]: 项 for 项 in 载荷["checks"]}
+    assert 检查["database"]["status"] == "ok"
+    assert 检查["database"]["critical"] is True
 
 
 @pytest.mark.asyncio

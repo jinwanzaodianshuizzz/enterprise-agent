@@ -33,11 +33,12 @@ from enterprise_agent.infrastructure.database.resource import DatabaseResource
 from enterprise_agent.infrastructure.health.contracts import (
     ProbeReason,
     ProbeResult,
+    ProbeStatus,
     classify_reason,
 )
 from enterprise_agent.infrastructure.health.execution import (
     execute_probe,
-    skipped_result_if_unavailable,
+    is_probe_skipped,
 )
 
 
@@ -94,12 +95,11 @@ class DatabaseProbe:
         **异常与超时一律归一化**，不向调用方抛原始异常（规格 §6.1）。
         失败日志由**判定内核统一记录**（规格 §8.4）—— 本模块不重复记日志。
         """
-        skipped = skipped_result_if_unavailable(
+        if is_probe_skipped(
             configured=self._resource.configured,
             state=self._resource.state,
-        )
-        if skipped is not None:
-            return skipped
+        ):
+            return ProbeResult(status=ProbeStatus.SKIPPED)
 
         async def _run_readonly_probe() -> None:
             async with self._resource.engine.connect() as connection:

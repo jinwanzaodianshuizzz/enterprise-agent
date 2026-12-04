@@ -651,6 +651,7 @@ services:
 | 进入 lifespan 后 `/health/live` 200 且 `phase == SERVING` | 端到端阶段 |
 | 未进入 lifespan 的应用 → `/health/ready` **503**、`phase == INITIALIZING` | **修正 P2** |
 | lifespan 退出后 → `/health/ready` 503、`phase == STOPPED` | 关闭态 |
+| 关键依赖真实**可达** → **200**、`status == "ready"`，`checks` 中该项 `ok` | 真实正常路径（验收 A6） |
 | 关键依赖真实不可达 → 503 且 `checks` 中该项 `failed` + 有 `reason` | 真实故障路径 |
 | 可选依赖真实不可达 → **200**，`optional` 中该项 `failed` | 真实降级路径 |
 | 别名 `/healthz` `/readyz` 与规范路径语义一致 | 兼容性 |
@@ -906,7 +907,7 @@ services:
 
 | 类别 | 落地内容 |
 |---|---|
-| 新增（Infrastructure） | `infrastructure/health/contracts.py`（`DependencyProbe` 协议 / `ProbeResult` / `ProbeStatus` / `ProbeReason` 七值枚举 / `classify_reason` 归一化）、`infrastructure/health/execution.py`（`execute_probe` 超时 + 归一化入口、`skipped_result_if_unavailable` 前置判定）、`infrastructure/health/service.py`（`HealthService`：TTL 缓存 + 并发合并 + 判定与分区 + 两层超时）、`infrastructure/health/__init__.py` |
+| 新增（Infrastructure） | `infrastructure/health/contracts.py`（`DependencyProbe` 协议 / `ProbeResult` / `ProbeStatus` / `ProbeReason` 七值枚举 / `classify_reason` 归一化）、`infrastructure/health/execution.py`（`run_bounded` 超时 + 归一化唯一实现、`execute_probe` 薄封装、`is_probe_skipped` 前置判定谓词）、`infrastructure/health/service.py`（`HealthService`：TTL 缓存 + 并发合并 + 判定与分区 + 两层超时）、`infrastructure/health/__init__.py` |
 | 新增（探测实现） | `infrastructure/database/health.py`（`DatabaseProbe`，只读 `SELECT 1`，复用 `DatabaseResource.engine`）、`infrastructure/redis/health.py`（`RedisProbe`，复用 `RedisResource.ping()`） |
 | 修改 | `infrastructure/lifecycle.py`（新增 `ProcessPhase` 枚举与 `ProcessPhaseTracker`）、`infrastructure/config/settings.py`（新增 2 项配置）、`infrastructure/future_contracts.py`（三类未来资源的健康检查条款 + 通用条款）、`application/api/app.py`（阶段推进 + `HealthService` 装配）、`application/api/deps.py`（`get_phase_tracker` / `get_current_phase` / `get_health_service`）、`application/api/routers/health.py`（响应映射重写） |
 | 配置模板 | `backend/.env.example` 增 `EA_HEALTH_PROBE_TIMEOUT_SECONDS=2.0`、`EA_HEALTH_PROBE_CACHE_TTL_SECONDS=5.0` |
@@ -917,25 +918,29 @@ services:
 > **2026-12-04 验收修复轮**重跑（修复项：H1 ~ H3 / M1 ~ M7 / L1 ~ L14）。
 >
 > **2026-12-04 复审修复轮**重跑（修复项：Spec 高危 1 ~ 3 / Spec 中危 4 ~ 8 /
-> Standards 硬 1 ~ 2 / Standards 判断题 4 条）。**本轮只跑与本次改动直接相关的
-> 最小充分测试集**，未跑全量集成 —— 逐条列明如下。
+> Standards 硬 1 ~ 2 / Standards 判断题 4 条）。**单元层跑全量**（`tests/unit`
+> 本身耗时以秒计），**集成层只跑与本次改动直接相关的最小充分测试集**，
+> 未跑全量集成 —— 逐条列明如下。
 
 **本轮（复审修复轮）实际执行的命令与结果**
 
 ```bash
 cd backend && uv run pytest tests/unit -q --no-cov
-# → 844 passed, 4 skipped（4 skipped 为 ORM CHECK 约束的已知豁免，非失败）
+# → 847 passed, 4 skipped（4 skipped 为 ORM CHECK 约束的已知豁免，非失败）
 
 cd backend && uv run pytest tests/integration/api \
     tests/integration/database/test_database_probe.py \
     tests/integration/redis/test_redis_probe.py -q --no-cov
-# → 64 passed
+# → 65 passed
+
+cd backend && uv run pytest tests/integration/lifecycle -q --no-cov
+# → 18 passed
 
 cd backend && uv run pytest tests/unit/test_health_probes.py \
     tests/unit/test_health_endpoints.py \
     tests/unit/test_probe_execution.py \
     tests/unit/test_architecture_imports.py -q --no-cov
-# → 115 passed
+# → 118 passed
 
 cd backend && uv run ruff check .   # → All checks passed!
 cd backend && uv run mypy           # → Success: no issues found in 163 source files
@@ -945,12 +950,19 @@ cd backend && uv run mypy           # → Success: no issues found in 163 source
 
 | 文件 | 例数 | 覆盖点 |
 |---|---|---|
-| `tests/unit/test_health_probes.py` | 20（新增 3） | 内核兜底超时（探测违反契约时兜住）、探测自带超时时由探测实现给出原因、失败日志含 `request_id` |
+| `tests/unit/test_health_probes.py` | 21（新增 4） | 内核兜底超时（探测违反契约时兜住）、探测自带超时时由探测实现给出原因、失败日志含 `request_id`、无请求上下文时不写空 `request_id` |
 | `tests/unit/test_health_endpoints.py` | 12（新增 2） | HTTP 层 `DRAINING` 阶段（存活 200 / 就绪 503 + `phase`）、关键依赖全部正常 → 200 |
+| `tests/unit/test_probe_execution.py` | 6（新增 2） | `run_bounded` 原样透传探测结果、有界执行超时归一化 |
+| `tests/integration/api/test_health_contract.py` | 7（新增 1） | **关键依赖真实可达 → 就绪 200**（验收 A6，打真实测试库） |
 | `tests/unit/test_architecture_imports.py` | 79 | 规则九的开关**无默认值**（必须显式传） |
 
-**本轮未跑**：`tests/integration` 全量（只跑了 `tests/integration/api` 与两个探测
-文件 —— 本轮改动**不涉及**数据库 / Redis / 生命周期 / ORM 相关路径）；
+**本轮未跑**：`tests/integration` 全量（只跑了 `tests/integration/api`、两个探测
+文件与 `tests/integration/lifecycle` —— 本轮改动虽**涉及**
+`infrastructure/database/health.py` 与 `infrastructure/redis/health.py`，
+但这两个文件对应的**探测集成用例**
+（`tests/integration/database/test_database_probe.py` 与
+`tests/integration/redis/test_redis_probe.py`）**已跑**；
+未跑的是与本轮改动**无关**的 ORM / 数据库夹具路径）；
 端到端（e2e）与压测（load）用例 —— 本阶段无对应资产，也未做性能基线采集。
 
 **上一轮（验收修复轮）实际执行的命令与结果**
@@ -990,16 +1002,17 @@ cd backend && uv run pytest tests/integration -q --no-cov
 | 1 | `configuration` 项的响应形状按 §8.2 的 **JSON 示例**实现（只有 `name` / `status`），未按 §8.3「必现」表补 `critical` / `latency_ms` | §8.2 与 §8.3 在此处**自相矛盾**；以示例为准。实现上用 `CheckItem.kind`（枚举 `CheckKind.CONFIGURATION` / `CheckKind.PROBE`）让响应映射**按数据拼装**，而不是按名字硬编码 —— 两种口径切换只需改一处 |
 | 2 | 就绪响应中 `checks` 含**状态为 `skipped` 的关键依赖**（如未配置数据库时的 `database`） | 与票据拆分时的裁决一致（§5 裁决表第 1 条）：`skipped` **参与判定但不阻断** |
 | 3 | 关闭期**不调用** `HealthService.unbind()`，而是靠**阶段门控**短路探测 | 阶段不在 `SERVING` 时所有探测项直接返回 `skipped`，对已释放的连接池**不会**发起探测；保持响应形状稳定。`unbind()` 仍保留并有单测覆盖 |
-| 4 | **超时边界的归属**：超时边界落在**探测实现内部**（`asyncio.timeout` 包裹整次探测），判定内核**另有更宽的兜底超时** | **修订原偏差**（原表述为「`HealthService` 唯一持超时、探测实现不套超时」）—— 该表述与 §6.3 正文及票据 T05 / T06 §5「超时用 `asyncio.timeout()` 包裹整次探测」**矛盾**。以票据与 §6.3 为准：只有探测实现自己知道超时后如何收尾（SQLAlchemy 的 `async with engine.connect()` 退出路径回滚并归还连接）。判定内核保留两层兜底：①**兜底超时**（值 = 探测超时 × `KERNEL_FALLBACK_TIMEOUT_FACTOR = 2.0`，**严格宽于**探测超时），探测实现**违反契约**（没有自带超时）时就绪请求最坏情况是「超时失败」而非**无限期挂住**；②**异常兜底归一化**，探测实现抛出原始异常时一律归一化，绝不外抛。**两层同值会互相掩盖**（失败原因可能从 `timeout` 退化成 `unknown`），因此兜底必须**严格宽于**探测超时。公共入口 `health/execution.execute_probe()` 是「超时 + 归一化」的**唯一实现**（探测实现与测试替身共用同一入口） |
+| 4 | **超时边界的归属**：超时边界落在**探测实现内部**（`asyncio.timeout` 包裹整次探测），判定内核**另有更宽的兜底超时** | **修订原偏差**（原表述为「`HealthService` 唯一持超时、探测实现不套超时」）—— 该表述与 §6.3 正文及票据 T05 / T06 §5「超时用 `asyncio.timeout()` 包裹整次探测」**矛盾**。以票据与 §6.3 为准：只有探测实现自己知道超时后如何收尾（SQLAlchemy 的 `async with engine.connect()` 退出路径回滚并归还连接）。判定内核保留两层兜底：①**兜底超时**（值 = 探测超时 × `KERNEL_FALLBACK_TIMEOUT_FACTOR = 2.0`，**严格宽于**探测超时），探测实现**违反契约**（没有自带超时）时就绪请求最坏情况是「超时失败」而非**无限期挂住**；②**异常兜底归一化**，探测实现抛出原始异常时一律归一化，绝不外抛。**两层同值会互相掩盖**（失败原因可能从 `timeout` 退化成 `unknown`），因此兜底必须**严格宽于**探测超时。公共入口 `health/execution.run_bounded()` 是「超时 + 归一化」的**唯一实现**（探测实现与判定内核的兜底层共用同一入口）；`execute_probe()` 是它面向探测实现的一层薄封装 |
 | 5 | psycopg 3.3.9 的 C 实现在建连失败时**丢失原始 `OSError`**（只剩消息文本） | 因此 `classify_reason` 增加**封闭签名表**作为兜底层（只产出枚举值，原文不进响应也不进日志）。实测「连接被拒」判为 `connection_refused`。**该兜底层按消息文本匹配**，与票据 T05 / T06 §5「不靠异常消息文本匹配」的**字面**表述冲突 —— 已在票面同步修订口径为「异常链与错误码为主路径，封闭签名表为兜底」，两处一致 |
 | 6 | 生产代码标识符一律**英文**（项目 `ruff` 配置只对 `tests/**` 豁免中文标识符） | 首版实现用了中文标识符，`ruff check` 判 N801/N802/N803/N806 违规，已整体改写为英文标识符（注释与文档字符串仍为中文）。**并新增架构守卫规则九**（生产代码标识符含中文即判失败）—— `ruff` 的命名规则**不覆盖模块级常量**（如 `_ALLOWED_PHASE_TRANSITIONS` 这类中文模块级变量），只靠 ruff 守不住 |
 | 7 | `mypy` 对 `yaml` 模块关闭「缺桩」告警（`pyproject.toml` 的 mypy override） | 不为一个 import 引入 `types-PyYAML` 桩包；解析结果形状由用例自身断言守护 |
 | 8 | `ProbeResult` 增加 `error_type` 字段（**票面 T04 §7「`ProbeResult` 三字段」口径**之外增一个字段） | 失败日志必须含**异常类型名**（§8.4），而判定内核拿不到异常原文 —— 由探测实现把**类型名**随结果回传。该字段**只用于日志**，不进响应、不参与判定。**归因更正**：此前写作「§6.2 原为三字段」，但 §6.2 的契约形状**已包含** `error_type`；真正的原始口径在**票面 T04 §7**（「`ProbeResult` 三字段与原因枚举取值与规格一致」） |
 | 9 | 组件专属异常分类器（`sqlalchemy.exc.TimeoutError` / `redis.exceptions.TimeoutError`） | 二者**都不是**内置 `TimeoutError` 的子类，通用规则按类型判不出 `timeout` —— 必须在各自探测实现内按类型补判（`sqlalchemy.exc.TimeoutError` → `timeout`，`redis.exceptions.AuthenticationError` → `authentication_failed`） |
-| 10 | **执行入口从契约模块迁出**：`execute_probe` 与 `skipped_result_if_unavailable` 住在 `infrastructure/health/execution.py`，不与 `contracts.py` 同文件 | 契约（协议 / 枚举 / 结果 / 归一化规则）与**执行**（超时包裹 / 前置判定）是两种变化原因 —— 同文件时改契约会顺手改执行逻辑。`contracts.py` 只放「契约」，`execution.py` 只放「执行」。**无对外行为变化** |
+| 10 | **执行入口从契约模块迁出**：`execute_probe` 与 `is_probe_skipped` 住在 `infrastructure/health/execution.py`，不与 `contracts.py` 同文件 | 契约（协议 / 枚举 / 结果 / 归一化规则）与**执行**（超时包裹 / 前置判定）是两种变化原因 —— 同文件时改契约会顺手改执行逻辑。`contracts.py` 只放「契约」，`execution.py` 只放「执行」。**无对外行为变化**。**修订**：原名 `skipped_result_if_unavailable` 返回 `ProbeResult | None`，「可用 → None」这一分支无法从名字读出 —— 改为谓词 `is_probe_skipped(...) -> bool`，判定语义与分支都由名字直接读出 |
 | 11 | **判定内核新增 `probe_timeout_seconds` 必填参数**，`HealthService` 构造时必须显式给出探测超时 | 兜底超时由探测超时**推算**（乘 `KERNEL_FALLBACK_TIMEOUT_FACTOR`），内核必须知道探测超时才能保证兜底**严格宽于**它 —— 两者同源、无第二处配置项 |
 | 12 | 失败日志**显式写入** `request_id`，不只依赖日志过滤器补写 | 过滤器（`RequestIdFilter`）只挂在**根 Handler** 上（进程启动时配置），探针日志的采集方未必经过它 —— 显式写入才能保证「这条日志自带 `request_id`」（§8.4 / 验收 A26） |
-| 13 | **范围蔓延留痕**：新增架构守卫**规则九**（生产标识符禁中文），并连带把 `shared/exceptions/logging_markers.py` 的模块级常量 `_标记属性名` 改名为 `_LOGGED_MARKER_ATTR` | 规则九的**扫描面覆盖整个生产源码树** —— 一旦启用，规则九扫到的不止本阶段新增的文件，Phase 0.5E-01 遗留的中文模块级常量同样被判失败。**该常量必须改名**才能让守卫在真实源码树上绿灯。两处都在**规格 §13 之外**，故在此显式留痕（**不新增 ADR**：规则九是既有项目纪律「生产代码标识符一律英文」的机械落地，ADR-0020 / ADR-0021 已确立该纪律） |
+| 13 | **范围蔓延留痕**：新增架构守卫**规则九**（生产标识符禁中文），并连带把 `shared/exceptions/logging_markers.py` 的模块级常量 `_标记属性名` 改名为 `_LOGGED_MARKER_ATTR` | 规则九的**扫描面覆盖整个生产源码树** —— 一旦启用，规则九扫到的不止本阶段新增的文件，Phase 0.5E-01 遗留的中文模块级常量同样被判失败。**该常量必须改名**才能让守卫在真实源码树上绿灯。两处都在**规格 §13 之外**，故在此显式留痕（**不新增 ADR**：规则九是既有项目纪律「生产代码标识符一律英文」的机械落地，ADR-0020 / ADR-0021 已确立该纪律）。**归因更正**：该常量改名实际发生在**上一提交 `ff140a4`**，本轮 diff 不含该文件 —— 此前记作「本轮改动」不准确 |
+| 14 | **「超时 + 归一化」抽成单一入口 `run_bounded()`**：探测实现自己的超时边界与判定内核的兜底超时**共用同一段代码** | 两处原本各自实现 `asyncio.timeout` → `TimeoutError` → `FAILED/TIMEOUT` + `latency_ms` 的同一形状 —— 形状重复意味着两条路径可能**各自漂移**（改一处忘了另一处）。抽出后：探测侧走 `execute_probe()`（薄封装），内核侧直接走 `run_bounded()`。**语义有一处明确差异**：内核兜底在探测实现**抛异常**时补测耗时，而探测实现**正常返回**时**原样透传**它自测的耗时（探测实现最清楚自己的耗时该怎么算）。**无对外行为变化** |
 
 ### 16.4 未落地（明确不在本阶段）
 

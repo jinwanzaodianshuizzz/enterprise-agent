@@ -6,6 +6,9 @@
 数据库探测、Redis 探测与未来的 RabbitMQ / Milvus / MinIO 探测都走它，
 从而保证「每次探测有独立超时边界」（规格 §6.1 / §6.3）。
 
+:func:`run_bounded` 是「超时 + 归一化」的**单一实现** ——
+探测实现与判定内核的兜底层共用它（规格 §6.1 两层超时）。
+
 **替身纪律**：本文件只替身**本系统自己的协程**（一个不完成的函数），
 不 mock PostgreSQL / Redis 的行为，也不 ``sleep`` 等待 ——
 超时由 ``asyncio.timeout`` 判定（规格 §10.2）。
@@ -19,9 +22,10 @@ import pytest
 
 from enterprise_agent.infrastructure.health.contracts import (
     ProbeReason,
+    ProbeResult,
     ProbeStatus,
 )
-from enterprise_agent.infrastructure.health.execution import execute_probe
+from enterprise_agent.infrastructure.health.execution import execute_probe, run_bounded
 
 pytestmark = [pytest.mark.unit, pytest.mark.contract]
 
@@ -97,3 +101,35 @@ async def test_自定义分类器覆盖默认归一化() -> None:
 
     assert 结果.reason is ProbeReason.AUTHENTICATION_FAILED
     assert 结果.error_type == "ValueError"
+
+
+@pytest.mark.asyncio
+async def test_有界执行原样透传探测结果() -> None:
+    """动作**返回结果**时 → 原样透传（含它自测的耗时）。
+
+    判定内核的兜底层走的就是这条路径 —— 探测实现自己测的耗时
+    比外层测的准（它才知道超时边界在哪、超时发生在哪一步）。
+    """
+    原始 = ProbeResult(status=ProbeStatus.OK, latency_ms=42)
+
+    async def 返回结果() -> ProbeResult:
+        return 原始
+
+    结果 = await run_bounded(1.0, 返回结果)
+
+    assert 结果 is 原始, "探测实现的结果必须原样透传"
+
+
+@pytest.mark.asyncio
+async def test_有界执行超时归一化为超时原因() -> None:
+    """有界执行的动作不完成 → 截断为 ``failed`` + 原因 ``timeout``。"""
+
+    async def 永不完成() -> ProbeResult:
+        await asyncio.Event().wait()
+        raise AssertionError("不可达")
+
+    结果 = await run_bounded(0.05, 永不完成)
+
+    assert 结果.status is ProbeStatus.FAILED
+    assert 结果.reason is ProbeReason.TIMEOUT
+    assert 结果.error_type == "TimeoutError"

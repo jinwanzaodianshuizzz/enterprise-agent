@@ -257,9 +257,9 @@ async def test_失败日志只记一处且不含异常原文(caplog: pytest.LogC
 async def test_失败日志含请求标识(caplog: pytest.LogCaptureFixture) -> None:
     """失败日志**含 ``request_id``** —— 排障时要能把这条日志与请求对上。
 
-    ``request_id`` 由**判定内核显式写入日志**（规格 §8.4）——
-    不依赖日志过滤器（过滤器只挂在根 Handler 上，探针日志的采集方
-    未必经过它）。
+    ``request_id`` 由**判定内核显式写入**（规格 §8.4）——
+    作为 ``extra`` 字段（工程惯例：``JsonFormatter`` 把 ``extra`` 输出为
+    **顶层键**），不依赖日志过滤器补写（过滤器只挂在根 Handler 上）。
     """
     探测 = 替身探测(
         "database",
@@ -279,7 +279,31 @@ async def test_失败日志含请求标识(caplog: pytest.LogCaptureFixture) -> 
 
     失败日志 = [记录 for 记录 in caplog.records if 记录.levelno >= logging.WARNING]
     assert len(失败日志) == 1
-    assert "req-探针-001" in 失败日志[0].getMessage(), "失败日志必须含 request_id"
+    assert getattr(失败日志[0], "request_id", None) == "req-探针-001", (
+        "失败日志必须带 request_id 字段"
+    )
+
+
+@pytest.mark.asyncio
+async def test_无请求上下文时失败日志不写空请求标识(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """**没有请求上下文** → 日志**不写** ``request_id`` 字段。
+
+    与工程既有口径一致（``RequestIdFilter``）：不写空值，
+    避免检索结果里出现一片空字段。
+    """
+    探测 = 替身探测(
+        "database",
+        结果=ProbeResult(status=ProbeStatus.FAILED, reason=ProbeReason.CONNECTION_REFUSED),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await _服务([探测]).evaluate()
+
+    失败日志 = [记录 for 记录 in caplog.records if 记录.levelno >= logging.WARNING]
+    assert len(失败日志) == 1
+    assert not hasattr(失败日志[0], "request_id"), "无请求上下文时不得写空 request_id"
 
 
 @pytest.mark.asyncio

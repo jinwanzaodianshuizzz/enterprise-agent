@@ -28,16 +28,17 @@ from enterprise_agent.infrastructure.lifecycle import ResourceState
 
 __all__ = [
     "execute_probe",
-    "skipped_result_if_unavailable",
+    "is_probe_skipped",
+    "run_bounded",
 ]
 
 
-def skipped_result_if_unavailable(
+def is_probe_skipped(
     *,
     configured: bool,
     state: ResourceState,
-) -> ProbeResult | None:
-    """资源不可用时给出 ``skipped`` 结果 —— 可用时返回 ``None``。
+) -> bool:
+    """资源不可用时，本次探测应当**跳过**（结果记 ``skipped``）。
 
     **「未启用」不等于「失败」**（规格 §5.1）：未配置连接串是**部署形态**，
     资源已释放是**生命周期结束** —— 两者都不是故障。把它们误报成 ``failed``，
@@ -48,11 +49,56 @@ def skipped_result_if_unavailable(
 
     :param configured: 资源是否已配置（未配置 = 未启用）。
     :param state: 资源当前状态（内存态查询，不触发远端 IO）。
-    :return: ``skipped`` 结果；资源可用时为 ``None``（调用方继续探测）。
+    :return: ``True`` 表示资源不可用、探测应跳过。
     """
-    if not configured or state is ResourceState.RELEASED:
-        return ProbeResult(status=ProbeStatus.SKIPPED)
-    return None
+    return not configured or state is ResourceState.RELEASED
+
+
+async def run_bounded(
+    timeout_seconds: float,
+    operation: Callable[[], Awaitable[ProbeResult | None]],
+    *,
+    classifier: Callable[[BaseException], ProbeReason] = classify_reason,
+) -> ProbeResult:
+    """在**超时边界内**执行一次动作，并把结果**归一化**。
+
+    **这是「超时 + 归一化」的单一实现** —— 探测实现自己的超时边界
+    （规格 §6.1 / §6.3）与判定内核的兜底超时**走同一段代码**，
+    两条路径的行为不会漂移。
+
+    :param timeout_seconds: 超时边界（秒）。
+    :param operation: 被执行的动作。返回 ``ProbeResult`` → **原样透传**
+        （含它自己测的耗时 —— 调用方最清楚耗时该怎么算）；
+        返回 ``None`` → 视为**成功**（``ok``），耗时由本函数测量。
+    :param classifier: 异常 → 原因的分类器；默认按通用规则归一化，
+        组件特有语义（Redis 认证失败等）由实现方传入自己的分类器。
+    :return: 归一化结果 —— 超时与异常都**不外抛**。
+    """
+    started_at = time.monotonic()
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            outcome = await operation()
+    except TimeoutError:
+        result = ProbeResult(
+            status=ProbeStatus.FAILED,
+            reason=ProbeReason.TIMEOUT,
+            error_type=TimeoutError.__name__,
+        )
+    except Exception as error:  # 异常归一化，不外抛
+        result = ProbeResult(
+            status=ProbeStatus.FAILED,
+            reason=classifier(error),
+            error_type=type(error).__name__,
+        )
+    else:
+        if outcome is None:
+            result = ProbeResult(status=ProbeStatus.OK)
+        else:
+            # **原样透传** —— 探测实现自己测的耗时比外层测的准
+            # （它才知道超时边界在哪、超时发生在哪一步）。
+            return outcome
+    elapsed_ms = int((time.monotonic() - started_at) * 1000)
+    return replace(result, latency_ms=elapsed_ms)
 
 
 async def execute_probe(
@@ -74,23 +120,4 @@ async def execute_probe(
         组件特有语义（Redis 认证失败等）由实现方传入自己的分类器。
     :return: 归一化结果 —— 异常与超时都**不外抛**。
     """
-    started_at = time.monotonic()
-    try:
-        async with asyncio.timeout(timeout_seconds):
-            await operation()
-    except TimeoutError:
-        result = ProbeResult(
-            status=ProbeStatus.FAILED,
-            reason=ProbeReason.TIMEOUT,
-            error_type=TimeoutError.__name__,
-        )
-    except Exception as error:  # 异常归一化，不外抛
-        result = ProbeResult(
-            status=ProbeStatus.FAILED,
-            reason=classifier(error),
-            error_type=type(error).__name__,
-        )
-    else:
-        result = ProbeResult(status=ProbeStatus.OK)
-    elapsed_ms = int((time.monotonic() - started_at) * 1000)
-    return replace(result, latency_ms=elapsed_ms)
+    return await run_bounded(timeout_seconds, operation, classifier=classifier)

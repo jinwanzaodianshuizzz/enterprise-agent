@@ -544,18 +544,19 @@ PostgreSQL **关键**（失败 → 503 摘流）、Redis **可选**（失败 →
 **归一化主路径是异常链与错误码**（按异常**类型**判定），驱动丢失结构化
 信息时按**封闭签名表**兜底（只产出枚举值）。
 **执行入口与契约分开住**：`infrastructure/health/execution.py`
-（`execute_probe` = 超时 + 归一化的**唯一实现**，探测实现与测试替身共用；
-`skipped_result_if_unavailable` = 两个探测实现共用的前置判定）。
+（`run_bounded` = 超时 + 归一化的**唯一实现**，`execute_probe` 是它面向
+探测实现的薄封装；`is_probe_skipped` = 两个探测实现共用的前置判定谓词）。
 **缓存与并发合并**（`HealthService`）：**成功与失败都按 TTL 缓存**
 （`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，默认 5.0 秒）、同一依赖的并发探测
 **合并为一次**（**在途任务表 + `asyncio.shield`** —— 与 TTL 缓存**解耦**，
 TTL=0 时合并依然成立）、**拉取式失效**（不引入后台
 定时任务）、**阶段门控**（非 `SERVING` 时不执行任何探测）。
 **超时边界分两层**（`EA_HEALTH_PROBE_TIMEOUT_SECONDS`，默认 2.0 秒）：
-①**探测实现内部**的 `asyncio.timeout`（主，`health/execution.execute_probe()`
-是唯一实现）；②**判定内核的兜底超时** = 探测超时 × `KERNEL_FALLBACK_TIMEOUT_FACTOR`
+①**探测实现内部**的 `asyncio.timeout`（主，走 `health/execution.execute_probe()`）；
+②**判定内核的兜底超时** = 探测超时 × `KERNEL_FALLBACK_TIMEOUT_FACTOR`
 （2.0，**严格宽于**①）—— 只在探测实现**违反契约**时兜住，避免就绪请求挂死；
-两层同值会互相掩盖，故兜底必须更宽。判定内核另保留**异常兜底归一化**。
+两层同值会互相掩盖，故兜底必须更宽。两层走**同一段代码**（`run_bounded`），
+行为不会漂移；判定内核另保留**异常兜底归一化**。
 **失败日志只记一处**（判定内核），含依赖名 / 归一化原因 / 异常类型名 /
 阶段 / `request_id`（**显式写入**，不只依赖日志过滤器），**不含异常原文**。
 **探测实现复用 Phase 0.6 的已有资源**（**不新建客户端 / 连接池**）：

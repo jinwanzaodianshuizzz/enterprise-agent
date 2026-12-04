@@ -4,15 +4,21 @@
 - **日期**：2026-12-04
 - **修订**：2026-12-04 —— **Phase 0.7-01 验收修复**：**D5 的超时边界归属澄清** ——
   超时边界落在**探测实现内部**（`asyncio.timeout` 包裹整次探测，
-  公共入口 `health/contracts.execute_probe()`），判定内核不再套第二层超时，
+  公共入口 `health/execution.execute_probe()`；原记为 `health/contracts.execute_probe()`，
+  已随「执行入口与契约分开住」迁至 `health/execution.py`），
+  判定内核不再套第二层超时，
   只保留异常兜底归一化；**D5 的契约形状增补 `error_type`**
   （异常**类型名**，只用于日志，绝不进响应）。
+  **本条修订已被下一条修订部分取代** —— 「判定内核不套第二层超时」一句
+  已由「两层超时」口径取代（见下条修订与 D5 表格「有超时」行）。
 - **修订**：2026-12-04 —— **Phase 0.7-01 复审修复**：**D5「有超时」条目追加
   「两层超时」口径** —— 判定内核**另有更宽的兜底超时**（探测超时 × 2.0，
   **严格宽于**探测超时），只在探测实现**违反契约**（没有自带超时）时兜住；
   **D5「异常归一化」条目追加「封闭签名表兜底」口径** ——
   归一化主路径是异常链与错误码，驱动丢失结构化信息时按封闭签名表兜底；
-  **D11 增补 `infrastructure/health/execution.py`**（执行入口与契约分开住）。
+  **D11 增补 `infrastructure/health/execution.py`**（执行入口与契约分开住）；
+  **D11 的「唯一实现」口径收敛到 `run_bounded`**（探测超时边界与内核兜底
+  超时共用同一段代码）。
 - **来源**：Phase 0.7-01 规格
   （[phase-0.7-01-health-check-and-readiness.md](../development/phase-0.7-01-health-check-and-readiness.md)）
   §4 ~ §9、§13
@@ -139,7 +145,7 @@ ready = (进程阶段 == SERVING)
 |---|---|
 | **只读** | 绝不执行业务写入，不产生业务副作用 |
 | **轻量** | 单次往返、单条最简语句；不扫描、不列举大量对象 |
-| **有超时** | 单次探测有独立超时边界（`EA_HEALTH_PROBE_TIMEOUT_SECONDS`，默认 2.0 秒）；**超时边界在探测实现内部**（`asyncio.timeout` 包裹整次探测），判定内核不套第二层超时，只保留异常兜底归一化<br>**（修订追加）** 判定内核**另有更宽的兜底超时**（值 = 探测超时 × 2.0，**严格宽于**探测超时）—— 只在探测实现**违反契约**（没有自带超时）时兜住，避免就绪请求**无限期挂住**；两层**同值**会互相掩盖（失败原因可能从 `timeout` 退化成 `unknown`），故兜底必须严格更宽 |
+| **有超时** | 单次探测有独立超时边界（`EA_HEALTH_PROBE_TIMEOUT_SECONDS`，默认 2.0 秒）；**超时边界在探测实现内部**（`asyncio.timeout` 包裹整次探测），判定内核不套第二层超时，只保留异常兜底归一化<br>**（上句已被下方修订取代，保留原文备查）**<br>**（修订追加）** 判定内核**另有更宽的兜底超时**（值 = 探测超时 × `KERNEL_FALLBACK_TIMEOUT_FACTOR`（2.0），**严格宽于**探测超时）—— 只在探测实现**违反契约**（没有自带超时）时兜住，避免就绪请求**无限期挂住**；两层**同值**会互相掩盖（失败原因可能从 `timeout` 退化成 `unknown`），故兜底必须严格更宽 |
 | **复用客户端** | **不得**新建客户端 / 新建连接池；一律走 Phase 0.6 已有的资源对象 |
 | **异常归一化** | 内部异常一律转为**枚举原因**，不外抛原始异常、不透出异常原文<br>**（修订追加）** 归一化**主路径**是异常链与错误码（按异常**类型**判定）；驱动把底层异常转成字符串、结构化信息已丢失时（如 psycopg 的 C 实现），按**封闭签名表**兜底 —— 签名表只产出枚举值，命中的原文既不进响应也不进日志 |
 | **结果可缓存** | 按 TTL 缓存（成功与失败都缓存） |
@@ -225,7 +231,7 @@ ProbeResult:
 
 | 模块 | 职责 | SDK |
 |---|---|---|
-| `infrastructure/health/`（契约与编排） | `DependencyProbe` / `ProbeResult` / 归一化原因 / TTL 缓存 + 并发合并 / 聚合与判定（`HealthService`）<br>**（修订追加）** 契约（`contracts.py`）与**执行**（`execution.py`：超时包裹 + 前置判定）**分开两个模块** —— 两者是两种变化原因，同文件时改契约会顺手改执行逻辑 | **无**（规则五：SDK 归属按顶层包名匹配） |
+| `infrastructure/health/`（契约与编排） | `DependencyProbe` / `ProbeResult` / 归一化原因 / TTL 缓存 + 并发合并 / 聚合与判定（`HealthService`）<br>**（修订追加）** 契约（`contracts.py`）与**执行**（`execution.py`：超时包裹 + 前置判定）**分开两个模块** —— 两者是两种变化原因，同文件时改契约会顺手改执行逻辑<br>**（修订追加）** 「超时 + 归一化」在 `execution.py` 内**只有一份实现**（`run_bounded`）—— 探测实现自己的超时边界与判定内核的兜底超时共用它，两条路径行为不会漂移 | **无**（规则五：SDK 归属按顶层包名匹配） |
 | `infrastructure/database/health.py` | PostgreSQL 探测（复用 `DatabaseResource` 的 `AsyncEngine`） | sqlalchemy / psycopg |
 | `infrastructure/redis/health.py` | Redis 探测（复用 `RedisResource.ping()`） | redis |
 | `application/api/routers/health.py` | 端点响应映射（服务结果 → HTTP JSON） | — |
