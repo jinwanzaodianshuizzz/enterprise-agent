@@ -164,9 +164,14 @@ def test_现有配置模型的机密字段判定与实际一致() -> None:
 _机密字段样本: dict[str, str] = {
     "database_url": "postgresql://tester:绝密口令@127.0.0.1:5432/db",
     "redis_url": "redis://:绝密口令@127.0.0.1:6379/0",
+    # Phase 1.0 · ADR-0026 D7 —— 模型 API Key（无格式校验，故无非法样本）。
+    "model_api_key": "绝密口令",
 }
 
 #: 各机密字段的**非法**取值样本 —— 用于断言校验失败路径不回显明文。
+#:
+#: **只覆盖有格式校验的字段** —— ``model_api_key`` 是不透明字符串，
+#: 无法用自己的取值触发失败；那条路径由下面的「构造必然失败」用例覆盖。
 _机密字段非法样本: dict[str, str] = {
     "database_url": "mysql://tester:绝密口令@127.0.0.1:3306/db",
     "redis_url": "http://tester:绝密口令@127.0.0.1:6379/0",
@@ -212,11 +217,34 @@ def test_每个机密字段校验失败都不回显明文(字段名: str) -> Non
 
     异常文本 / 错误明细 / 序列化三种形态逐一断言 —— 日志实际记录的
     是后两者，只断言 ``str(exc)`` 会漏掉真正的泄露点。
+
+    **强制失败的路径与该字段无关**：production 环境下的
+    「CORS 通配来源 + 携带凭据」模型级规则必定触发，而那条路径的
+    ``input`` 是**整份输入字典**（含本字段的明文）—— 正是最易泄露处。
     """
+    明文 = "绝密口令"
+
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment="production",
+            cors_origins=["*"],
+            cors_allow_credentials=True,
+            **cast(Any, {字段名: _机密字段样本[字段名]}),
+        )
+
+    assert 明文 not in str(异常.value)
+    assert 明文 not in 异常.value.json()
+    assert all(明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())
+
+
+@pytest.mark.parametrize("字段名", sorted(_机密字段非法样本))
+def test_每个有格式校验的机密字段自身失败亦不回显明文(字段名: str) -> None:
+    """该字段**自身**校验失败时，异常形态里同样不含明文。"""
+    明文 = "绝密口令"
+
     with pytest.raises(ValidationError) as 异常:
         Settings(**cast(Any, {字段名: _机密字段非法样本[字段名]}))
 
-    明文 = "绝密口令"
     assert 明文 not in str(异常.value)
     assert 明文 not in 异常.value.json()
     assert all(明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())

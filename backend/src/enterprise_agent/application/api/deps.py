@@ -33,6 +33,8 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
+from enterprise_agent.application.iam.identity import IdentityProvider
+from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
 from enterprise_agent.infrastructure.health.service import HealthService
@@ -240,10 +242,53 @@ def _translate_unavailable(
     return DependencyUnavailableError(message, details={"reason": str(reason)})
 
 
+def get_agent_engine(request: Request) -> AgentEngine:
+    """取出当前应用实例的 Agent 执行引擎。
+
+    **取不到就是装配异常 → 500**（不是 503）—— 503 表示「依赖不可用」，
+    500 表示「应用缺陷」，两者不可混同（规格 §13.6）。引擎由 lifespan
+    在启动期装配并挂在 ``app.state.agent_engine`` 上。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配 Agent 引擎 —— 装配流程异常（500）。
+    """
+    engine: AgentEngine | None = getattr(request.app.state, "agent_engine", None)
+    if engine is None:  # pragma: no cover - 应用未正确装配时的兜底
+        raise RuntimeError("应用未装配 Agent 引擎 —— create_app() 装配流程异常")
+    return engine
+
+
+def get_identity_provider(request: Request) -> IdentityProvider:
+    """取出当前应用实例的身份提供方。
+
+    **取不到 → 503**（``DependencyUnavailableError``）——
+    身份源缺失是**部署形态**（生产环境不装配开发态身份），
+    不是代码缺陷。落成 500 会让运维从「查日志里的堆栈」开始，
+    而实际只需要看一眼 ``EA_DEV_IDENTITY_*``（规格 §13.6）。
+
+    **理由文本可区分** —— 「身份提供方未装配」与「身份已装配但未配置」
+    是两种不同的部署形态。
+
+    :param request: 当前请求。
+    :raises DependencyUnavailableError: 身份提供方未装配（503）。
+    """
+    provider: IdentityProvider | None = getattr(
+        request.app.state, "identity_provider", None
+    )
+    if provider is None:
+        raise DependencyUnavailableError(
+            "身份提供方未装配，相关能力当前不可用",
+            details={"reason": "identity_provider_not_assembled"},
+        )
+    return provider
+
+
 __all__ = [
+    "get_agent_engine",
     "get_current_phase",
     "get_database_resource",
     "get_health_service",
+    "get_identity_provider",
     "get_phase_tracker",
     "get_redis_client",
     "get_redis_resource",

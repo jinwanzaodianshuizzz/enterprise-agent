@@ -575,3 +575,180 @@ def test_运行期改环境变量不影响已启动进程(monkeypatch: pytest.Mo
     assert 配置.port == 9101, "已启动进程的配置不得随环境变量变化"
     assert Settings().port == 9999, "新构造的实例才读新的环境变量"
 
+
+
+# --------------------------------------------------------------------------------------
+# Phase 1.0 · EA-1000-T03：模型接入参数 / 执行上限 / 开发态身份
+# --------------------------------------------------------------------------------------
+
+
+def test_模型接入参数取默认值() -> None:
+    """模型接入参数有**明确的默认值**（规格 §13.7）。
+
+    默认值意味着「未配置」——「模型不可用」是**部署形态**，不是配置错误
+    （规格 §五已确认裁决 #1）。
+    """
+    配置 = Settings()
+
+    assert 配置.model_base_url == ""
+    assert 配置.model_name == ""
+    assert 配置.model_api_key is None
+    assert 配置.model_timeout_seconds == 30.0
+
+
+def test_执行上限取默认值() -> None:
+    """执行上限的默认值即规格 §13.7 的表格值。"""
+    配置 = Settings()
+
+    assert 配置.agent_max_iterations == 10
+    assert 配置.agent_execution_timeout_seconds == 120.0
+    assert 配置.agent_max_query_length == 4000
+
+
+def test_开发态身份取默认值() -> None:
+    """开发态身份默认**全空** —— 不预置任何租户与用户。"""
+    配置 = Settings()
+
+    assert 配置.dev_identity_tenant_id == ""
+    assert 配置.dev_identity_user_id == ""
+    assert 配置.dev_identity_roles == []
+
+
+@pytest.mark.parametrize(
+    ("变量名", "字段名", "原始值", "期望值"),
+    [
+        ("EA_MODEL_BASE_URL", "model_base_url", "https://api.example.com/v1", "https://api.example.com/v1"),
+        ("EA_MODEL_NAME", "model_name", "gpt-4o-mini", "gpt-4o-mini"),
+        ("EA_MODEL_TIMEOUT_SECONDS", "model_timeout_seconds", "12.5", 12.5),
+        ("EA_AGENT_MAX_ITERATIONS", "agent_max_iterations", "3", 3),
+        ("EA_AGENT_EXECUTION_TIMEOUT_SECONDS", "agent_execution_timeout_seconds", "45.0", 45.0),
+        ("EA_AGENT_MAX_QUERY_LENGTH", "agent_max_query_length", "100", 100),
+        ("EA_DEV_IDENTITY_TENANT_ID", "dev_identity_tenant_id", "t-1", "t-1"),
+        ("EA_DEV_IDENTITY_USER_ID", "dev_identity_user_id", "u-1", "u-1"),
+    ],
+)
+def test_新增配置项可由环境变量覆盖(
+    monkeypatch: pytest.MonkeyPatch,
+    变量名: str,
+    字段名: str,
+    原始值: str,
+    期望值: Any,
+) -> None:
+    """新增的每一项都能经环境变量覆盖（加载优先级与既有项一致）。"""
+    monkeypatch.setenv(变量名, 原始值)
+
+    配置 = Settings()
+
+    assert getattr(配置, 字段名) == 期望值
+
+
+def test_模型APIKey可由环境变量提供(monkeypatch: pytest.MonkeyPatch) -> None:
+    """API Key 经环境变量提供 —— 值以机密类型承载。"""
+    monkeypatch.setenv("EA_MODEL_API_KEY", "sk-测试密钥")
+
+    配置 = Settings()
+
+    assert 配置.model_api_key is not None
+    assert 配置.model_api_key.get_secret_value() == "sk-测试密钥"
+    assert 配置.redacted()["model_api_key"] == "***"
+
+
+def test_开发态角色支持逗号分隔(monkeypatch: pytest.MonkeyPatch) -> None:
+    """角色清单沿用 ``cors_origins`` 的既有写法 —— 逗号分隔。"""
+    monkeypatch.setenv("EA_DEV_IDENTITY_ROLES", "admin, auditor ,")
+
+    配置 = Settings()
+
+    assert 配置.dev_identity_roles == ["admin", "auditor"]
+
+
+def test_开发态角色留空视为未设置(monkeypatch: pytest.MonkeyPatch) -> None:
+    """留空 = 未设置 = 空角色集 —— 不报错。"""
+    monkeypatch.setenv("EA_DEV_IDENTITY_ROLES", "")
+
+    assert Settings().dev_identity_roles == []
+
+
+def test_模型接入参数留空不触发配置错误(monkeypatch: pytest.MonkeyPatch) -> None:
+    """留空**不**是配置错误 —— 进程照常启动（规格 §五已确认裁决 #1）。"""
+    monkeypatch.setenv("EA_MODEL_BASE_URL", "")
+    monkeypatch.setenv("EA_MODEL_NAME", "")
+    monkeypatch.setenv("EA_MODEL_API_KEY", "")
+
+    配置 = Settings()
+
+    assert 配置.model_base_url == ""
+    assert 配置.model_name == ""
+    assert 配置.model_api_key is None
+
+
+@pytest.mark.parametrize(
+    ("字段名", "值"),
+    [
+        ("dev_identity_tenant_id", "t-1"),
+        ("dev_identity_user_id", "u-1"),
+        ("dev_identity_roles", ["admin"]),
+    ],
+)
+def test_生产环境配置开发态身份被拒绝(字段名: str, 值: Any) -> None:
+    """**场景 #9**：production 配置任一开发态身份 → **构造期失败**。
+
+    开发态身份是**写死**的租户与用户 —— 生产环境配了它就等于以同一个
+    固定身份对外服务，且不会有任何提示（ADR-0026 D6）。
+    """
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment=Environment.PRODUCTION,
+            database_url=测试连接串,
+            **{字段名: 值},
+        )
+
+    文本 = str(异常.value)
+    assert "EA_DEV_IDENTITY" in 文本, f"错误消息未点名环境变量: {文本}"
+    assert "生产环境禁止配置开发态身份" in 文本
+
+
+def test_生产环境未配置开发态身份则通过() -> None:
+    """生产环境不配开发态身份 → 正常构造。"""
+    配置 = Settings(environment=Environment.PRODUCTION, database_url=测试连接串)
+
+    assert 配置.dev_identity_tenant_id == ""
+
+
+def test_非生产环境允许配置开发态身份() -> None:
+    """development / testing 环境**允许**配置开发态身份 —— 那正是它们的用途。"""
+    配置 = Settings(
+        environment=Environment.DEVELOPMENT,
+        dev_identity_tenant_id="t-1",
+        dev_identity_user_id="u-1",
+        dev_identity_roles=["admin"],
+    )
+
+    assert 配置.dev_identity_tenant_id == "t-1"
+
+
+def test_既有生产护栏未被破坏() -> None:
+    """新增的第五条模型级规则**不得**削弱既有的四条（规格 §14.2 场景 #9 同批）。"""
+    # 护栏一：生产必填数据库连接串
+    with pytest.raises(ValidationError) as 异常:
+        Settings(environment=Environment.PRODUCTION)
+    assert "EA_DATABASE_URL" in str(异常.value)
+
+    # 护栏二：CORS 通配 + 凭据
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment=Environment.PRODUCTION,
+            database_url=测试连接串,
+            cors_origins=["*"],
+            cors_allow_credentials=True,
+        )
+    assert "CORS" in str(异常.value)
+
+    # 护栏三：显式开启 OpenAPI
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment=Environment.PRODUCTION,
+            database_url=测试连接串,
+            enable_openapi_docs=True,
+        )
+    assert "OpenAPI" in str(异常.value)

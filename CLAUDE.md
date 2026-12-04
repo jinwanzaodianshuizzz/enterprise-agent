@@ -592,6 +592,81 @@ OpenTelemetry 等指标体系。测试资产：`tests/unit/test_health_probes.py
 阶段规格与票面见 `docs/development/phase-0.7-01-health-check-and-readiness.md`
 与 `docs/development/phase-0.7-01-tickets.md`。
 
+**Phase 1.0 已落地（Agent 核心执行运行时 · ADR-0026）**：
+
+**阶段落位**：本阶段全部生产代码落在 **Agent Harness Layer**
+（`harness/` / `integration/`）与应用层（`application/`）与共享层（`shared/`）；
+**`runtime/` 目录零改动**。阶段名「Agent Runtime Core」与基线术语
+「Agent Runtime Layer」**字面相近但所指不同** —— 后者专指 Session / Task /
+Run / Worker / Lease / Event / Checkpoint Coordinator / Scheduler。
+本规格一律使用「Harness（智能执行层）」与「Runtime（可靠运行层）」。
+
+**新增模块**：
+
+| 模块 | 位置 | 职责 |
+|---|---|---|
+| 执行上下文 | `shared/execution_context.py` | `ExecutionContext` —— 不可变的可信身份 + 请求关联信息 |
+| Agent State | `harness/state/agent_state.py` | `EnterpriseAgentState`（**恰六个字段**）与 `read_run_metadata` |
+| 图窄接口 | `harness/graph/contracts.py` | `GraphRunner` 协议（**只有 `compile` / `invoke`**） |
+| 图节点 | `harness/graph/nodes.py` | `load_context` / `generate` / `format_answer` 三个**纯函数式**异步节点 |
+| 图构建 | `harness/graph/builder.py` | 节点与边的**唯一集中定义处** |
+| LangGraph Executor | `harness/graph/executor.py` | 编译、执行、迭代上限、`GraphRecursionError` 翻译 |
+| Agent Engine | `harness/engine/agent_engine.py` | 编排一次执行；**零** langgraph import |
+| 执行上限 / 提示词 / 异常 | `harness/engine/limits.py` / `prompts.py` / `errors.py` | 上限注入、内置最小提示词、校验与超时异常 |
+| LLM 契约 | `integration/llm/contracts.py` | `ChatModel` 协议（**只有 `generate`**）+ 响应类型 |
+| LLM 实现 | `integration/llm/openai_compatible.py` | OpenAI-compatible `/chat/completions`；**惰性**建连、错误归一化 |
+| LLM 错误 | `integration/llm/errors.py` | 模型侧错误 → 九类统一分类的**唯一出口** |
+| 身份提供方 | `application/iam/identity.py` | `IdentityProvider` 协议 + 静态开发态实现 |
+| Agent 服务 | `application/services/agent_service.py` | 身份 → 上下文 → Engine → 响应 |
+| HTTP 端点 | `application/api/routers/v1/agent.py` | `POST {EA_API_PREFIX}/agent/execute` |
+
+**新增端点**：`POST /api/v1/agent/execute` —— 同步执行一次 Agent 交互。
+请求体只有 `query`（必填）与 `metadata`（可选）——**没有任何身份字段**
+（多余字段一律**忽略**）。成功返回 `{request_id, answer, model, usage?}`，
+`usage` 为 ``None`` 时**省略该字段**。失败统一走既有错误信封：
+422（参数缺失 / 类型错 / 超长）、400（`query` 空白串 / 迭代超限）、
+503（身份提供方未装配 / 模型接入参数未配置）、502 / 504 / 429（上游）、
+500（其它）。
+
+**新增配置项 10 个**（配置面 29 → **39** 项）：
+`EA_MODEL_BASE_URL`、`EA_MODEL_NAME`、`EA_MODEL_API_KEY`（**机密**，
+`SecretStr`）、`EA_MODEL_TIMEOUT_SECONDS`、`EA_AGENT_MAX_ITERATIONS`、
+`EA_AGENT_EXECUTION_TIMEOUT_SECONDS`、`EA_AGENT_MAX_QUERY_LENGTH`、
+`EA_DEV_IDENTITY_TENANT_ID`、`EA_DEV_IDENTITY_USER_ID`、
+`EA_DEV_IDENTITY_ROLES`。**新增启动期护栏**：production 环境**禁止**配置
+开发态身份（拒绝启动）。
+
+**依赖变更**：新增生产依赖 `langgraph`（锁定 1.2.25）与 `langchain-core`
+（锁定 1.9.0）；`httpx` 从 test 组**提升为生产依赖**（版本约束 `>=0.29` 不变）。
+**不引入** `openai` / `langchain-openai` / `httpx2`。三者已登记进架构守卫的
+**SDK 归属表**（通用库，无唯一归属路径）。**LangSmith 追踪未启用**。
+
+**测试资产**：`tests/unit/test_langgraph_contract.py`（框架行为基线）、
+`test_execution_context.py`、`test_agent_state.py`、`test_llm_contracts.py`、
+`test_openai_compatible.py`、`test_graph_nodes.py`、
+`test_graph_runner_contract.py`、`test_graph_builder.py`、
+`test_agent_graph_contract.py`、`test_agent_engine.py`、`test_identity.py`、
+`test_agent_service.py`、`test_agent_assembly.py`；
+`tests/integration/api/test_agent_endpoint.py`、`test_agent_e2e.py`、
+`test_agent_security.py`；替身集中在 `tests/_support/fakes.py`
+（**只在测试包内**，不进生产包）。
+
+**明确未落地**（规格 §15 / ADR-0026）：Session 持久化、Task 异步任务、
+SSE 流式响应、Tool Registry 与工具权限体系、MCP 接入、RAG 检索与知识库、
+Checkpointer 持久化、模型供应商管理与 LLM Gateway、意图识别与条件路由、
+上下文构建 / Token 预算 / 压缩、Middleware Engine、配置快照发布流程、
+IAM 登录与令牌签发、多 Agent 协作、Human-in-the-loop。
+
+**已知代价**（ADR-0026 D4）：执行发生在 **API 进程内、请求同步完成** ——
+一次模型调用占用一个 API 请求连接与工作线程。**Phase 2 落地后调用方从
+API 服务层换成 Agent Worker，`AgentEngine.execute()` 的签名、返回类型、
+异常语义全部不变**。API Key 暂以 `SecretStr` 环境变量承载
+（Credential Resolver 属 Phase 4）。
+
+阶段规格与票面见 `docs/development/phase-1.0-agent-runtime-core.md`
+与 `docs/development/phase-1.0-agent-runtime-core-tickets.md`；
+决策留痕见 `docs/adr/0026-agent-core-runtime-phase-1.0.md`。
+
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
 核心链路优先级：

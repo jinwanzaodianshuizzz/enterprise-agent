@@ -13,6 +13,12 @@
 * 契约与架构守卫的 SDK 归属表**一一对应**（预留条目不误报）；
 * **未新增**任何第三方依赖、配置项、环境变量模板条目、测试栈实例。
 
+.. note::
+   **Phase 1.0 更新**：生产依赖与配置项的基线已随
+   ``langgraph`` / ``langchain-core`` / ``httpx`` 与 10 项模型 / 执行 /
+   身份配置**整体上移** —— 断言改为「与当前基线逐项比对」，
+   仍然守住「多一项少一项都要有人看见」。
+
 **本阶段刻意没有客户端实现** —— 因此这里断言的是「契约数据」
 与「依赖 / 配置清单未变」，而不是任何运行时行为。
 """
@@ -162,13 +168,20 @@ def _生产依赖清单() -> list[str]:
 
 
 def test_未新增生产依赖() -> None:
-    """生产依赖逐项比对 —— 本阶段**一个都不许多**。
+    """生产依赖逐项比对 —— **一个都不许多**。
 
     三类未来资源的 SDK（aio-pika / pymilvus / minio）**尚未落地**，
     落地时再逐个引入（Minimal 策略）。
+
+    **Phase 1.0 更新**：新增三项 —— ``langgraph`` / ``langchain-core``
+    （Agent 核心执行运行时，ADR-0026 D3）与 ``httpx``
+    （从 test 组**提升**为生产依赖，Integration 层模型实现要用）。
     """
     assert _生产依赖清单() == [
         "fastapi>=0.115,<1.0",
+        "httpx>=0.29",
+        "langchain-core>=1.2,<2.0",
+        "langgraph>=1.2,<2.0",
         "psycopg[binary]>=3.2",
         "pydantic>=2.9,<3",
         "pydantic-settings>=2.5,<3",
@@ -180,12 +193,12 @@ def test_未新增生产依赖() -> None:
 
 
 def test_配置项数量断言() -> None:
-    """配置项数量断言 —— Phase 0.7-01 新增两项健康检查配置后为 **29** 项。
+    """配置项数量断言 —— Phase 1.0 新增 10 项模型 / 执行 / 身份配置后为 **39** 项。
 
     数量断言的作用是「**多一项少一项都要有人看见**」——
     配置面是进程级的唯一入口 silently 增减字段会让部署文档失真。
     """
-    assert len(Settings.model_fields) == 29
+    assert len(Settings.model_fields) == 39
 
 
 def test_未来资源的SDK未出现在依赖声明中() -> None:
