@@ -58,10 +58,11 @@ async def test_redis不可用时liveness仍然成功() -> None:
 
 @pytest.mark.asyncio
 async def test_redis不可用时readiness判定不变() -> None:
-    """``/health/ready`` 返回 200，判定里**不出现** Redis 相关失败项。
+    """``/health/ready`` 返回 200，Redis **不参与**判定。
 
-    本阶段 Redis **不纳入** readiness 判定 —— 纳入时机挂账到 Phase 2
-    事件 Pub/Sub 接入（届时须另开 ADR，Spec D7）。
+    **Phase 0.7-01 后的口径**：Redis 是**可选依赖** —— 探测失败**不阻断**就绪
+    （响应 200），且其结果落在**独立的 ``optional`` 分区**，与判定项
+    ``checks`` 物理隔离（ADR-0025 D4 / D7）。
     """
     应用配置 = settings.build_app_settings(redis_url=不可用连接串)
     app = create_app(应用配置)
@@ -74,7 +75,11 @@ async def test_redis不可用时readiness判定不变() -> None:
     assert 载荷["status"] == "ready"
     检查项 = [项["name"] for 项 in 载荷["checks"]]
     assert "redis" not in 检查项
-    assert 检查项 == ["configuration"]
+    # 可选依赖的结果出现在独立分区 —— 明确可见，但不影响判定。
+    可选项 = {项["name"]: 项 for 项 in 载荷["optional"]}
+    assert 可选项["redis"]["status"] == "failed"
+    assert 可选项["redis"]["critical"] is False
+    assert 可选项["redis"]["reason"]
 
 
 @pytest.mark.asyncio

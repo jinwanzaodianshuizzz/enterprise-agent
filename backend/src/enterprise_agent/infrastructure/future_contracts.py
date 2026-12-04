@@ -72,6 +72,18 @@ class ResourceContract:
     test_isolation_unit: str | None = None
 
 
+#: **HEALTH_CHECK_COMMON_CLAUSES**（规格 §13.2）—— 适用于**全部**未来资源。
+#:
+#: 这三条与具体组件无关，任何资源接入时都必须满足；它们被拼进每条
+#: 契约的 ``rules``，让契约**自包含** —— 评审时只看一条契约就能看到
+#: 全部要求，不必跨处拼装。
+HEALTH_CHECK_COMMON_CLAUSES: tuple[str, ...] = (
+    "健康检查**不新建客户端 / 连接池** —— 一律复用资源已持有的连接",
+    "健康检查**有超时边界**；失败归一化为**原因枚举**，不透出异常原文",
+    "健康检查结果按 **TTL 缓存**、**并发合并**；**失败也缓存**",
+)
+
+
 #: **未来资源接入契约表** —— 资源标识 → 契约。
 #:
 #: 与架构守卫的 SDK 归属表**一一对应**：守卫表里那些「依赖尚未落地」
@@ -96,6 +108,9 @@ FUTURE_RESOURCE_CONTRACTS: dict[str, ResourceContract] = {
             "其启动期连通性要求、失败重试与优雅停机语义属 Phase 2 决策",
             "不把 aio-pika 类型泄漏到 Harness / Application 层 —— "
             "经 runtime/ports/ 或等价窄接口暴露",
+            "健康检查复用**进程级已有连接**判断通道可用性，必要时对已知 "
+            "exchange / queue 做一次 passive 声明；**不新建连接**",
+            *HEALTH_CHECK_COMMON_CLAUSES,
         ),
     ),
     "milvus": ResourceContract(
@@ -113,6 +128,9 @@ FUTURE_RESOURCE_CONTRACTS: dict[str, ResourceContract] = {
             "测试用**逐用例独立 collection**"
             "（与 Redis 逐用例 key 前缀、PG 逐用例临时库同一纪律）",
             "不把 pymilvus 类型泄漏到上层 —— 经 Integration 层 Adapter 暴露",
+            "健康检查执行**只读元数据读取**（如 ``list_collections()``）；"
+            "**不写入**",
+            *HEALTH_CHECK_COMMON_CLAUSES,
         ),
     ),
     "minio": ResourceContract(
@@ -126,6 +144,9 @@ FUTURE_RESOURCE_CONTRACTS: dict[str, ResourceContract] = {
             "资源 stop() 关闭客户端",
             "测试用**逐用例独立 bucket**",
             "不把 minio 类型泄漏到上层 —— 经 Integration 层 Adapter 暴露",
+            "健康检查执行**只读元数据读取**（如 ``list_buckets()``）；"
+            "**不写入**",
+            *HEALTH_CHECK_COMMON_CLAUSES,
         ),
     ),
 }
@@ -144,4 +165,9 @@ def find_contract(name: str) -> ResourceContract:
     return contract
 
 
-__all__ = ["FUTURE_RESOURCE_CONTRACTS", "ResourceContract", "find_contract"]
+__all__ = [
+    "FUTURE_RESOURCE_CONTRACTS",
+    "HEALTH_CHECK_COMMON_CLAUSES",
+    "ResourceContract",
+    "find_contract",
+]

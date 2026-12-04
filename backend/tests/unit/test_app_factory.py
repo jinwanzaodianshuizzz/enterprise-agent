@@ -76,15 +76,25 @@ def test_路由注册完整() -> None:
 
 @pytest.mark.asyncio
 async def test_兼容别名路由已注册() -> None:
-    """别名路由（不在 OpenAPI 中）确实可访问。"""
+    """别名路由（不在 OpenAPI 中）确实可访问，且**与规范路径语义一致**。
+
+    ``asgi_client`` **不跑 lifespan** —— 应用处于 ``INITIALIZING`` 阶段，
+    因此就绪判定为 503（Phase 0.7-01 的阶段门控语义）。
+    别名的存在性由「可访问 + 状态码与规范路径相同」共同证明。
+    """
     app = create_app(settings.build_app_settings())
 
     async with asgi_client(app) as client:
         存活 = await client.get("/healthz")
         就绪 = await client.get("/readyz")
+        规范存活 = await client.get("/health/live")
+        规范就绪 = await client.get("/health/ready")
 
     assert 存活.status_code == 200
-    assert 就绪.status_code == 200
+    assert 存活.status_code == 规范存活.status_code
+    assert 就绪.status_code == 规范就绪.status_code
+    # 未进入 lifespan → 阶段 INITIALIZING → 不就绪（503）
+    assert 就绪.status_code == 503
 
 
 def test_生产环境不注册文档路由() -> None:

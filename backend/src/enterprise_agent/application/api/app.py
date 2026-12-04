@@ -29,8 +29,15 @@ from enterprise_agent.application.api.middleware import (
 from enterprise_agent.application.api.routers import health as health_routers
 from enterprise_agent.application.api.routers import v1 as v1_routers
 from enterprise_agent.infrastructure.config.settings import Settings
-from enterprise_agent.infrastructure.lifecycle import ResourceManager
+from enterprise_agent.infrastructure.database.health import DatabaseProbe
+from enterprise_agent.infrastructure.health.service import HealthService
+from enterprise_agent.infrastructure.lifecycle import (
+    ProcessPhase,
+    ProcessPhaseTracker,
+    ResourceManager,
+)
 from enterprise_agent.infrastructure.logging.setup import configure_logging
+from enterprise_agent.infrastructure.redis.health import RedisProbe
 from enterprise_agent.infrastructure.resource_sets import (
     ProcessRole,
     build_resources,
@@ -49,6 +56,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     :return: 配置完毕、尚未启动生命周期的应用实例。
     """
     resolved = settings if settings is not None else Settings()
+
+    # **进程阶段持有者**（规格 §7.1）—— 在 ``create_app()`` 里创建，
+    # 初始阶段为 ``INITIALIZING``。应用对象一旦存在，阶段就可见 ——
+    # 「还没进入 lifespan」这件事本身就是要被看见的状态（验收 A5）。
+    phase_tracker = ProcessPhaseTracker()
+
+    # **健康服务**（规格 §13.5）—— 判定内核在基础设施层，装配在接入层。
+    # 这里只注入「阶段提供器 + 缓存 TTL」，**不注入任何具体探测**：
+    # 探测实现依赖资源对象，而资源在 lifespan 里才建立。
+    #
+    # **超时边界不在这里**（规格 §6.1 / §6.3，票面 T05 / T06 §5）：
+    # 每个探测实现**自带**超时边界 —— 装配时把配置值注入探测实现，
+    # 由探测实现用 ``asyncio.timeout()`` 包裹整次探测。
+    health_service = HealthService(
+        phase_provider=lambda: phase_tracker.phase,
+        cache_ttl_seconds=resolved.health_probe_cache_ttl_seconds,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -76,7 +100,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 启动失败时 start_all 内部已逆序释放已建立资源并抛出原异常，
         # 而 app.state 上**不会**留下半初始化引用
         # （失败路径上赋值发生在 start_all **之后**）。
-        await manager.start_all()
+        try:
+            await manager.start_all()
+        except Exception:
+            # 启动失败 → 阶段 ``FAILED``（规格 §7.1 / §7.4）。
+            # 异常继续上抛 —— 进程退出由 uvicorn 负责。
+            phase_tracker.mark_failed()
+            raise
+
+        # **装配健康服务**（规格 §13.5）—— 探测实现复用**已有资源对象**，
+        # 不新建客户端、不新建连接池。装配在资源建立**之后**：
+        # 判定内核只对**已建立**的资源发起探测。
+        #
+        # **超时边界注入到探测实现**（规格 §6.1 / §6.3，票面 T05 / T06 §5）——
+        # 探测实现自己用 ``asyncio.timeout()`` 包裹整次探测，
+        # 判定内核不再套第二层超时。
+        health_service.bind(
+            probes=[
+                DatabaseProbe(
+                    find_database_resource(resources),
+                    timeout_seconds=resolved.health_probe_timeout_seconds,
+                ),
+                RedisProbe(
+                    find_redis_resource(resources),
+                    timeout_seconds=resolved.health_probe_timeout_seconds,
+                ),
+            ],
+            resources=resources,
+        )
+
         app.state.resources = manager
         # 数据库资源挂在应用状态上，供后续依赖注入取会话工厂
         # （Phase 1 接入业务路由时使用）。
@@ -84,9 +136,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Redis 资源同理（Phase 0.5D-01）—— 供依赖注入取 Redis 客户端。
         app.state.redis = find_redis_resource(resources)
 
+        phase_tracker.advance(ProcessPhase.SERVING)
+
         try:
             yield
         finally:
+            # **关闭期**（规格 §7.1）：先摘流量，再释放资源。
+            phase_tracker.advance(ProcessPhase.DRAINING)
+            # 资源释放后**不再执行任何探测** —— 由**阶段判定短路**保证
+            # （规格 §13.5），不对已释放的连接池发起探测。
             await manager.stop_all()
             # 关闭后**清空**状态上的资源引用 —— 避免「释放之后仍然取得到
             # 一个半开客户端」（规格 §5.3）。
@@ -96,6 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # （500，装配异常）—— 两者都是拒绝，但诊断含义完全不同。
             app.state.database = None
             app.state.redis = None
+            phase_tracker.advance(ProcessPhase.STOPPED)
 
     docs_enabled = resolved.openapi_docs_enabled
     app = FastAPI(
@@ -110,6 +169,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # 进程配置挂在应用状态上，供依赖注入与路由读取。
     app.state.settings = resolved
+    # 阶段持有者与健康服务挂在应用状态上 —— **在 lifespan 之前**就挂，
+    # 这样「应用已创建但尚未进入 lifespan」这一状态可被探针如实表达
+    # （阶段 ``INITIALIZING`` → 就绪 503，验收 A5）。
+    app.state.phase_tracker = phase_tracker
+    app.state.health_service = health_service
 
     # 中间件顺序：starlette 的 add_middleware 是后进先出（越晚添加越外层）。
     # 目标顺序（外 → 内）：RequestContext → AccessLog → CORS → 错误边界 → 路由。

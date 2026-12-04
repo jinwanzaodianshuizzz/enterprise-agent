@@ -106,6 +106,97 @@ class ManagedResource(Protocol):
         ...
 
 
+class ProcessPhase(StrEnum):
+    """进程生命周期阶段（规格 §7.1）。
+
+    **为什么需要它**：此前 readiness 只看「内存态资源状态」，
+    于是「还没初始化完」与「正常运行」都报就绪 —— 启动窗口内
+    接进来的流量必然失败（规格 §2.5 P2）。阶段把「进程处在哪个
+    阶段」显式化，就绪判定才能区分「还没好」与「好了」。
+
+    * ``INITIALIZING`` —— 应用已创建，资源尚未全部建立。
+    * ``SERVING`` —— 资源全部建立，可以接流量。
+    * ``DRAINING`` —— 正在释放资源（优雅停机中）。
+    * ``STOPPED`` —— 资源已全部释放，等待进程退出。
+    * ``FAILED`` —— 启动期失败，进程即将退出。
+
+    **取值用大写** —— 阶段值会出现在 HTTP 响应体里（``"phase": "SERVING"``），
+    大写与「阶段」这一强语义匹配，且与 ``ResourceState`` 的小写取值
+    刻意区分开（一个是部署形态，一个是进程阶段）。
+    """
+
+    INITIALIZING = "INITIALIZING"
+    SERVING = "SERVING"
+    DRAINING = "DRAINING"
+    STOPPED = "STOPPED"
+    FAILED = "FAILED"
+
+
+#: **合法阶段迁移**（规格 §7.1 状态机）。
+#:
+#: 只允许「向前」推进 —— 阶段**不回退**。回退意味着「应用已经释放了
+#: 资源却又开始提供服务」，那是一个**缺陷**而不是一种部署形态，
+#: 因此这里不做静默接受，而是记警告并保持原阶段。
+_ALLOWED_PHASE_TRANSITIONS: dict[ProcessPhase, frozenset[ProcessPhase]] = {
+    ProcessPhase.INITIALIZING: frozenset({ProcessPhase.SERVING, ProcessPhase.FAILED}),
+    ProcessPhase.SERVING: frozenset({ProcessPhase.DRAINING}),
+    ProcessPhase.DRAINING: frozenset({ProcessPhase.STOPPED}),
+    ProcessPhase.STOPPED: frozenset(),
+    ProcessPhase.FAILED: frozenset(),
+}
+
+
+class ProcessPhaseTracker:
+    """进程阶段持有者 —— **实例级**状态，不是全局变量。
+
+    **为什么是实例级**：阶段属于「某一个应用进程」。
+    做成模块级全局会让同进程内的多个应用实例互相污染
+    （测试里尤其明显 —— 每个用例建一个新应用，阶段却是共享的）。
+
+    **阶段归基础设施层**：与 :class:`ManagedResource` / :class:`ResourceState`
+    同属「进程生命周期编排」关注点（规格 §7.1），因此同模块，
+    不另起一层；推进由 Application 层在 lifespan 中完成。
+
+    **迁移非法时保持原状**：不抛异常、不回退 —— 记警告即可。
+    阶段不是业务判据，让它把进程搞崩比让它停在原位更糟。
+    """
+
+    def __init__(self) -> None:
+        """初始阶段为 ``INITIALIZING`` —— 应用已创建，尚未装配完成。"""
+        self._phase: ProcessPhase = ProcessPhase.INITIALIZING
+
+    @property
+    def phase(self) -> ProcessPhase:
+        """当前阶段（内存态查询，不触发任何 IO）。"""
+        return self._phase
+
+    def advance(self, target: ProcessPhase) -> bool:
+        """推进到目标阶段。
+
+        :param target: 目标阶段。
+        :return: 是否**真的**发生了推进 —— ``False`` 表示目标阶段与
+            当前阶段相同，或该迁移不被允许（此时阶段保持不变）。
+        """
+        if target is self._phase:
+            return False
+        if target not in _ALLOWED_PHASE_TRANSITIONS[self._phase]:
+            logger.warning(
+                "忽略非法阶段迁移：%s → %s", self._phase.value, target.value
+            )
+            return False
+        logger.info("进程阶段推进：%s → %s", self._phase.value, target.value)
+        self._phase = target
+        return True
+
+    def mark_failed(self) -> bool:
+        """标记为 ``FAILED`` —— 启动期失败（规格 §7.4）。
+
+        只有 ``INITIALIZING`` 能迁移到 ``FAILED``；其余阶段下调用
+        是非法迁移，保持原状。
+        """
+        return self.advance(ProcessPhase.FAILED)
+
+
 _ResourceT = TypeVar("_ResourceT", bound=ManagedResource)
 
 
@@ -209,4 +300,11 @@ class ResourceManager:
                 logger.exception("资源释放失败（已忽略）: %s", resource.name)
 
 
-__all__ = ["ManagedResource", "ResourceManager", "find_resource"]
+__all__ = [
+    "ManagedResource",
+    "ProcessPhase",
+    "ProcessPhaseTracker",
+    "ResourceManager",
+    "ResourceState",
+    "find_resource",
+]

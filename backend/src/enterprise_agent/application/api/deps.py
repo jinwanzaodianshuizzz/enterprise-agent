@@ -35,8 +35,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
+from enterprise_agent.infrastructure.health.service import HealthService
 from enterprise_agent.infrastructure.lifecycle import (
     ManagedResource,
+    ProcessPhase,
+    ProcessPhaseTracker,
     ResourceState,
     find_resource,
 )
@@ -68,6 +71,44 @@ def get_request_id(request: Request) -> str:
         if isinstance(value, str):
             return value
     return ""
+
+
+def get_phase_tracker(request: Request) -> ProcessPhaseTracker:
+    """取出当前应用实例的进程阶段持有者。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配阶段持有者 —— 装配流程异常（500）。
+    """
+    tracker: ProcessPhaseTracker | None = getattr(request.app.state, "phase_tracker", None)
+    if tracker is None:  # pragma: no cover - 应用未正确装配时的兜底
+        raise RuntimeError("应用未装配进程阶段持有者 —— create_app() 装配流程异常")
+    return tracker
+
+
+def get_current_phase(request: Request) -> ProcessPhase:
+    """取出当前应用实例的进程阶段。
+
+    :param request: 当前请求。
+    """
+    return get_phase_tracker(request).phase
+
+
+def get_health_service(request: Request) -> HealthService:
+    """取出当前应用实例的健康服务（就绪判定内核）。
+
+    **取不到就是装配异常** → 落到统一错误边界（**500**），**不返回 503**
+    —— 503 表示「依赖不可用」，500 表示「应用缺陷」，两者不可混同
+    （规格 §13.6）。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配健康服务 —— 装配流程异常（500）。
+    """
+    service: HealthService | None = getattr(
+        request.app.state, "health_service", None
+    )
+    if service is None:  # pragma: no cover - 应用未正确装配时的兜底
+        raise RuntimeError("应用未装配健康服务 —— create_app() 装配流程异常")
+    return service
 
 
 def _resolve_resource(
@@ -200,7 +241,10 @@ def _translate_unavailable(
 
 
 __all__ = [
+    "get_current_phase",
     "get_database_resource",
+    "get_health_service",
+    "get_phase_tracker",
     "get_redis_client",
     "get_redis_resource",
     "get_request_id",

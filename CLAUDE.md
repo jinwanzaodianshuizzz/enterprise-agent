@@ -424,7 +424,8 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 
 **Phase 0.5F-01 已落地（统一配置管理与环境配置规范）**：
 `infrastructure/config/settings.py`（`Settings` —— 进程级配置**唯一入口**，
-27 个字段，变量名 `EA_<字段名大写>`；**不读 `.env`**、**不按环境加载配置文件**；
+**27 个字段（Phase 0.7-01 增至 29 —— 新增两项健康检查配置）**，
+变量名 `EA_<字段名大写>`；**不读 `.env`**、**不按环境加载配置文件**；
 三段优先级：构造参数 > 环境变量 > 默认值，空串视为「未设置」）、
 `infrastructure/redaction.py`（**类型驱动**的脱敏契约：机密类型字段自动受保护，
 掩码形态 `***`，无法安全脱敏时返回安全占位符 `<无法脱敏的连接串>`；
@@ -437,9 +438,10 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 应用模块 —— 后者会在导入期再构造一份配置，导致「监听地址」与 `app.state.settings`
 不是同一份对象）、
 `application/api/app.py`（**lifespan 启动期**输出**脱敏配置摘要**
-`extra={"config": settings.redacted()}` —— 27 字段全量、机密项为 `***`；
+`extra={"config": settings.redacted()}` —— 29 字段全量、机密项为 `***`；
 容器部署与本地调试**两条路径共用**该 lifespan，每进程一次 —— 排障不必去猜环境变量）。
-**配置项清单**（27 项）：`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
+**配置项清单**（29 项 —— Phase 0.7-01 新增 `EA_HEALTH_PROBE_TIMEOUT_SECONDS`
+与 `EA_HEALTH_PROBE_CACHE_TTL_SECONDS`）：`EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
 `EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
 `EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
 `EA_CORS_ALLOW_CREDENTIALS`、`EA_ENABLE_OPENAPI_DOCS`、`EA_REQUEST_ID_HEADER`、
@@ -447,7 +449,8 @@ Filter 纯逻辑）、`tests/integration/api/test_request_context.py`（进程�
 `EA_DATABASE_POOL_SIZE`、`EA_DATABASE_MAX_OVERFLOW`、`EA_DATABASE_POOL_TIMEOUT`、
 `EA_DATABASE_POOL_RECYCLE`、`EA_DATABASE_CONNECT_TIMEOUT`、`EA_REDIS_URL`、
 `EA_REDIS_MAX_CONNECTIONS`、`EA_REDIS_SOCKET_CONNECT_TIMEOUT`、
-`EA_REDIS_SOCKET_TIMEOUT`、`EA_REDIS_HEALTH_CHECK_INTERVAL`。
+`EA_REDIS_SOCKET_TIMEOUT`、`EA_REDIS_HEALTH_CHECK_INTERVAL`、
+`EA_HEALTH_PROBE_TIMEOUT_SECONDS`、`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`。
 **环境矩阵摘要**（三环境 = dev / testing / production）：
 `testing` **默认只允许连本机地址**（`127.0.0.1` / `localhost` / `::1`），
 非本机需在 `EA_ALLOW_REMOTE_HOSTS` 中**显式列出**（空 = 不放行任何主机）；
@@ -513,6 +516,71 @@ Redis 业务语义（缓存 / Pub/Sub / Stream / 限流）；Worker 进程入口
 本阶段**不新增 ADR**（均为 ADR-0020 / 0021 / 0022 / 0024 的具体化补齐）。
 阶段规格与票面见 `docs/development/phase-0.6-01-infrastructure-lifecycle.md`
 与 `docs/development/phase-0.6-01-tickets.md`。
+
+**Phase 0.7-01 已落地（应用健康检查与基础设施就绪状态管理）**：
+三层健康模型 —— **liveness**（`/health/live`，**恒 200**、**零外部 IO**、
+**零依赖注入**，只带 `phase`）、**readiness**（`/health/ready`，200 / 503）、
+**依赖探测**（**不是独立端点**，结果随 readiness 响应分区返回）。
+**就绪判定三条款**（同时成立才就绪）：阶段 `== SERVING` ∧ 关键依赖探测
+**无 `failed`** ∧ 关键资源**无 `RELEASED`**；**「未启用」= `skipped`**，
+**不阻断**就绪（与 Phase 0.6-01 §5.4 的 `DISABLED` 豁免一致）。
+**进程阶段状态机**（`infrastructure/lifecycle.py` 的 `ProcessPhase` +
+`ProcessPhaseTracker`，与 `ResourceManager` 同模块）：
+`INITIALIZING → SERVING → DRAINING → STOPPED`，启动失败 → `FAILED`
+（**终态**）；阶段**单向**，非法迁移**记警告并保持原状态**。
+**判定项与非判定项物理隔离**：响应顶层恒为
+`{status, environment, phase, checks, optional}` —— `checks`（判定项，
+每项参与判定）∥ `optional`（可选依赖，**不参与**判定）；`configuration`
+项沿用 `{name, status}` 形状。
+**依赖分级是代码里的显式声明**（每个探测自带 `critical: bool`）：
+PostgreSQL **关键**（失败 → 503 摘流）、Redis **可选**（失败 → 仍 200，
+结果落 `optional`）。
+**探测契约**（`infrastructure/health/contracts.py`，**与 SDK 无关**）：
+`DependencyProbe` 协议（`name` / `critical` / `async check()`）、
+`ProbeResult`（`ok` / `failed` / `skipped`）、失败原因**归一化为七值枚举**
+（`timeout` / `connection_refused` / `connection_reset` /
+`authentication_failed` / `dns_failure` / `not_ready` / `unknown`）——
+**异常原文既不进响应也不进日志**（只记依赖名 + 归一化原因 + 异常类型名）。
+**缓存与并发合并**（`HealthService`）：**成功与失败都按 TTL 缓存**
+（`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，默认 5.0 秒）、同一依赖的并发探测
+**合并为一次**（**在途任务表 + `asyncio.shield`** —— 与 TTL 缓存**解耦**，
+TTL=0 时合并依然成立）、**拉取式失效**（不引入后台
+定时任务）、**阶段门控**（非 `SERVING` 时不执行任何探测）。
+**超时边界只有一处**（`asyncio.timeout`，`EA_HEALTH_PROBE_TIMEOUT_SECONDS`，
+默认 2.0 秒）—— **落在探测实现内部**（`health/contracts.execute_probe()`
+是唯一实现，探测实现与测试替身共用同一入口）；判定内核**不再套第二层
+超时**，只保留**异常兜底归一化**。**失败日志只记一处**（判定内核），
+含依赖名 / 归一化原因 / 异常类型名 / 阶段，**不含异常原文**。
+**探测实现复用 Phase 0.6 的已有资源**（**不新建客户端 / 连接池**）：
+`infrastructure/database/health.py`（只读 `SELECT 1`，复用
+`DatabaseResource.engine`）、`infrastructure/redis/health.py`（复用
+`RedisResource.ping()`）。
+**分层纪律**：`infrastructure/health/` **不得 import 受限 SDK**
+（规则五按顶层包名匹配）—— 具体探测实现**必须**放各自子包；
+Application 层**不写判定逻辑**，只做「服务结果 → HTTP JSON」的映射。
+**架构守卫新增规则九**：**生产代码标识符一律英文**（AST 判定，含
+模块级常量）—— `ruff` 的命名规则不覆盖模块级变量，只靠 ruff 守不住。
+**错误契约**：探测内部异常**不冒泡**（归一化为 `ProbeResult`）；
+就绪探针**自身**故障 → **500 错误信封**（503 = 依赖不可用，
+500 = 应用缺陷，**不可混同**）。
+**容器健康 ≠ 应用就绪**：容器 healthcheck **只用 liveness**；
+**readiness 失败只摘流量、不触发重启**；`depends_on` 用
+`condition: service_healthy`。
+**本阶段新增 ADR-0025**（健康检查三层模型与依赖分级），并**显式修订**
+ADR-0024 D7 与 Phase 0.6-01 §5.4（readiness 由「零远端 IO」改为
+「关键依赖连通性探测 + 阶段门控」；Redis 检查项改为**独立分区**呈现，
+**仍不参与**判定）—— 既有原文一律保留，只追加修订指引。
+**未落地**：RabbitMQ / Milvus / MinIO 的**可运行探测实现**（只落了
+`future_contracts` 的契约条款）、应用容器与 Dockerfile、深就绪、探测独立
+端点与历史存储、迟滞窗口（连续失败 N 次才摘流）、Prometheus / Grafana /
+OpenTelemetry 等指标体系。测试资产：`tests/unit/test_health_probes.py`、
+`tests/unit/test_lifecycle_phase.py`、`tests/unit/test_compose_healthchecks.py`、
+`tests/integration/api/test_health_contract.py`、
+`tests/integration/database/test_database_probe.py`、
+`tests/integration/redis/test_redis_probe.py`（`pyyaml` 仅进 **test 依赖组**，
+**生产依赖面不变**）。
+阶段规格与票面见 `docs/development/phase-0.7-01-health-check-and-readiness.md`
+与 `docs/development/phase-0.7-01-tickets.md`。
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 

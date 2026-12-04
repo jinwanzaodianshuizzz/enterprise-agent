@@ -27,6 +27,7 @@ import pytest
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.future_contracts import (
     FUTURE_RESOURCE_CONTRACTS,
+    HEALTH_CHECK_COMMON_CLAUSES,
     ResourceContract,
 )
 
@@ -115,6 +116,30 @@ def test_条款文本覆盖关键约束() -> None:
     assert "bucket" in minio条款
 
 
+def test_每条契约都带健康检查条款() -> None:
+    """每条未来资源的契约都必须写明**健康检查条款**（规格 §13.2）。
+
+    「将来接入时怎么探」在接入当天会被重新发明一遍 ——
+    条款先行，接入时对着抄。
+    """
+    for 名称, 契约 in FUTURE_RESOURCE_CONTRACTS.items():
+        条款 = " ".join(契约.rules)
+        assert "健康检查" in 条款, f"{名称} 的契约未写明健康检查条款"
+        for 通用条款 in HEALTH_CHECK_COMMON_CLAUSES:
+            assert 通用条款 in 契约.rules, f"{名称} 的契约缺少通用健康检查条款"
+
+
+def test_通用健康检查条款内容() -> None:
+    """通用条款必须点到：不新建连接池 / 有超时 / 缓存与并发合并 / 失败也缓存。"""
+    条款 = " ".join(HEALTH_CHECK_COMMON_CLAUSES)
+
+    assert "不新建客户端" in 条款
+    assert "超时" in 条款
+    assert "TTL" in 条款
+    assert "并发合并" in 条款
+    assert "失败也缓存" in 条款
+
+
 def test_归属路径符合分层规范() -> None:
     """未来实现的归属路径必须落在**基础设施层**之下 —— 不反向依赖。"""
     for 契约 in FUTURE_RESOURCE_CONTRACTS.values():
@@ -154,9 +179,13 @@ def test_未新增生产依赖() -> None:
     ]
 
 
-def test_未新增配置项() -> None:
-    """配置项数量断言 —— 仍是 Phase 0.5F-01 定案的 **27** 项。"""
-    assert len(Settings.model_fields) == 27
+def test_配置项数量断言() -> None:
+    """配置项数量断言 —— Phase 0.7-01 新增两项健康检查配置后为 **29** 项。
+
+    数量断言的作用是「**多一项少一项都要有人看见**」——
+    配置面是进程级的唯一入口 silently 增减字段会让部署文档失真。
+    """
+    assert len(Settings.model_fields) == 29
 
 
 def test_未来资源的SDK未出现在依赖声明中() -> None:

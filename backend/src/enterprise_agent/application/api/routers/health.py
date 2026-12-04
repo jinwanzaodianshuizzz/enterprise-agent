@@ -1,21 +1,26 @@
 """健康探针路由。
 
-分级语义（Phase 0.4A 结论）：
+三层健康模型（规格 §4.2）：
 
-* **liveness（``/health/live``）** —— 只判断「进程是否正常」。
-  **不挂任何依赖注入**：数据库故障时 liveness 仍须成功，
-  否则编排系统会误判为「进程死了」而反复重启一个其实能服务的进程。
-* **readiness（``/health/ready``）** —— 判断「是否可以接流量」。
-  判定依据是**配置可用**且**已启用资源均处于已启用状态**；
-  判定**零远端 IO** —— 只看内存态资源状态，不做连通性检查
-  （Phase 0.6-01 · EA-0601-T05 · Issue #67）。
-  **「未启用」（``DISABLED``）被豁免只对可选依赖成立** —— 本阶段唯一可选依赖是
-  Redis（基线 §13.4：Redis 不是事实来源，生产环境不强制配置）。
-  **必需依赖（PostgreSQL）未启用由启动期的配置校验兑现**
-  （``Settings`` 构造时校验 ``EA_DATABASE_URL``，生产环境缺配置直接拒绝启动），
-  不由探针兜底 —— 探针不承担「判定某依赖是否必需」的职责。
+* **liveness（``/health/live``）** —— 只回答「进程是否还活着、还能不能
+  正常响应 HTTP」。**恒定 200**、**零外部 IO**、**零依赖注入**。
+  外部依赖故障**永远**不会让 liveness 变红 —— 编排系统据此重启进程，
+  而一个只是数据库挂了的进程重启并不能解决问题，只会造成重启风暴。
+* **readiness（``/health/ready``）** —— 回答「现在能不能接业务流量」。
+  判定由基础设施层的 :class:`HealthService` 承担（**一个接缝**，
+  规格 §10.1）；本模块**只做「服务结果 → HTTP JSON」的映射**，
+  **不写判定逻辑**。
+* **依赖探测** —— 不是第四个端点，结果随 readiness 响应分区返回。
 
-**不暴露敏感信息**：响应只含状态与依赖名称，不含连接串、口令、Token。
+**分区纪律**（规格 §8.3，ADR-0025 修订 ADR-0024 D7）：
+
+* ``checks`` —— **只放影响判定的项**，每一项都参与 200 / 503 判定；
+* ``optional`` —— **只放不影响判定的项**（可选依赖），与 ``checks``
+  **物理隔离** —— 结构上杜绝「以为它在起作用」的误读。
+
+**不暴露敏感信息**（规格 §8.4，硬约束）：响应只由**受控枚举与固定结构**
+拼装 —— 失败原因一律取自归一化原因枚举，``latency_ms`` 是唯一来自
+运行期的数值。**没有任何一处把异常对象 ``str()`` 之后放进响应**。
 """
 
 from __future__ import annotations
@@ -24,9 +29,13 @@ from typing import Any
 
 from fastapi import APIRouter, Request, Response, status
 
-from enterprise_agent.application.api.deps import get_settings
-from enterprise_agent.infrastructure.config.settings import Settings
-from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceState
+from enterprise_agent.application.api.deps import (
+    get_current_phase,
+    get_health_service,
+    get_settings,
+)
+from enterprise_agent.infrastructure.health.contracts import ProbeStatus
+from enterprise_agent.infrastructure.health.service import CheckItem
 
 router = APIRouter(tags=["health"])
 
@@ -38,54 +47,26 @@ router = APIRouter(tags=["health"])
 alias_router = APIRouter(tags=["health"], include_in_schema=False)
 
 
-def _collect_resources(request: Request) -> tuple[ManagedResource, ...]:
-    """取出当前应用实例登记的全部资源。
+def _item_to_dict(item: CheckItem) -> dict[str, Any]:
+    """把一个检查项映射成响应字典。
 
-    **编排器登记在应用关闭后仍然保留**（规格 §5.3）—— 正因如此，
-    关闭后的就绪判定仍能看出「资源曾建立、现已释放」。
+    **形状**（规格 §8.2 的示例）：
 
-    应用**从未进入 lifespan**（例如单元测试直接构造应用）时，
-    状态上没有任何资源 —— 返回空元组，判定退化为「只看配置」。
+    * ``configuration`` 项 —— 只有 ``name`` / ``status``
+      （它不是探测结果，没有探测耗时）；
+    * 探测项 —— ``name`` / ``status`` / ``critical`` / ``latency_ms``，
+      失败时附 ``reason``。
+
+    **失败原因只取归一化枚举** —— 异常原文绝不进响应。
     """
-    manager = getattr(request.app.state, "resources", None)
-    if manager is None:
-        return ()
-    return tuple(manager.resources)
-
-
-def _build_dependency_checks(
-    settings: Settings | None,
-    resources: tuple[ManagedResource, ...],
-) -> list[dict[str, str]]:
-    """返回必需依赖的检查结果。
-
-    **判定依据**：配置可用**且**已启用资源均处于「已启用」状态。
-
-    * **「未启用」**（``DISABLED``）—— 部署形态未配置该资源，
-      **不算不就绪**：**可选**依赖不是就绪的硬条件。
-      必需依赖的「未启用」由启动期的配置校验挡住，不会走到探针这里。
-    * **「已启用」**（``ACTIVE``）—— 正常，不出现在失败项里。
-    * **「已释放」**（``RELEASED``）—— 资源曾建立却已被释放，
-      进程**已经不能提供**依赖该资源的能力 → 报告不就绪。
-
-    **零远端 IO**：只看内存态资源状态，绝不发起连接或执行命令
-    （规格 §6.2）—— 否则每次健康检查都会把外部依赖的延迟
-    引入进来（ADR-0024 D7 的立场未被推翻：连通性**不**纳入判定）。
-
-    **响应形状不变**：仍是「名称 + 状态」的检查项列表；
-    只有**失败**的资源会额外出现在其中。
-    """
-    checks = [
-        {
-            "name": "configuration",
-            "status": "ok" if settings is not None else "failed",
-        }
-    ]
-    for resource in resources:
-        if resource.state is not ResourceState.RELEASED:
-            continue
-        checks.append({"name": resource.name, "status": "failed"})
-    return checks
+    payload: dict[str, Any] = {"name": item.name, "status": item.status.value}
+    if not item.is_probe:
+        return payload
+    payload["critical"] = item.critical
+    payload["latency_ms"] = item.latency_ms
+    if item.status is ProbeStatus.FAILED and item.reason is not None:
+        payload["reason"] = item.reason.value
+    return payload
 
 
 @router.get("/live", summary="存活探针")
@@ -94,11 +75,15 @@ async def liveness(request: Request) -> dict[str, Any]:
 
     刻意不注入配置、不访问任何外部依赖：liveness 必须恒定成功，
     除非进程本身已经无法处理请求。
+
+    响应额外携带 ``phase``（规格 §4.3）—— 排障时能一眼区分
+    「刚起来还没连上库」与「正在优雅停机」。
     """
     return {
         "status": "alive",
         "app": request.app.title,
         "version": request.app.version,
+        "phase": get_current_phase(request).value,
     }
 
 
@@ -106,18 +91,19 @@ async def liveness(request: Request) -> dict[str, Any]:
 async def readiness(request: Request, response: Response) -> dict[str, Any]:
     """就绪探针 —— 回答「是否可以接流量」。
 
-    判定依据**配置可用**且**已启用资源均处于已启用状态**；
-    判定**零远端 IO**（只看内存态资源状态）。
+    判定由 :class:`HealthService` 完成（阶段 + 关键依赖探测 + 关键资源状态，
+    规格 §5.1）；本函数只负责把结果映射成 HTTP 响应。
     """
     settings = get_settings(request)
-    checks = _build_dependency_checks(settings, _collect_resources(request))
-    ready = all(item["status"] == "ok" for item in checks)
-    if not ready:
+    report = await get_health_service(request).evaluate()
+    if not report.ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return {
-        "status": "ready" if ready else "not_ready",
+        "status": "ready" if report.ready else "not_ready",
         "environment": settings.environment.value,
-        "checks": checks,
+        "phase": report.phase.value,
+        "checks": [_item_to_dict(item) for item in report.checks],
+        "optional": [_item_to_dict(item) for item in report.optional],
     }
 
 

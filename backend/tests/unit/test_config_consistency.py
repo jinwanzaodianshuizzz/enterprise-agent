@@ -116,6 +116,53 @@ def test_变量名两两不同且形态合法() -> None:
         assert 变量名 == f"EA_{字段名.upper()}", f"与字段名不对应: {字段名}"
 
 
+def _模板生效赋值(模板文本: str) -> dict[str, str]:
+    """取模板里**未被注释**的赋值行 —— 变量名 → 原始值。
+
+    **只取生效行**：``# EA_XXX=...`` 是「可选配置项」的说明，
+    它的值不参与「模板取值 == 模型默认值」的判定。
+    """
+    赋值: dict[str, str] = {}
+    for 行 in 模板文本.splitlines():
+        文本 = 行.strip()
+        if not 文本 or 文本.startswith("#"):
+            continue
+        匹配 = _赋值行.match(文本)
+        if 匹配:
+            赋值[匹配.group(1)] = 文本.split("=", 1)[1].strip()
+    return 赋值
+
+
+def test_模板取值与模型默认值一致(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模板里**生效**的取值必须与模型默认值一致。
+
+    **为什么**：模板是「照抄就能跑」的那份配置 —— 它的取值一旦与模型
+    默认值分叉，就会出现「按模板部署的行为 ≠ 按默认值行为」，
+    而这类分叉**没有任何报错**（两边都合法），只能靠人眼发现。
+    """
+    模板文本 = 应用模板路径.read_text(encoding="utf-8")
+    赋值 = _模板生效赋值(模板文本)
+    assert 赋值, "模板必须含生效赋值 —— 否则本用例是空断言"
+
+    全部变量 = list(_模型变量名().values())
+    with monkeypatch.context() as 上下文:
+        for 变量名 in 全部变量:
+            上下文.delenv(变量名, raising=False)
+        默认配置 = Settings()
+
+        for 变量名, 原始值 in 赋值.items():
+            字段名 = 变量名.removeprefix("EA_").lower()
+            assert 字段名 in Settings.model_fields, f"模板变量 {变量名} 无对应字段"
+
+            with monkeypatch.context() as 单项:
+                单项.setenv(变量名, 原始值)
+                配置 = Settings()
+
+            assert getattr(配置, 字段名) == getattr(默认配置, 字段名), (
+                f"{变量名} 的模板取值与模型默认值不一致"
+            )
+
+
 def test_模板定位不依赖当前工作目录(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
