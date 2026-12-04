@@ -9,13 +9,25 @@ requires-python = ">=3.11,<3.12"
 # pydantic-settings —— 仅骨架所需。
 # Phase 0.5B 接入数据库访问基础层（ADR-0022）：sqlalchemy[asyncio] + psycopg[binary] ——
 # 仅异步引擎 / 会话工厂 / 事务边界所需，ORM 模型集在 Phase 0.5C 按需映射。
-# redis / aio-pika / langgraph 等等对应模块真正落地时再引入。
+# redis / aio-pika 等等对应模块真正落地时再引入。
 # uuid6：Python 3.11 无原生 uuid.uuid7()，采用第三方库 uuid6（ADR-0015）。
+#
+# Phase 1.0 接入 Agent 核心执行运行时（ADR-0026 D3）：
+# langgraph / langchain-core —— 图构建与执行、消息类型与 add_messages reducer。
+# httpx —— Integration 层的 OpenAI-compatible 模型实现发 HTTP 请求所需，
+#   从 test 组**提升为生产依赖**（版本约束 >=0.29 不变）。
+#   注意：langgraph 传递引入 httpx2（langsmith 的依赖），与 httpx 是
+#   **不同发行包名**，两者可共存 —— 本工程仍只 import httpx。
+# 不引入 openai / langchain-openai：只需一种报文形态，厂商 SDK 会把厂商类型
+#   渗进 Integration 层接口（ADR-0026 D3）。
 #
 # 注：pydantic-settings 会带入 python-dotenv **传递依赖**（ADR-0021 D3）。
 # 本工程不显式声明它，且配置中 env_file=None —— .env 文件不会被读取。
 dependencies = [
     "fastapi>=0.115,<1.0",
+    "httpx>=0.29",
+    "langchain-core>=1.2,<2.0",
+    "langgraph>=1.2,<2.0",
     "psycopg[binary]>=3.2",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.5,<3",
@@ -33,7 +45,10 @@ test = [
     "pytest>=8.3",
     "pytest-asyncio>=1.0",
     "pytest-cov>=6.0",
-    "httpx>=0.29",     # 进程内 ASGI 调用（ASGITransport）；**不使用** fastapi.testclient
+    # 生产依赖已含 httpx（Phase 1.0 起，Integration 层模型实现要用）；
+    # 此处保留是**显式表达测试期依赖** —— 进程内 ASGI 调用
+    # （ASGITransport）；**不使用** fastapi.testclient。
+    "httpx>=0.29",
     # lifespan 生命周期测试：Phase 0.5B 起 lifespan 承载真实资源（连接池）释放，
     # 按 ADR-0020 D12 的既定升级触发条件，从 starlette 内部 lifespan_context
     # 升格为公开的 asgi-lifespan 包。
@@ -126,7 +141,11 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 # 可读性优于英文音译，且与「用例名即断言意图」的写法一致。
 # N801（类名）/ N802（函数名）/ N803（参数名）/ N806（局部变量名）只在此豁免，
 # 生产代码仍受约束 —— 生产代码的标识符一律用英文。
-"tests/**" = ["N801", "N802", "N803", "N806"]
+#
+# N811（常量导入为非常量）/ N812（小写模块别名为非小写）/ N818（异常名以 Error
+# 结尾）同样在此豁免 —— 它们都是「中文标识符」的连带后果：
+# 中文名无法满足「小写」「非常量」「以 Error 结尾」的形态要求。
+"tests/**" = ["N801", "N802", "N803", "N806", "N811", "N812", "N818"]
 
 [tool.coverage.run]
 # 统计范围**只限生产代码**（src/enterprise_agent）——

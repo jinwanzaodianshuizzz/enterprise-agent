@@ -130,6 +130,17 @@ SDK归属表: dict[str, SDK归属] = {
     "sqlalchemy": SDK归属("sqlalchemy"),
     "uvicorn": SDK归属("uvicorn"),
     "uuid6": SDK归属("uuid6"),
+    # —— Phase 1.0 · ADR-0026 D3：新引入的通用第三方库 ——
+    #
+    # **登记为通用库（无唯一归属路径）** —— 图框架与 HTTP 客户端不具备
+    # 「底层存储驱动」那种「绕过脱敏连接池」的风险：它们的类型
+    # （``StateGraph`` / ``add_messages`` reducer / ``AsyncClient``）
+    # 天然跨 ``harness/state`` / ``harness/graph`` / ``integration/llm`` 使用，
+    # 强限唯一路径只会逼出无谓的转换层 —— 与 ``fastapi`` / ``sqlalchemy``
+    # 的既有处理一致。
+    "langgraph": SDK归属("langgraph"),
+    "langchain_core": SDK归属("langchain_core"),
+    "httpx": SDK归属("httpx"),
 }
 
 # —— 预留条目（依赖尚未落地）：**由未来资源接入契约派生** ——
@@ -1891,6 +1902,21 @@ def test_规则五_每条受限记录的正例与反例(tmp_path: Path) -> None:
         assert 违规, f"{条目.SDK} 在越界位置未被检出"
         assert 违规[0].规则 == "SDK 归属越界"
         assert 条目.SDK in 违规[0].说明
+
+
+def test_规则五_Phase1_0新依赖必须已登记() -> None:
+    """**Phase 1.0 引入的三个依赖必须出现在归属表里**。
+
+    登记被误删时，规则五会把 ``import langgraph`` 判成「未登记第三方 SDK」
+    —— 那时全绿反而变成了**误报**。因此登记本身要有断言守住。
+    """
+    for 名称 in ("langgraph", "langchain_core", "httpx"):
+        assert 名称 in SDK归属表, f"{名称} 未在 SDK 归属表中登记"
+        assert SDK归属表[名称].归属路径段 is None, (
+            f"{名称} 登记为**通用库**（无唯一归属路径）—— "
+            "图框架与 HTTP 客户端不具备底层存储驱动那种风险"
+        )
+        assert SDK归属表[名称].已落地 is True, f"{名称} 应标记为已落地"
 
 
 def test_规则五_通用库允许出现在任意位置(tmp_path: Path) -> None:

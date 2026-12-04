@@ -184,9 +184,15 @@ _机密明文 = "绝密口令"
 _机密字段样本: dict[str, str] = {
     "database_url": f"postgresql://tester:{_机密明文}@127.0.0.1:5432/db",
     "redis_url": f"redis://:{_机密明文}@127.0.0.1:6379/0",
+    # Phase 1.0 · ADR-0026 D7 —— 模型 API Key。
+    # 该字段**没有格式校验**（它只是不透明字符串），因此没有「非法样本」。
+    "model_api_key": _机密明文,
 }
 
-#: 各机密字段的**非法**取值样本 —— 用于触发校验失败路径。
+#: 各机密字段的**非法**取值样本 —— 用于触发该字段自身的校验失败路径。
+#:
+#: **只覆盖有格式校验的字段** —— 没有校验的字段（如 ``model_api_key``）
+#: 无法用自己的取值触发失败，那条路径由下面的「构造失败」用例统一覆盖。
 _机密字段非法样本: dict[str, str] = {
     "database_url": f"mysql://tester:{_机密明文}@127.0.0.1:3306/db",
     "redis_url": f"http://tester:{_机密明文}@127.0.0.1:6379/0",
@@ -201,8 +207,7 @@ def test_机密字段的三种形态均无明文(字段名: str) -> None:
     真正的泄露点（``CLAUDE.md`` §4 红线 11 / 14）。
     """
     样本 = _机密字段样本.get(字段名)
-    非法样本 = _机密字段非法样本.get(字段名)
-    assert 样本 is not None and 非法样本 is not None, (
+    assert 样本 is not None, (
         f"机密字段 {字段名} 缺少测试样本 —— 新增机密字段需纳入本守护"
     )
 
@@ -217,6 +222,31 @@ def test_机密字段的三种形态均无明文(字段名: str) -> None:
     assert _机密明文 not in repr(配置)
 
     # ③ 校验异常（文本 / 明细 / 序列化）
+    #
+    # **构造必然失败**：production 环境下「CORS 通配来源 + 携带凭据」被
+    # 模型级规则拒绝 —— 那条路径的 ``input`` 是**整份输入字典**
+    # （含本字段的明文），正是最容易泄露的地方。
+    #
+    # 用这条规则而不用「缺数据库连接串」：后者在本字段就是 ``database_url``
+    # 时**不会**触发 —— 那样构造会成功，用例就变成空断言。
+    with pytest.raises(ValidationError) as 异常:
+        Settings(
+            environment="production",
+            cors_origins=["*"],
+            cors_allow_credentials=True,
+            **cast(Any, {字段名: 样本}),
+        )
+
+    assert _机密明文 not in str(异常.value)
+    assert _机密明文 not in 异常.value.json()
+    assert all(_机密明文 not in str(错误.get("input", "")) for 错误 in 异常.value.errors())
+
+
+@pytest.mark.parametrize("字段名", sorted(_机密字段非法样本))
+def test_机密字段的自身校验失败路径亦无明文(字段名: str) -> None:
+    """该字段**自身**校验失败时，异常形态里同样不含明文。"""
+    非法样本 = _机密字段非法样本[字段名]
+
     with pytest.raises(ValidationError) as 异常:
         Settings(**cast(Any, {字段名: 非法样本}))
 

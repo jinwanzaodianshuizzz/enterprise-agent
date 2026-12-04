@@ -42,6 +42,11 @@ CORS 通配来源 + 携带凭据 允许                  允许                 
 * **护栏二**：``production`` 环境**拒绝显式开启** OpenAPI 文档
   —— 默认关闭只是"恰好"挡住，显式环境变量能把它打开，而生产接口文档属信息暴露。
 
+**Phase 1.0 新增护栏**（ADR-0026 D6）：``production`` 环境**禁止配置开发态身份**
+（``EA_DEV_IDENTITY_TENANT_ID`` / ``EA_DEV_IDENTITY_USER_ID`` /
+``EA_DEV_IDENTITY_ROLES``）—— 开发态身份是**写死**的租户与用户，
+生产环境配了它就等于以同一个固定身份对外服务。**拒绝启动**，无例外。
+
 **校验与聚合**（规格 D8）—— 构造期失败即拒绝启动，且**一次报出全部问题**：
 字段级错误与模型级错误**共存不互吞**（见 :func:`_aggregate_validation_error`）。
 """
@@ -394,12 +399,48 @@ def _rule_testing_local_only(view: _FieldView) -> str | None:
     return None
 
 
+def _rule_production_forbids_dev_identity(view: _FieldView) -> str | None:
+    """生产环境**禁止**配置开发态身份（Phase 1.0 · ADR-0026 D6）。
+
+    **为什么是拒绝启动而不是运行期告警**：开发态身份是**写死的**租户与
+    用户 —— 生产环境一旦配了它，所有请求都会以同一个固定身份对外服务，
+    且不会有任何提示。与既有 production 护栏（必须配 ``EA_DATABASE_URL``、
+    禁 CORS 通配 + 凭据、禁显式开 OpenAPI）同构：**默认拒绝，例外不存在**。
+
+    正式 IAM 登录接入后（本阶段的下一个切片）这个护栏自然不再需要 ——
+    那时身份来自令牌，而不是来自环境变量。
+    """
+    if _get_environment(view) is not Environment.PRODUCTION:
+        return None
+    for var_name, field_name in (
+        ("EA_DEV_IDENTITY_TENANT_ID", "dev_identity_tenant_id"),
+        ("EA_DEV_IDENTITY_USER_ID", "dev_identity_user_id"),
+        ("EA_DEV_IDENTITY_ROLES", "dev_identity_roles"),
+    ):
+        if view.has_error(field_name):
+            continue
+        value = view.get(field_name)
+        if isinstance(value, str):
+            configured = bool(value.strip())
+        elif isinstance(value, (list, tuple)):
+            configured = bool([item for item in value if str(item).strip()])
+        else:
+            configured = False
+        if configured:
+            return (
+                f"生产环境禁止配置开发态身份（{var_name}）"
+                "（Phase 1.0 · ADR-0026 D6）"
+            )
+    return None
+
+
 #: 全部模型级规则 —— **一处**求值，顺序即报告顺序。
 MODEL_LEVEL_RULES: tuple[Callable[[_FieldView], str | None], ...] = (
     _rule_production_requires_database,
     _rule_production_forbids_wildcard_cors,
     _rule_production_forbids_openapi,
     _rule_testing_local_only,
+    _rule_production_forbids_dev_identity,
 )
 
 
@@ -640,6 +681,61 @@ class Settings(BaseSettings):
     #: 避免「用健康检查给故障依赖做持续压测」（规格 §7.3）。
     health_probe_cache_ttl_seconds: float = Field(default=5.0, ge=0)
 
+    # —— 模型接入参数（Phase 1.0 · ADR-0026 D7）——
+    #
+    # **为什么走进程级配置而不是 ``app.model_config`` 表**：``app.*`` 表是
+    # **运行时配置**（模型选择、Prompt、Tool 定义）的 PostgreSQL 事实来源
+    # （``CLAUDE.md`` §5.4），其发布与管理流程属 **Phase 6 配置中心**。
+    # 本阶段的连接级参数（端点、API Key）性质上更接近「部署形态」
+    # （与 ``EA_DATABASE_URL`` 同类），且 Phase 1 完全没有配置发布流程可用。
+    # 这是一处**显式提出的阶段性偏离**（ADR-0026 D7）。
+    #:
+    # **留空 = 未配置**：``model_base_url`` / ``model_name`` 为空**不**是配置错误
+    # —— 「模型不可用」是**部署形态**，不是代码缺陷。进程照常启动，
+    # 端点在执行期返回 503（规格 §五已确认裁决 #1）。
+    #: OpenAI-compatible 端点前缀（形如 ``https://api.example.com/v1``）。
+    model_base_url: str = ""
+    #: 默认模型标识。
+    model_name: str = ""
+    #: 模型 API Key。**机密** —— 用 ``SecretStr`` 承载，
+    #: 脱敏视图里只会出现 ``***``（``CLAUDE.md`` §4 红线 11）。
+    #:
+    #: **阶段性裁剪**：``CLAUDE.md`` §4 红线 11 要求「配置中只保存安全引用，
+    #: 由 Credential Resolver 解析」。Credential Resolver 属工具系统
+    #: （Phase 4），本阶段没有它 —— 因此 Key 只能作为 ``SecretStr`` 环境变量
+    #: 承载。它**不会**出现在日志、错误、State 与模型请求体之外的地方。
+    model_api_key: SecretStr | None = None
+    #: 单次模型调用超时（秒）。
+    model_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    # —— Agent 执行上限（Phase 1.0 · ADR-0026 D7）——
+    #: LangGraph ``recursion_limit`` —— 图的最大迭代次数。
+    #:
+    #: **下界是 1** —— 本层不硬编码「图需要几次迭代」：那是**图拓扑**
+    #: 的属性（由 :data:`~enterprise_agent.harness.graph.builder.MIN_RECURSION_LIMIT`
+    #: 给出），属于 Harness 层的知识。**配置层只保证「正整数」**，
+    #: 「够不够跑完这张图」由**装配层**在启动期校验（见
+    #: ``application/api/app.py``）—— 配置不足时**启动失败**，
+    #: 而不是让每个请求都返回 400。
+    agent_max_iterations: int = Field(default=10, ge=1)
+    #: 单次 Agent 执行的总超时（秒）。
+    agent_execution_timeout_seconds: float = Field(default=120.0, gt=0)
+    #: 用户输入 ``query`` 的长度上限。
+    agent_max_query_length: int = Field(default=4000, ge=1)
+
+    # —— 开发态身份（Phase 1.0 · ADR-0026 D6）——
+    #
+    # **生产环境禁止配置** —— 由模型级规则
+    # ``_rule_production_forbids_dev_identity`` 守住（拒绝启动）。
+    #
+    # 正式 IAM 登录接入后，这些配置项随之退役。
+    #: 开发态租户标识。
+    dev_identity_tenant_id: str = ""
+    #: 开发态用户标识。
+    dev_identity_user_id: str = ""
+    #: 开发态角色清单（逗号分隔）。
+    dev_identity_roles: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
     # --------------------------------------------------------------------------------------
     # 校验与派生属性
     # --------------------------------------------------------------------------------------
@@ -690,6 +786,23 @@ class Settings(BaseSettings):
         if not text:
             return []
         return _parse_list_text(text, label="EA_ALLOW_REMOTE_HOSTS")
+
+    @field_validator("dev_identity_roles", mode="before")
+    @classmethod
+    def _parse_dev_identity_roles(cls, value: Any) -> Any:
+        """把 ``EA_DEV_IDENTITY_ROLES`` 解析成列表。
+
+        与 ``EA_CORS_ORIGINS`` / ``EA_ALLOW_REMOTE_HOSTS`` 同口径：
+        逗号分隔为主，JSON 数组也接受。
+
+        留空 = 未设置 = **空角色集** —— 开发态身份可以没有角色。
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return []
+        return _parse_list_text(text, label="EA_DEV_IDENTITY_ROLES")
 
     @field_validator("database_url")
     @classmethod
