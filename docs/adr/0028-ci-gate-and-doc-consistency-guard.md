@@ -143,6 +143,14 @@ pytest 遇到零收集时退出码为 **5**，会让 job 判失败。
 - **不新增任何运行时代码、配置项、表结构、生产依赖**。
   CI 依赖（`astral-sh/setup-uv`、`actions/upload-artifact`）是 GitHub Actions 侧动作，
   不进 `backend/pyproject.toml`。
+- **一条方法论结论**：**CI 配置类改动不能只靠本地模拟**。
+  本轮本地五段全部模拟跑通，③ 段仍在真实 runner 上首次失败 ——
+  缺的是 **PATH 优先级**这一层（runner 的 alternatives 软链机制），
+  本地（macOS Homebrew PG12）根本不存在这个机制。
+  本地能验证「命令存在」「断言逻辑正确」，
+  **验证不了** runner 的镜像内容、预装工具版本、软链与 alternatives 机制。
+  因此：**CI 配置的首次真实运行结果，本身就是验证的一部分**，必须如实标注，
+  不能拿「本地已验证」代替（`CLAUDE.md` §6.4）。
 
 ## 落地动作
 
@@ -154,10 +162,26 @@ pytest 遇到零收集时退出码为 **5**，会让 job 判失败。
 
 ## Further Notes
 
-- **未跑**：本 ADR 的落地动作为 **CI 配置 + 测试代码**，
-  **未在 GitHub Actions 上真实执行过** —— 仓库此前无 CI，本地也没有 Actions runner。
-  已在本地**逐段模拟**验证（见下），但**首次真实运行的结果待 CI 首次触发后确认**。
-- **本地逐段验证**：
+- **CI 首次真实运行**：本 ADR 落地后由 PR #77 触发，**③ 段首次运行失败** ——
+  暴露了一个**本地模拟无法暴露**的问题（详见下方「首次真实运行的发现」）。
+  修复后**第二次运行全绿**：① lint/typecheck、② unit、③ integration 全部 success，
+  ④⑤ 按设计 skipped。③ 段在真实 runner 上跑出 **1199 passed / 0 跳过**
+  （97.82s）—— 与本地一致，**D4 的夹具修复在真实环境同样生效**。
+- **首次真实运行的发现（psql 版本断言失败）**：
+  | 项 | 内容 |
+  |---|---|
+  | 现象 | ③ 段失败在「确认 psql 版本匹配」：`psql (PostgreSQL) 18.7`，断言要求 16 |
+  | 根因 | **安装步骤其实成功了**（日志有 `Setting up postgresql-client-16 (16.16-1.pgdg26.04+1)`）。问题在 **PATH 优先级**：PGDG 装的客户端在 `/usr/lib/postgresql/16/bin`，而 `/usr/bin/psql` 是 postgresql-common 的 **alternatives 软链**，指向 runner 预装的**最高版本**（18.7）—— 装了 16 却命中 18 |
+  | 为什么本地发现不了 | 本机是 macOS Homebrew 的 **PG12** psql（根本不在 alternatives 机制里）。**只有真实 runner 才暴露这一层** |
+  | 修法 | 安装后把 `/usr/lib/postgresql/16/bin` 写入 `$GITHUB_PATH`（对后续步骤生效），让 16 优先于 alternatives 软链；版本断言步骤同时输出 `which psql` 便于排障 |
+  | 断言是否放宽 | **不放宽** —— psql 18 能连 PG16 服务端（`deploy/compose/README.md` 已澄清「能跑通」不等于「应当依赖」），但本 ADR D5 的立场是**客户端与服务端同大版本** |
+  | 教训 | **本地逐段模拟 ≠ 真实环境等价**。本 ADR D5 的「显式装 PG16 客户端」在本地验证时是充分的，缺的是 **PATH 优先级**这一层 —— 模拟环境的版本管理机制与 runner 不同 |
+
+  > 这条本身就是一个值得记住的结论：**CI 配置类改动尤其不能只靠本地模拟**。
+  > 本地能验证「命令存在」「断言逻辑正确」，但**验证不了 runner 的镜像内容、
+  > 预装工具版本、软链与 alternatives 机制** —— 那些只有真实 runner 才知道。
+
+- **本地逐段验证**（在真实 runner 之前做的模拟）：
   | 段 | 本地验证方式 | 结果 |
   |---|---|---|
   | ① | `ruff check .` + `mypy` | 全绿（203 源文件） |
@@ -166,8 +190,10 @@ pytest 遇到零收集时退出码为 **5**，会让 job 判失败。
   | ④⑤ | `pytest -m e2e` / `-m load` | 零收集（退出码 5）→ 已按 D6 处理 |
   | compose | `up --wait` / `pg_isready` / `redis-cli ping` | 全部通过 |
 - **待确认**：`astral-sh/setup-uv@v5` 与 `actions/upload-artifact@v4` 的
-  具体版本需在 CI 首次运行时确认可用；`ubuntu-latest` 镜像若将来不再预装
+  具体版本已在首次真实运行中确认可用；`ubuntu-latest` 镜像若将来不再预装
   Python 3.11，本流水线的 `PYTHON_VERSION` 需同步调整。
+  **runner 预装的 PostgreSQL 客户端版本会漂移** —— 本流水线已改为
+  显式安装 + 前置 PATH，不受其影响。
 - **后续可做**（本轮**不做**）：覆盖率 artifact 存档与基线对比
   （Skill §12.2 要求先建立基线再防下降）；`slow` 类别标记的独立段
   （当前无 `slow` 标记用例）。
