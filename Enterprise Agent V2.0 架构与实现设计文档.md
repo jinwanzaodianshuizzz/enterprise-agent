@@ -1925,9 +1925,29 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 
 采用纵向闭环优先的方式，不建议先把所有模块的空壳全部建立。
 
+> **阶段编号口径（见 ADR-0027 D1）**：本节的 **Phase 1 ~ 7** 是**架构级里程碑**，
+> 定义不随实施进度增删。实施过程派生的**子阶段**（如 Phase 0.5F-01、Phase 1.0）
+> 是本节某一 Phase 的**切片**，只有「实现」或「前移」两种关系。
+> **基线 Phase ↔ 子阶段的映射表与实施进度**维护在
+> [`docs/development/README.md`](docs/development/README.md)，
+> 它是唯一的进度台账；**本节不记录仓库进度**。
+>
+> 注意：**基线 Phase 1 与实施子阶段「Phase 1.0」不是同一件事** ——
+> 后者只是 Phase 1 的第一个切片（Agent 核心执行运行时），不含前端、不含 IAM 登录、
+> 不含 Session 持久化。
+
 ### Phase 1：工程基础与核心 Agent
 
 目标：完成固定单 Agent 的基本执行。
+
+本 Phase 按四个子阶段实施（切片口径见 ADR-0027 D2）：
+
+| 子阶段 | 内容 |
+|---|---|
+| **Phase 1.0** | Agent 核心执行运行时：LangGraph 集成 / Agent Engine / EnterpriseAgentState / 执行上下文 / LLM Adapter / 基础 Graph / 基础配置管理 / 基础 PostgreSQL 与 Redis 接入 |
+| **Phase 1.1** | IAM 登录与令牌签发校验（`IdentityProvider` 的生产实现，替换开发态静态实现） |
+| **Phase 1.2** | Session 最小持久化：登录后建立会话并落库，`thread_id` 与 `session_id` 一一对应（不含并发约束与 Session Manager 状态机，那属 Phase 2） |
+| **Phase 1.3** | 最小可用聊天前端（Vue 3 + TypeScript + Element Plus，见 ADR-0003）：登录、会话列表、新建会话、消息发送、Markdown 消息渲染、基础错误展示 —— 走**同步请求-响应** |
 
 开发内容：
 
@@ -1942,7 +1962,14 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - Agent Engine。
 - 基础 Graph。
 - 基础配置管理。
-- **最小可用聊天前端**（Vue 3 + TypeScript + Element Plus，见 ADR-0003）：登录、会话列表、新建会话、消息发送、SSE 流式接收、Markdown 消息渲染、中断生成、基础错误展示。
+- **最小可用聊天前端**（Vue 3 + TypeScript + Element Plus，见 ADR-0003）：登录、会话列表、新建会话、消息发送、Markdown 消息渲染、基础错误展示。
+
+> **两项后置 Phase 2（见 ADR-0027 D2）**：**SSE 流式接收**与**生成中断**
+> 不在本 Phase 交付 —— SSE Gateway 与 Event Manager 在基线里本就属 Phase 2，
+> **生成中断（Run 取消）在基线 §十四 同样属 Phase 2**。
+> Phase 1 客观上**无可流之事件、无可取消之 Run**。
+> 这两项由 **Phase 2** 承接（前端补齐第 7、8 项功能）。
+> 本 Phase **不为此另造临时 SSE 实现**。
 
 验收：
 
@@ -1950,7 +1977,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - 可以提交用户问题。
 - LangGraph 可以完成一次完整执行。
 - 可以返回模型响应。
-- 可以在聊天前端完成上述端到端链路，观察到 SSE 流式输出与生成中断。
+- 可以在聊天前端完成上述端到端链路（同步请求-响应）。
 
 ### Phase 2：Runtime 与异步执行
 
@@ -1971,6 +1998,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - LangGraph Postgres Checkpointer。
 - Event Manager。
 - SSE Gateway。
+- **承接 Phase 1 后置的两项前端能力（见 ADR-0027 D2）**：前端 SSE 流式接收、生成中断。
 
 验收：
 
@@ -1979,6 +2007,7 @@ Skills 和 Memory 目录第一阶段可以只定义接口，不需要立即实�
 - SSE 支持断线重连。
 - 重复消息不会重复创建 Run。
 - 同一 Session 不会出现并行活动 Run。
+- 聊天前端可观察到 SSE 流式输出与生成中断（Phase 1 后置项在此闭环）。
 
 ### Phase 3：Agent Harness 完善
 

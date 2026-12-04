@@ -32,6 +32,12 @@
 
 **实现约束**：Python 3.11 无标准库 `uuid.uuid7()`（3.14 起），PostgreSQL 原生 `uuid7()` 需 PG 18。0.2B 依赖清单需引入相应生成方案，或由本仓库实现生成逻辑。此项属依赖选型，不属架构决策。
 
+> **落地裁决（2026-12-03 · [ADR-0022](0022-database-access-foundation.md) D1）**：目标 PG 版本定为 **16**，
+> 因此**不采用** PG 18 的原生 `uuid7()`；`uuid6` 依赖保留，并在
+> `shared/utils/ids.py` 收敛为**唯一入口** `new_uuid7()` —— 业务代码不得直接 import `uuid6`。
+> 本条与 ADR-0022 D1 **不构成矛盾**：此处定的是「ID 语义与生成位置（应用层）」，
+> ADR-0022 D1 定的是「用哪个库实现」，两者结论一致（应用层生成 UUIDv7）。
+
 ### 二、IAM 角色体系租户化：`iam.role` / `iam.user_role` / `iam.role_permission` 携带 `tenant_id`
 
 `iam.role` 的唯一约束作用域为 `(tenant_id, code)`。`iam.permission` 作为全局权限码目录，**不携带** `tenant_id`。

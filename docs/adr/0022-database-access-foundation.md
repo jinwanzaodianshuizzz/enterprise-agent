@@ -38,6 +38,11 @@ Phase 1 要接入 Runtime 的 Task / Run / Event 状态表（PostgreSQL 是状�
   `new_uuid7()` —— 业务代码不得直接 import `uuid6`。
 
 > 这同时关闭 ADR-0021 D7 的 **Q3**。
+>
+> **与 [ADR-0015](0015-database-cross-cutting-conventions.md) 的关系**：ADR-0015 §一
+> 定的是「主键用 UUIDv7、**应用层生成**」；本条 D1 定的是「**用哪个库实现**」
+> （目标 PG 16 → 保留 `uuid6` 依赖，收敛为 `new_uuid7()` 唯一入口）。
+> 两者结论一致，**不构成矛盾**。
 
 ### D2 —— 驱动与方言：`psycopg[binary]` 3 + SQLAlchemy 2.0 异步方言
 

@@ -175,11 +175,17 @@ def admin_target_guard() -> None:
 
 
 @pytest.fixture(scope="session")
-def destructive_allowed() -> None:
+def destructive_allowed() -> bool:
     """本实例是否允许执行破坏性脚本（``dev_reset_db.sql``）。
 
     本机实例默认允许 —— 它是 compose 起的独立测试实例，数据在 tmpfs 上。
     远端实例必须额外显式设置 ``EA_TEST_ALLOW_DESTRUCTIVE=1``。
+
+    **必须把判定结果返回给用例**（返回类型是 ``bool``，不是 ``None``）：
+    用例靠这个值决定「执行破坏性脚本」还是「跳过」。
+    此前本夹具声明返回 ``None`` 且未返回判定结果 —— 值恒为假，
+    于是三个破坏性脚本用例在本机实例上也**永远被跳过**，
+    「脚本守卫在受保护库上确实会拒绝」这条断言从未真正执行过。
 
     :raises SafetyViolationError: 远端实例且未授权。
     """
@@ -187,7 +193,7 @@ def destructive_allowed() -> None:
         ADMIN_DATABASE_URL,
         allow_nonlocal=settings.ALLOW_NONLOCAL_ADMIN,
     )
-    check_destructive_allowed(
+    return check_destructive_allowed(
         target,
         allow_nonlocal_admin=settings.ALLOW_NONLOCAL_ADMIN,
         allow_destructive=settings.ALLOW_DESTRUCTIVE,
