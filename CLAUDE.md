@@ -734,6 +734,17 @@ CI 配置的**首次真实运行结果本身就是验证的一部分**（`CLAUDE
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 
+**Phase 2 已规划（ADR-0029）**：基线 Phase 2 的 14 项开发内容切成**四个可独立验收
+的切片** —— **A 编排内核**（Ports + Session/Task/Run Manager + `session_lock`
++ Checkpoint Coordinator，**无外部依赖**，可闭环基线 3 条验收）→
+**B 消息与执行**（RabbitMQ + Outbox Publisher + Agent Worker + Lease/Heartbeat/Fencing）
+→ **C 流式与可观测**（Event Manager + SSE Gateway + Checkpointer + 前端 SSE/中断）
+→ **D 故障恢复**（Scheduler + Maintenance Worker）。
+两项技术选型已定：**Outbox 消息契约用 pydantic 模型定义**（现状是
+`payload` 收裸 dict、`event_type` 是自由 Text —— 有存储无契约）；
+**Checkpointer 接受上游自带池**（装独立包 `langgraph-checkpoint-postgres`）。
+切片规划、技术事实与待决事项见 `docs/development/README.md`（唯一台账）。
+
 核心链路优先级：
 用户认证 → Session → Task → Outbox → RabbitMQ → Worker → Agent Engine → LangGraph → Checkpoint → AgentEvent → SSE。
 

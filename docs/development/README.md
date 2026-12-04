@@ -33,7 +33,10 @@
 | **Phase 1** | **Phase 1.1** | 实现（IAM 登录与令牌） | ⬜ 待实施 |
 | **Phase 1** | **Phase 1.2** | 实现（Session 最小持久化） | ⬜ 待实施 |
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ⬜ 待实施 |
-| **Phase 2** Runtime 与异步执行 | — | 未启动 | ⬜ 待实施 |
+| **Phase 2** Runtime 与异步执行 | 切片 A（编排内核） | 实现 | ⬜ 待实施 |
+| **Phase 2** | 切片 B（消息与执行） | 实现 | ⬜ 待实施 |
+| **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
+| **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
 | **Phase 4** 企业 Tool 系统 | — | 未启动 | ⬜ 待实施 |
 | **Phase 5** 企业知识库与 RAG | — | 未启动 | ⬜ 待实施 |
@@ -43,6 +46,75 @@
 **当前基线 Phase 1 完成度**：4 个子阶段中 **1.0 已落地**，1.1 / 1.2 / 1.3 待实施。
 **基线 Phase 1 完成 = 1.1 + 1.2 + 1.3 全部落地，且 Phase 2 落地后前端补齐
 SSE 流式与生成中断两项**（ADR-0027 D2）。
+
+### Phase 2 切片规划（2026-12-05 确认）
+
+基线 Phase 2 含 14 项开发内容，一次做完周期长、中途难纠偏，
+且 RabbitMQ / Checkpointer / SSE 三块新技术的风险会叠加。
+故切成**四个可独立验收的切片**（依赖有序）：
+
+| 切片 | 内容 | 外部依赖 | 对应基线验收 |
+|---|---|---|---|
+| **A 编排内核** | `runtime/ports/` 协议 + Session/Task/Run Manager + `session_lock` ORM 与 Repository + Checkpoint Coordinator + `apps/` 装配骨架 | **无**（纯 PostgreSQL） | Session、Task、Run 状态正确；重复消息不重复创建 Run；同一 Session 不并行活动 Run |
+| **B 消息与执行** | RabbitMQ 客户端 + Outbox Publisher + Agent Worker 消费 + Lease / Heartbeat / Fencing Token | RabbitMQ | — |
+| **C 流式与可观测** | Event Manager + SSE Gateway + Checkpointer 接入 + 前端 SSE 流式与生成中断 | RabbitMQ + Redis + Checkpointer | SSE 支持断线重连 |
+| **D 故障恢复** | Scheduler + Maintenance Worker + 故障恢复扫描 | RabbitMQ | Worker 重启后可以恢复任务 |
+
+**切片 A 是唯一无外部依赖的切片**，且 `runtime/` 已有 17 个数据层原子原语
+（`claim_queued` / `heartbeat` / `renew` / `release` / `next_seq` /
+`mark_published` 等）可直接复用 —— 是**在其上建编排层**，不是从零写数据访问。
+
+**切片 A 的连带事项**：「重复消息不重复创建 Run」需要幂等键设计
+（基线 §6.2 要求 `(task_id, attempt)` 唯一 + Outbox 事件唯一 ID），
+而现有 `outbox_event` 只有主键保证、无业务幂等约束 ——
+该能力在切片 B 才真正用到，但**接口要在切片 A 留好**。
+
+### Phase 2 已确认的三项决策（2026-12-05）
+
+| # | 议题 | 决策 |
+|---|---|---|
+| 1 | 切片粒度 | **四切片递进**（见上表），每个切片单独出规格、单独验收 |
+| 2 | Outbox 消息契约 | **用 pydantic 模型定义消息 schema** —— 事件类型枚举 + 版本字段；序列化进 `payload` jsonb。理由：现状 `append()` 收裸 `dict`，`event_type` 是自由 `Text`（无 CHECK、无枚举），**只有存储没有契约**；强类型可校验、可演进 |
+| 3 | Checkpointer 连接池 | **接受上游自带池** —— 装独立包 `langgraph-checkpoint-postgres`，用其自带的 `psycopg-pool`。理由：Checkpointer 的表由它自己管理（ADR-0015 横切约定 9），它内部用自己的池是合理的；自建适配层需重写连接管理、偏离上游、升级时易碎。代价：仓库多一套池（与自建池并存） |
+
+### Phase 2 关键技术事实（已核实）
+
+- **`aio-pika` 是全新引入**：`uv.lock` 零命中（langgraph / langchain-core 不带入）。
+  归属路径已由 `infrastructure/future_contracts.py` 钉死为
+  `infrastructure/rabbitmq`（`owner_path=("infrastructure", "rabbitmq")`）；
+  引入时须把 SDK 归属表里的 `aio_pika` 条目从「预留（已落地=False）」转为
+  「已落地受限条目」，否则规则五不做越界判定。
+  版本约束建议 `>=9,<11`（沿用 `phase-0.2b-07a` 的历史选型结论）。
+  ⚠ **规则五覆盖组合层 `apps/`** —— Worker 消费代码不得直接 `import aio_pika`，
+  必须经 `runtime/ports/` 窄接口拿能力。
+- **Checkpointer 需独立发行包**：`langgraph` 1.2.25 **不含** postgres 实现
+  （其依赖只有 langchain-core / langgraph-checkpoint / langgraph-prebuilt /
+  langgraph-sdk / pydantic / xxhash）；`langgraph.checkpoint.postgres`
+  由独立包 **`langgraph-checkpoint-postgres`**（3.2.1）提供。
+  Checkpointer 的表**由它自己创建，本仓库不建不改**（ADR-0015 横切约定 9）。
+- **Outbox 现状与缺口**：
+  - 已有 —— `append` / `list_pending` / `mark_published`（条件更新）/ `mark_failed`，
+    `payload` 为 `JSONB` 列，`published_at` 与 `publish_attempt` 列**已存在**；
+  - 缺 —— **消息 schema**（无 pydantic 模型）、**事件类型枚举**（`event_type` 是自由 Text）、
+    **Publisher 完全不存在**（全仓零命中）、**FAILED 事件无法被重新捞起**
+    （`list_pending` 只取 PENDING，无「FAILED → PENDING」回退）、
+    无退避时间列（`next_attempt_at`）、无 `FOR UPDATE SKIP LOCKED`、
+    无消费端幂等设施（消息去重表）。
+- **测试栈无 RabbitMQ 实例**：`deploy/compose/compose.test.yaml` 只有
+  postgres-test / redis-test，Phase 2 需新增（对照 `redis-test` 的既有做法）。
+- **`apps/` 需建 5 个入口**：现有 `agent_worker` / `tool_worker` / `rag_worker` /
+  `scheduler` 四个目录**只有 docstring**；第四类 Worker Pool 对应的
+  `apps/maintenance_worker/` **目录尚不存在**（ADR-0012 定 Phase 2 创建）。
+- **新增依赖会触碰的断言**：`tests/unit/test_future_resource_contracts.py`
+  逐项比对生产依赖清单与配置项数量（当前 39 项），加 `aio-pika` / `EA_RABBITMQ_*`
+  须同步改。
+
+### Phase 2 前置的未决事项
+
+| 议题 | 状态 |
+|---|---|
+| `frontend/` 目录**至今不存在** —— Phase 1.3 与切片 C 都依赖它 | 需决定是否把「前端脚手架」提前到切片 A 之前 |
+| `runtime.session_lock` 等 28 张表的 ORM 映射 | 随切片 A 补 `session_lock`；其余按需 |
 
 ---
 
@@ -106,11 +178,12 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 
 | 议题 | 性质 | 出处 |
 |---|---|---|
-| `CLAUDE.md` §7 随阶段线性膨胀（当前 9 个「已落地」段落） | 需先定「CLAUDE.md 承载什么」的职责边界 | ADR-0027 D4 |
+| `CLAUDE.md` §7 随阶段线性膨胀（**§7 已占 CLAUDE.md 的 49%**，428/869 行；11 个「已落地」段落） | 需先定「CLAUDE.md 承载什么」的职责边界 | ADR-0027 D4 |
 | ADR 粒度漂移（架构分叉 → 逐表裁决 → 阶段实施期副本） | ADR 机制自身的尺度问题 | ADR-0027 D4 |
 | ~~缺 CI~~ | ✅ 已由 [ADR-0028](../adr/0028-ci-gate-and-doc-consistency-guard.md) 落地 | ADR-0028 |
-| Phase 2 无规格文档 | 下一步主战场 | 整体计划复核 |
-| ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射） | Phase 2 前需补 | 整体计划复核 |
+| Phase 2 无规格文档 | ⬜ **下一步主战场** —— 切片规划已定（见 §一），待写切片 A 规格 | 整体计划复核 |
+| ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射） | 随切片 A 补 `session_lock`；其余按需 | 整体计划复核 |
 | CI **尚未在 GitHub Actions 上真实运行过** | ✅ 已由 PR #77 触发：③ 段首次失败于 psql 版本断言（runner 预装 18.7，非 16，已修），**第二次运行全绿**（③ 段真实跑出 1199 passed / 0 跳过） | ADR-0028 Further Notes |
 | 覆盖率无基线、无阈值 | Skill §12.2：需先建立基线再防下降 | ADR-0028 D5 |
 | **④ e2e 段未起 compose** | 现在能过是因为 e2e **零用例**；用例就位后必须补「起 compose + 健康确认 + 显式 `EA_TEST_*` 地址」三步 | ADR-0028 Further Notes |
+| **`frontend/` 目录不存在** | Phase 1.3（最小聊天前端）与 Phase 2 切片 C（SSE / 中断）都依赖它；需决定是否把前端脚手架提前 | 2026-12-05 盘点 |
