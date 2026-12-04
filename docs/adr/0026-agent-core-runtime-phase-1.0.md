@@ -241,7 +241,7 @@ Task / 前端）的**最终字段集**；本阶段是 Phase 1 的**第一个可�
 |---|---|---|
 | 1 | §2.3 的「同步节点在 `ainvoke()` 下抛 `TypeError`」不成立 —— 实测 `langgraph==1.2.25` 会卸载到线程池、`ainvoke()` 正常返回 | 约束**保留**（节点仍须 `async def`），但**实测描述**改写；由 `tests/unit/test_langgraph_contract.py` 断言**实测行为** |
 | 2 | §10.2 的 `model` / `usage` / `finish_reason` 无处安放 —— State 字段集恰为六个（验收 A5） | 三项**不新增 State 字段**，改随 assistant 消息的 `response_metadata` 携带，由 `harness/state/agent_state.py::read_run_metadata` 读出 |
-| 3 | §7.3 的「Executor 是唯一 import `langgraph` 的 Harness 模块」与 §13.2 D2「`add_messages` reducer 天然跨 `harness/state`、`harness/graph` 使用」存在张力 | 口径改为：图框架的**执行细节**集中在 `harness/graph/builder.py` 与 `harness/graph/executor.py`；**`harness/engine/` 零 langgraph import**（这条纪律才是「Engine 可用假 Runner 测」的前提，由测试守住）；`harness/state/` 与 `harness/graph/nodes.py` 只用到 reducer 与运行时上下文读取 |
+| 3 | §7.3 的「Executor 是唯一 import `langgraph` 的 Harness 模块」与 §13.2 D2「`add_messages` reducer 天然跨 `harness/state`、`harness/graph` 使用」存在张力 | 口径改为：图框架的**执行细节**集中在 `harness/graph/builder.py` 与 `harness/graph/executor.py`；**`harness/engine/` 零 langgraph import**（这条纪律才是「Engine 可用假 Runner 测」的前提，由测试守住）；`harness/state/` 与 `harness/graph/nodes.py` 只用到 reducer、运行时上下文读取与**运行期配置读取**（`get_config`）三处纯类型用途 —— 节点不含任何图框架的**编排**逻辑 |
 | 4 | §11.2 的 `query` 长度上限在协议层设静态上限会让「把上限调大」不生效 | 长度校验移到路由层，**上限取自配置项** `EA_AGENT_MAX_QUERY_LENGTH`；失败仍产出 422 信封 |
 | 5 | §11.3 的「`query` 空白串 → 400」在服务层与 Engine 各有一份 | **两处都保留**：服务层那份是接入层契约（面对「执行入口」，不应依赖被调用方的内部实现），Engine 那份是纵深防御。两处抛同一异常类型 |
 | 6 | §10.1 的 `AgentEngine.__init__` 保留 `chat_model` 参数，但 Engine 本阶段不直接调用它 | 保留该参数是为了让 Engine 的依赖集**完整**（将来接模型路由 / 工具时不必改构造签名）。模型调用收敛在 `generate` 节点 |

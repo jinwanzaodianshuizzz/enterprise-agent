@@ -26,8 +26,9 @@
 >    `recursion_limit` / `GraphRecursionError`）集中在 `harness/graph/builder.py`
 >    与 `harness/graph/executor.py`；**`harness/engine/` 零 langgraph import**
 >    （这条纪律才是「Engine 可用假 Runner 测」的前提，由测试守住）；
->    `harness/state/` 与 `harness/graph/nodes.py` 只用到 reducer 与运行时上下文
->    读取这两处**纯类型**用途。
+>    `harness/state/` 与 `harness/graph/nodes.py` 只用到 reducer、运行时上下文
+>    读取与**运行期配置读取**（`get_config`）这三处**纯类型**用途 —— 节点
+>    不含任何图框架的**编排**逻辑（构图 / 编译 / 迭代上限 / 异常翻译）。
 > 4. **§11.2 的 `query` 长度上限**在协议层**不设静态上限** ——
 >    上限来自配置项 `EA_AGENT_MAX_QUERY_LENGTH`，随部署形态变化；
 >    静态上限会让「把上限调大」不生效。长度校验放在路由里，
@@ -452,6 +453,10 @@ START ──▶ load_context ──▶ generate ──▶ format_answer ──�
 - **必须是 `async def`**（实测：同步节点在 `ainvoke()` 下抛 `TypeError`）。
   （**实测以偏差回填 #1 为准**：langgraph 1.2.25 会卸载到线程池、`ainvoke()` 正常返回，抛 `TypeError` 的旧描述不成立；本项目**仍要求**节点写成 `async def` —— 属项目纪律，由节点单测与 AST 断言守住。）
 - **纯函数式**：入参只有 `state`（+ 节点构造时注入的依赖），返回值只含**自己更新**的字段。
+- **运行期配置读取**：节点可读取**本次执行**的配置（`langgraph.config.get_config`）——
+  本阶段用于 system prompt 的运行期覆盖（见 §13.8 D8#1 补充）。这是**唯一**
+  允许的「state 之外的输入」，且**不得**据此改变节点的行为分支
+  （覆盖值缺失时必须回退到构造期默认值）。
 - **不得持有请求级可变状态**：不得使用模块级可变容器、不得把请求数据写进闭包变量。图实例跨请求复用，节点里的任何可变状态都会造成串数据。
 - **异常原样抛出**：节点内抛出的异常不被 LangGraph 包装，直接透给调用方（实测确认）。
 - **节点内部不读环境变量、不读数据库、不读 Redis**（架构守卫规则一 / 规则七）。
@@ -491,6 +496,17 @@ CLAUDE.md §6.3 要求 LangGraph Executor 必须设置上限。本阶段能落�
 | 最大上下文 Token | ➖ 不适用 | — | 本阶段无 Context Manager / Token Estimator（Phase 3） |
 
 **迭代超限的翻译**：`langgraph.errors.GraphRecursionError` → 本项目的 `ErrorCategory.VALIDATION_ERROR`（语义：请求复杂度超出本阶段允许的执行预算，调用方应**简化请求后重试**，不是「稍后再试」）。这与既有约定同构 —— `application/api/exceptions.py` 已明确「业务校验失败与请求参数校验失败同属 `VALIDATION_ERROR`，前者 400、后者 422」。**不新增错误分类**（九类封闭）。
+
+**为什么在 Phase 1.0 仍然是 400（而不是 500）**：本图的拓扑固定线性无环，
+**请求复杂度本身不可能触发迭代超限** —— 超限只可能来自两处：
+① 迭代上限配得过小（**已由启动期校验拦在进程之外**，
+见 §13.8 D8 补充与 `harness/graph/builder.py::MIN_RECURSION_LIMIT`）；
+② 调用方在 ``config`` 里**显式覆盖** ``recursion_limit`` 为更小的值
+（执行器允许覆盖，见 §7.5）。②是**调用方的选择** —— 调用方自己把预算
+压到跑不完这张图，报 400（业务校验失败）并提示「简化请求」仍是恰当的分类。
+
+**换言之**：Phase 1.0 的「部署配置错误」已被移到**启动期**（不再以
+每个请求 400 的形式出现），运行时剩下的 400 只对应**调用方自选的预算**。
 
 ### 7.5 状态隔离
 
@@ -1015,6 +1031,8 @@ POST /api/v1/agent/execute
 | 8 | 生产代码标识符**一律英文**（含模块级常量） | 架构守卫规则九 |
 | 9 | 生产代码**不得直读环境变量** | 架构守卫规则七 |
 | 10 | 新增依赖**先登记** SDK 归属表 | 架构守卫规则五 |
+| 11 | **system prompt 走运行期通道** —— Engine 每次执行经 `configurable` 下发；节点用 `get_config()` 读取，**缺失时回退到构图期默认值** | 审计问题 #1（`prompt` 曾是死参数） |
+| 12 | **迭代上限不得小于「节点数 + 1」**（本图 = 4）—— 由**装配层在启动期校验**，不足则**启动失败** | 审计问题 #3（配得过小会让每个请求都超限，且被误报为「调用方请简化请求」） |
 
 ---
 
