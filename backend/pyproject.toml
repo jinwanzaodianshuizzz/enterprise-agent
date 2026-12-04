@@ -38,6 +38,12 @@ test = [
     # 按 ADR-0020 D12 的既定升级触发条件，从 starlette 内部 lifespan_context
     # 升格为公开的 asgi-lifespan 包。
     "asgi-lifespan>=2.1",
+    # compose 编排契约的静态校验（Phase 0.7-01 · EA-0701-T09）：
+    # 解析 deploy/compose/*.yaml 并断言健康检查与依赖顺序约定。
+    # **仅测试期使用** —— pyyaml 目前只是 uvicorn[standard] 的传递依赖，
+    # 直接 import 传递依赖是脆弱的（上游一改就断），因此在 test 组显式声明。
+    # **生产依赖面不变**（minimal 策略不受影响）。
+    "pyyaml>=6.0",
 ]
 
 # 基础设施集成测试客户端
@@ -180,3 +186,10 @@ disallow_untyped_calls = false
 disallow_incomplete_defs = false
 check_untyped_defs = true
 warn_unused_ignores = false
+
+# PyYAML 只在测试期使用（compose 编排契约的静态解析）。
+# 不引入 types-PyYAML 桩包（只为一个 import 增设依赖不划算），
+# 改为对该模块关闭「缺桩」告警 —— 解析结果的形状由用例自身断言守护。
+[[tool.mypy.overrides]]
+module = ["yaml"]
+ignore_missing_imports = true

@@ -26,7 +26,7 @@ from __future__ import annotations
 __all__ = ["is_exception_logged", "mark_exception_logged"]
 
 #: 打在异常对象上的私有属性名 —— 刻意带前缀，避免与业务属性撞名。
-_标记属性名 = "_enterprise_agent_logged"
+_LOGGED_MARKER_ATTR = "_enterprise_agent_logged"
 
 
 def mark_exception_logged(exc: BaseException) -> bool:
@@ -38,7 +38,7 @@ def mark_exception_logged(exc: BaseException) -> bool:
         重复记录一次，属于**降级**而非丢日志。
     """
     try:
-        setattr(exc, _标记属性名, True)
+        setattr(exc, _LOGGED_MARKER_ATTR, True)
     except (AttributeError, TypeError):
         return False
     return True
@@ -50,4 +50,4 @@ def is_exception_logged(exc: BaseException) -> bool:
     :param exc: 待判断的异常对象。
     :return: 已标记返回 ``True``；未标记（或根本不是异常）返回 ``False``。
     """
-    return getattr(exc, _标记属性名, False) is True
+    return getattr(exc, _LOGGED_MARKER_ATTR, False) is True

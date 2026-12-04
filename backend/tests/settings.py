@@ -155,6 +155,8 @@ def build_app_settings(**overrides: object) -> Settings:
         "request_id_header": "X-Request-ID",
         "accept_incoming_request_id": True,
         "max_request_id_length": 64,
+        "health_probe_timeout_seconds": 2.0,
+        "health_probe_cache_ttl_seconds": 5.0,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]

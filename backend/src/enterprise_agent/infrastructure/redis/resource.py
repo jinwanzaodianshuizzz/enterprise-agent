@@ -6,10 +6,15 @@
 进程的 lifespan 上 —— 进程启动时建客户端，进程退出时释放。放进业务模块里
 「谁用谁建」会造成连接泄漏或重复建池。
 
-本类实现 Application Layer 的 ``ManagedResource`` 协议（``start`` / ``stop``），
-但**不导入**该协议：Infrastructure 层不得反向依赖 Application 层
-（``CLAUDE.md`` §3 的依赖方向）。Python 的 Protocol 是结构化类型，
-只要方法签名一致即可被 ``ResourceManager`` 接受。
+本类**显式实现**基础设施层的 ``ManagedResource`` 协议（``start`` / ``stop``）
+（Phase 0.6-01 · EA-0601-T01 · Issue #63）。
+
+**契约为什么下沉到基础设施层**：契约的**定义方与实现方同层** ——
+实现方 ``import`` 并实现协议，不再靠「方法签名碰巧一致」的鸭子类型契合。
+契约定义在 Application 层时，基础设施层**不得**导入它
+（``CLAUDE.md`` §3 的依赖方向），协议在代码层面没有任何强制力；
+下沉到基础设施层既不产生反向依赖，又让协议变更由 mypy 与运行期
+检查共同守护（规格 §3.1）。
 
 **未启用时不产生任何 Redis 对象**（Spec D4）：未配置 ``EA_REDIS_URL`` 时
 ``start()`` 直接返回 —— 不建池、不建客户端、不报错。开发与单元测试环境
@@ -26,6 +31,7 @@ import logging
 from redis.asyncio import Redis
 
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceState
 from enterprise_agent.infrastructure.redaction import redact_connection_url
 from enterprise_agent.infrastructure.redis.client import (
     RedactedConnectionPool,
@@ -35,7 +41,7 @@ from enterprise_agent.infrastructure.redis.client import (
 logger = logging.getLogger(__name__)
 
 
-class RedisResource:
+class RedisResource(ManagedResource):
     """Redis 连接池与客户端资源。
 
     * ``start()`` —— 建立连接池与客户端。**不建立连接**：
@@ -59,8 +65,18 @@ class RedisResource:
         self._settings = settings
         self._pool: RedactedConnectionPool | None = None
         self._client: Redis | None = None
-        #: 是否曾经成功建立过客户端 —— 区分「未配置」与「已释放」。
-        self._started = False
+        #: 资源状态 —— 三态：未启用 / 已启用 / 已释放（规格 §3.3）。
+        self._state = ResourceState.DISABLED
+
+    @property
+    def name(self) -> str:
+        """资源标识 —— 用于就绪报告与诊断。"""
+        return "redis"
+
+    @property
+    def state(self) -> ResourceState:
+        """资源状态 —— **内存态查询，不触发任何远端 IO**（规格 §3.3）。"""
+        return self._state
 
     async def start(self) -> None:
         """建立连接池与客户端。
@@ -75,6 +91,10 @@ class RedisResource:
         ``disconnect()``，池里已建立的连接就此泄漏。
         ``stop()`` 之后可以再次 ``start()``（判据是「当前有没有客户端」，
         而不是「历史上启没启过」）。
+
+        **失败不留半初始化状态**：池与客户端**都创建成功后**才写入
+        内部引用；创建过程抛错时状态保持「未启用」，
+        等价于「从未建立」。
         """
         if self._settings.redis_url is None:
             return
@@ -83,7 +103,7 @@ class RedisResource:
         pool, client = create_redis_client(self._settings)
         self._pool = pool
         self._client = client
-        self._started = True
+        self._state = ResourceState.ACTIVE
 
     async def stop(self) -> None:
         """释放连接池与客户端。
@@ -101,11 +121,15 @@ class RedisResource:
         于是排障看到的会是清理期的噪音，而不是真正的失败原因。
 
         释放失败**不被吞掉**，由 ``ResourceManager`` 的异常保护兜住
-        （与 ``DatabaseResource.stop()`` 同口径）。
+        （与 ``DatabaseResource.stop()`` 同口径，规格 §3.5）。
         """
         client, pool = self._client, self._pool
         self._client = None
         self._pool = None
+        if client is None and pool is None:
+            # 从未建立过 → 状态保持「未启用」，释放是空操作。
+            return
+        self._state = ResourceState.RELEASED
         try:
             if client is not None:
                 await client.aclose()
@@ -159,7 +183,7 @@ class RedisResource:
         「未配置」与「已释放」是**不同的状态** —— 错误文案必须说清是哪一种，
         否则排障时会把「资源被停掉」误判成「没配 Redis」。
         """
-        if self._started:
+        if self._state is ResourceState.RELEASED:
             return "Redis 客户端不可用：资源已释放（stop() 已调用）"
         return "Redis 客户端不可用：未配置 EA_REDIS_URL"
 

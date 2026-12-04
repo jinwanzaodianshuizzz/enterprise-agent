@@ -51,6 +51,9 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # 启动宽限期 —— 容器刚起来时健康检查的失败**不算**不健康
+      #（与开发栈的编排约定一致，见 deploy/compose/README.md）。
+      start_period: 10s
     command:
       - postgres
       - -c
@@ -104,3 +107,6 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+      # 启动宽限期 —— 容器刚起来时健康检查的失败**不算**不健康
+      #（与开发栈的编排约定一致，见 deploy/compose/README.md）。
+      start_period: 5s

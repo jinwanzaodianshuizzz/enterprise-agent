@@ -15,9 +15,19 @@
 **Redis 入口同理**：``get_redis_client`` 交出的是**原生**客户端，
 不封装 Key-Value 读写、不建缓存抽象（Spec D5）。
 Redis **不是事实来源**（基线 §13.4），未配置时明确报错而非静默降级。
+
+**统一错误契约**（Phase 0.6-01 · EA-0601-T04 · Issue #66，规格 §6.3）：
+
+* 资源处于「未启用」或「已释放」→ ``DependencyUnavailableError`` →
+  **HTTP 503**（``DEPENDENCY_UNAVAILABLE`` / ``UPSTREAM_ERROR``）。
+  两种状态的**诊断理由不同** —— 503 相同，理由不同。
+* **装配异常**（应用状态上根本没有资源）→ 500。
+  那是**应用缺陷**，不是依赖不可用，两者不可混同。
 """
 
 from __future__ import annotations
+
+from typing import TypeVar
 
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,8 +35,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
+from enterprise_agent.infrastructure.health.service import HealthService
+from enterprise_agent.infrastructure.lifecycle import (
+    ManagedResource,
+    ProcessPhase,
+    ProcessPhaseTracker,
+    ResourceState,
+    find_resource,
+)
 from enterprise_agent.infrastructure.redis.client import Redis
 from enterprise_agent.infrastructure.redis.resource import RedisResource
+
+_resource_type = TypeVar("_resource_type", bound=ManagedResource)
 
 
 def get_settings(request: Request) -> Settings:
@@ -53,18 +73,82 @@ def get_request_id(request: Request) -> str:
     return ""
 
 
+def get_phase_tracker(request: Request) -> ProcessPhaseTracker:
+    """取出当前应用实例的进程阶段持有者。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配阶段持有者 —— 装配流程异常（500）。
+    """
+    tracker: ProcessPhaseTracker | None = getattr(request.app.state, "phase_tracker", None)
+    if tracker is None:  # pragma: no cover - 应用未正确装配时的兜底
+        raise RuntimeError("应用未装配进程阶段持有者 —— create_app() 装配流程异常")
+    return tracker
+
+
+def get_current_phase(request: Request) -> ProcessPhase:
+    """取出当前应用实例的进程阶段。
+
+    :param request: 当前请求。
+    """
+    return get_phase_tracker(request).phase
+
+
+def get_health_service(request: Request) -> HealthService:
+    """取出当前应用实例的健康服务（就绪判定内核）。
+
+    **取不到就是装配异常** → 落到统一错误边界（**500**），**不返回 503**
+    —— 503 表示「依赖不可用」，500 表示「应用缺陷」，两者不可混同
+    （规格 §13.6）。
+
+    :param request: 当前请求。
+    :raises RuntimeError: 应用未装配健康服务 —— 装配流程异常（500）。
+    """
+    service: HealthService | None = getattr(
+        request.app.state, "health_service", None
+    )
+    if service is None:  # pragma: no cover - 应用未正确装配时的兜底
+        raise RuntimeError("应用未装配健康服务 —— create_app() 装配流程异常")
+    return service
+
+
+def _resolve_resource(
+    request: Request,
+    attribute: str,
+    resource_type: type[_resource_type],
+    label: str,
+) -> _resource_type:
+    """从应用状态上取出资源本体。
+
+    **关闭后的回退**：应用关闭时状态上的资源引用会被**清空**
+    （规格 §5.3），但编排器的登记表**保留** —— 据此可以区分两种拒绝：
+
+    * 资源**已释放** → 503（依赖此刻不可用，规格 §6.3）；
+    * 应用**从未装配**该资源 → 500（装配流程异常，是应用缺陷）。
+
+    :raises RuntimeError: 应用未装配该资源 —— 装配流程异常（500）。
+    """
+    resource: _resource_type | None = getattr(request.app.state, attribute, None)
+    if resource is not None:
+        return resource
+
+    manager = getattr(request.app.state, "resources", None)
+    if manager is not None:
+        candidate = find_resource(manager.resources, resource_type)
+        if candidate is not None:
+            return candidate
+
+    raise RuntimeError(f"应用未装配 {label} —— create_app() 装配流程异常")
+
+
 def get_database_resource(request: Request) -> DatabaseResource:
     """取出当前应用实例的数据库资源（连接池持有者）。
 
     资源由 lifespan 登记在 ``app.state.database`` 上。
 
     :param request: 当前请求。
-    :raises RuntimeError: 应用未装配数据库资源 —— 装配流程异常。
+    :raises RuntimeError: 应用未装配数据库资源 —— 装配流程异常（500）。
     """
-    resource: DatabaseResource | None = getattr(request.app.state, "database", None)
-    if resource is None:  # pragma: no cover - 应用未正确装配时的兜底
-        raise RuntimeError("应用未装配数据库资源 —— create_app() 装配流程异常")
-    return resource
+    return _resolve_resource(request, "database", DatabaseResource, "数据库资源")
 
 
 def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
@@ -73,13 +157,25 @@ def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
     **只交出会话工厂，不开启会话** —— 会话与事务由业务路由在服务层用
     ``transaction()`` / ``read_session()`` 划定（Spec D7 / D8）。
 
-    **未配置 ``EA_DATABASE_URL`` 时的行为不变**：数据库资源保持「未启用」，
-    取 ``session_factory`` 会抛 ``RuntimeError``（与 Phase 0.5B 一致）——
-    **不静默伪造一个不可用的工厂**。
+    **未配置 ``EA_DATABASE_URL`` 时的行为**：数据库资源保持「未启用」，
+    取 ``session_factory`` 会抛 :class:`DependencyUnavailableError`（**503**）
+    —— **不静默伪造一个不可用的工厂**。
+
+    **为什么也是 503 而不是 500**（规格 §6.3）：「未配置」与「已释放」
+    都是**部署形态或生命周期阶段**，不是代码缺陷；落成 500 会把运维
+    引向「查堆栈」，而实际只需要看一眼 ``EA_DATABASE_URL`` 或
+    应用是否已经关闭。**装配异常**（状态上根本没有资源）才落 500。
 
     :param request: 当前请求。
+    :raises DependencyUnavailableError: 数据库未启用或已释放（503）。
     """
-    return get_database_resource(request).session_factory
+    resource = get_database_resource(request)
+    try:
+        return resource.session_factory
+    except RuntimeError as exc:
+        # 基础设施层用裸 RuntimeError 表达「不可用」——
+        # 基础设施层不该认识 HTTP 语义，转换在接入层做。
+        raise _translate_unavailable("数据库", resource, exc) from exc
 
 
 def get_redis_resource(request: Request) -> RedisResource:
@@ -88,12 +184,9 @@ def get_redis_resource(request: Request) -> RedisResource:
     资源由 lifespan 登记在 ``app.state.redis`` 上。
 
     :param request: 当前请求。
-    :raises RuntimeError: 应用未装配 Redis 资源 —— 装配流程异常。
+    :raises RuntimeError: 应用未装配 Redis 资源 —— 装配流程异常（500）。
     """
-    resource: RedisResource | None = getattr(request.app.state, "redis", None)
-    if resource is None:  # pragma: no cover - 应用未正确装配时的兜底
-        raise RuntimeError("应用未装配 Redis 资源 —— create_app() 装配流程异常")
-    return resource
+    return _resolve_resource(request, "redis", RedisResource, "Redis 资源")
 
 
 def get_redis_client(request: Request) -> Redis:
@@ -113,11 +206,6 @@ def get_redis_client(request: Request) -> Redis:
     从「查堆栈」开始，而实际只需要看一眼 ``EA_REDIS_URL``；
     503 的语义是「服务正常，依赖此刻不可用」，调用方重试有意义。
 
-    **与 ``get_session_factory()`` 的差别**：数据库是**事实来源**，
-    生产环境缺 ``EA_DATABASE_URL`` 直接拒绝启动 —— 因此数据库取不到
-    工厂只可能是**装配异常**，落 500 是对的（见
-    :func:`get_session_factory`）。
-
     :param request: 当前请求。
     :raises RuntimeError: 应用未装配 Redis 资源 —— 装配流程异常（500）。
     :raises DependencyUnavailableError: Redis 未启用或已释放（503）。
@@ -126,16 +214,37 @@ def get_redis_client(request: Request) -> Redis:
     try:
         return resource.client
     except RuntimeError as exc:
-        # RedisResource 用裸 RuntimeError 表达「不可用」——
-        # 基础设施层不该认识 HTTP 语义，转换在接入层做。
-        raise DependencyUnavailableError(
-            "Redis 未启用或已释放，相关能力当前不可用",
-            details={"原因": str(exc)},
-        ) from exc
+        raise _translate_unavailable("Redis", resource, exc) from exc
+
+
+def _translate_unavailable(
+    resource_label: str,
+    resource: ManagedResource,
+    reason: Exception,
+) -> DependencyUnavailableError:
+    """把资源的「不可用」翻译成统一错误契约（规格 §6.3）。
+
+    **两种状态同一个状态码，不同诊断理由**：
+
+    * 「未启用」→ 部署形态问题，看配置项；
+    * 「已释放」→ 生命周期阶段问题，看应用是否已关闭。
+
+    **错误信息不含堆栈、连接串、口令**
+    （``CLAUDE.md`` §4 红线 14；ADR-0021 D2）——
+    ``details`` 只承载基础设施层给出的**安全**reason文本。
+    """
+    if resource.state is ResourceState.RELEASED:
+        message = f"{resource_label}资源已释放，相关能力当前不可用"
+    else:
+        message = f"{resource_label}未启用，相关能力当前不可用"
+    return DependencyUnavailableError(message, details={"reason": str(reason)})
 
 
 __all__ = [
+    "get_current_phase",
     "get_database_resource",
+    "get_health_service",
+    "get_phase_tracker",
     "get_redis_client",
     "get_redis_resource",
     "get_request_id",

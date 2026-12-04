@@ -29,13 +29,13 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from enterprise_agent.application.api.lifespan import (
-    ManagedResource,
-    ResourceManager,
+from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
+from enterprise_agent.infrastructure.resource_sets import (
+    ProcessRole,
     build_resources,
     find_database_resource,
 )
-from enterprise_agent.infrastructure.config.settings import Settings
 
 __all__ = ["DatabaseSessionProvider"]
 
@@ -52,10 +52,13 @@ class DatabaseSessionProvider:
     def __init__(self, settings: Settings) -> None:
         """构造提供者（**不建立连接** —— 引擎是惰性的）。
 
+        **只请求数据库一个资源**（Worker 类角色，规格 §5.2）——
+        Worker 进程不顺带建立自己用不到的 Redis 客户端。
+
         :param settings: 进程配置。
         """
         self._manager = ResourceManager()
-        self._resources: list[ManagedResource] = build_resources(settings)
+        self._resources: list[ManagedResource] = build_resources(ProcessRole.WORKER, settings)
         for resource in self._resources:
             self._manager.add(resource)
         self._database = find_database_resource(self._resources)

@@ -2,7 +2,11 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-03
-- **修订**：2026-12-03 —— **Phase 0.5F-01**（Issue #56）**D5-3 补充**：错误重建路径改为
+- **修订**：2026-12-04 —— **Phase 0.7-01**：**D7 段落被
+  [ADR-0025](0025-health-check-readiness-model.md) 显式修订** —— liveness 立场不变；
+  readiness 纳入关键依赖连通性探测与进程阶段门控；Redis 仍为可选依赖，
+  但检查项以独立的 `optional` 分区呈现（**不参与**判定）。
+  2026-12-03 —— **Phase 0.5F-01**（Issue #56）**D5-3 补充**：错误重建路径改为
   `_redacted_details()` / `_aggregate_validation_error()`（字段级 + 模型级错误合并），
   模型级规则搬出 pydantic 校验器集中求值；顶层字段错误消息追加「（环境变量 `EA_XXX`）」。
   2026-12-03 —— **Phase 0.5F-01**（Issue #55）统一脱敏契约：
@@ -157,8 +161,8 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
   **两段释放都失败时抛的是 `aclose()` 的那个异常**，连接池的断开失败只记日志 ——
   `finally` 里抛出的异常会**替换** try 块的异常（原异常只剩 `__context__`），
   排障看到的会是清理期的噪音而不是真正的失败原因。
-- **登记位置**：`application/api/lifespan.py` 的 `build_resources()` 增
-  `RedisResource(settings)`，顺序为 `AppResources → DatabaseResource →
+- **登记位置**：**`infrastructure/resource_sets.py`** 的 `build_resources()` 增
+  `RedisResource(settings)`，顺序为 `DatabaseResource →
   RedisResource`（释放时逆序）；新增 `find_redis_resource()`，与
   `find_database_resource()` 同构。
 - **应用状态**：`app.state.redis`（与 `app.state.database` 对称）。
@@ -179,6 +183,14 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
   `DatabaseResource.redacted_url()` 同口径）—— redis-py 的客户端 repr 含明文口令，
   需要在日志里标识连的是哪个 Redis 时走这个出口，**不要** `repr(client)`。
   它不是业务访问能力，不属于上面的最小集。
+
+> **修订**：2026-12-04 —— **Phase 0.6-01**（Issue #62～#71）**D4 补充**：
+> 登记位置由 `application/api/lifespan.py` **下沉**到
+> `infrastructure/resource_sets.py` —— 资源集合构建入口随编排器一并下沉到
+> 基础设施层（`application/api/lifespan.py` 已删除）。
+> 同时 `AppResources` 这一层已不再单独存在（基础设施资源不再经由接入层聚合），
+> 登记顺序简化为 `DatabaseResource → RedisResource`。
+> **决策本身（登记 `ManagedResource`、惰性建连、幂等 start/stop）不变。**
 
 **替代方案**：
 
@@ -230,6 +242,20 @@ Pub/Sub 通知，Redis 丢失通知后由 PostgreSQL 补发）。在动业务之
 | 把 Redis 纳入 readiness（本阶段） | Redis 当前不承载必需能力；会让 Redis 抖动造成无谓摘流，并给每次健康检查加一次往返延迟 |
 | 把 Redis 纳入 liveness | liveness 判定的语义是「进程是否正常」；外部依赖故障会让编排系统反复重启一个其实能服务的进程 |
 | readiness 里给 Redis 单列一项「非必需」 | 响应体里出现一个永远不影响判定的项，只会让人误以为它在起作用 |
+
+> **修订（2026-12-04 · Phase 0.7-01）**：本决策 D7 的**原表述全部保留**以便追溯，
+> 但已由 [ADR-0025](0025-health-check-readiness-model.md) **显式修订**：
+>
+> - **liveness 部分完全保留** —— 恒 200、零外部依赖判定，不做任何改动。
+> - **readiness 部分修订** —— 本阶段起 readiness 纳入**关键依赖**的连通性探测
+>   （PostgreSQL 为关键依赖），并引入**进程阶段**门控；
+>   「readiness 零远端 IO」的立场不再成立（Phase 0.6-01 §5.4 同步修订）。
+> - **Redis 部分实质保留 + 字面修订** —— Redis 仍是**可选依赖**，
+>   探测失败**不参与**就绪判定（readiness 仍 200）；
+>   变化是 Redis 检查项**出现在响应中**，但放在**独立的 `optional` 分区**，
+>   与判定项 `checks` **物理隔离** —— 该分区隔离正面回应了上表「单列一项非必需」
+>   的原始顾虑。
+> - 「每次往返引入延迟」的顾虑由 **TTL 缓存 + 并发合并**消解（见 ADR-0025 D6）。
 
 ## 影响
 

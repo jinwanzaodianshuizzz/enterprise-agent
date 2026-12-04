@@ -20,18 +20,21 @@
 
 | 内部编号 | Issue | 标题 | 阻塞于（Blocked by） | 实现状态 |
 |---|---|---|---|---|
-| `EA-05F01-T01` | [#55](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/55) | 机密字段类型驱动与脱敏契约统一（含可打印配置视图） | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T02` | [#56](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/56) | 校验错误可定位与多错聚合 | #55 | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T03` | [#57](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/57) | 环境隔离矩阵与两条启动期护栏 | #55 | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T04` | [#58](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/58) | 进程内单一配置实例（装配改造） | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T05` | [#59](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/59) | 编排层与应用侧变量映射与模板样例 | 无（可立即开始） | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T06` | [#60](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/60) | 配置一致性守护（模板对齐 / 逐字段脱敏 / 环境变量读取守卫） | #55、#57 | 已实现（待评审 / 待负责人关票） |
-| `EA-05F01-T07` | [#61](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/61) | 阶段文档与索引同步 | #55 ~ #60 全部 | 已实现（待评审 / 待负责人关票） |
+| `EA-05F01-T01` | [#55](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/55) | 机密字段类型驱动与脱敏契约统一（含可打印配置视图） | 无（可立即开始） | **已实现并关票**（`08f80ef`） |
+| `EA-05F01-T02` | [#56](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/56) | 校验错误可定位与多错聚合 | #55 | **已实现并关票**（`08f80ef`） |
+| `EA-05F01-T03` | [#57](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/57) | 环境隔离矩阵与两条启动期护栏 | #55 | **已实现并关票**（`08f80ef`） |
+| `EA-05F01-T04` | [#58](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/58) | 进程内单一配置实例（装配改造） | 无（可立即开始） | **已实现并关票**（`08f80ef`） |
+| `EA-05F01-T05` | [#59](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/59) | 编排层与应用侧变量映射与模板样例 | 无（可立即开始） | **已实现并关票**（`08f80ef`） |
+| `EA-05F01-T06` | [#60](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/60) | 配置一致性守护（模板对齐 / 逐字段脱敏 / 环境变量读取守卫） | #55、#57 | **已实现并关票**（`08f80ef`） |
+| `EA-05F01-T07` | [#61](https://github.com/jinwanzaodianshuizzz/enterprise-agent/issues/61) | 阶段文档与索引同步 | #55 ~ #60 全部 | **已实现并关票**（`08f80ef`） |
 
 > 「实现状态」记录**仓库工作区**的实际进度，与 Issue 的 open/closed 状态**独立** ——
 > 票的关闭由项目负责人决定，不由实现者代办。
 >
 > 全部 7 张票标签为 `ready-for-agent`（规格已定案，票面已拆分完毕）。
+>
+> **全部 7 张票已于 2026-12-04 由项目负责人决定关票**（含规格票 #46），
+> 每票均已附「关票说明」评论（落地文件 / 提交 / 验收结果）。
 > 阻塞边使用 GitHub **原生 issue 依赖**，可直接在 issue 页面上看到。
 
 ---

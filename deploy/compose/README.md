@@ -80,6 +80,40 @@ docker compose -f deploy/compose/compose.yaml config --quiet
 psql "postgresql://enterprise_agent:<口令>@127.0.0.1:5432/enterprise_agent"
 ```
 
+## 容器健康检查约定
+
+**容器健康 ≠ 应用就绪** —— 这是两件事，判据不同，处置也不同。
+
+| | 容器 healthcheck | 应用 readiness（`/health/ready`） |
+|---|---|---|
+| 问的问题 | 这个**容器进程**还活着吗 | 这个**应用**现在能接业务流量吗 |
+| 判定依据 | 容器内的一条本地命令 | 进程阶段 + 关键依赖的连通性探测 |
+| 失败后果 | 编排系统**重启**容器 | 编排系统**摘流量**（**不重启**） |
+| 涉及依赖 | 只看容器自身 | 看关键依赖（PostgreSQL 等） |
+
+**本栈的服务**（PostgreSQL / Redis / RabbitMQ / MinIO / Milvus / etcd）都是
+**基础设施容器**，它们各自的 healthcheck 判的是「**这个服务自己**是否可用」，
+与应用的 readiness 无关。
+
+**应用容器将来落地时的约定**（Phase 1 之后）：
+
+- 应用容器的 healthcheck **只用 liveness**（`GET /health/live`）——
+  恒 200、零外部依赖判定。**绝不用 readiness 做容器健康检查**：
+  数据库宕机时 readiness 会变 503，若据此判定容器不健康，编排系统会反复重启
+  应用 —— 而重启也连不上数据库，只会把「摘流量」变成「无限重启」。
+- **readiness 失败不触发容器重启**，只用于摘流量。
+- `depends_on` 一律用 `condition: service_healthy`（而不是裸列表）：
+  裸列表只保证「启动顺序」，不保证「**已就绪**」。
+- 每个 healthcheck 必须写全 `test` / `interval` / `timeout` / `retries` /
+  **`start_period`** —— `start_period` 给出启动窗口内的失败豁免，
+  没有它，编排会在启动窗口内误判。
+- 编排配置**一律用规范路径** `/health/live`、`/health/ready`；
+  `/healthz`、`/readyz` 是 ADR-0021 D1 保留的**弃用别名**，仅供既有配置兼容。
+
+上述约定由 `backend/tests/unit/test_compose_healthchecks.py` 静态守护
+（解析 `compose.yaml` 与 `compose.test.yaml`，断言每个服务都定义了 healthcheck
+且字段齐全、`depends_on` 使用 `service_healthy`）。
+
 ## 数据库初始化
 
 `scripts/` 已**只读**挂载到 postgres 容器的 `/scripts`：

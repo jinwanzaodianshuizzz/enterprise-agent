@@ -54,8 +54,9 @@ Phase 1 要接入 Runtime 的 Task / Run / Event 状态表（PostgreSQL 是状�
 
 ### D3 —— 连接池挂在 lifespan 上，但**不主动建连**
 
-- 数据库连接池以 `ManagedResource` 的形式登记进 `application/api/lifespan.py` 的
-  `build_resources()`，进程退出时随 lifespan 释放（`dispose`）。
+- 数据库连接池以 `ManagedResource` 的形式登记进
+  **`infrastructure/resource_sets.py` 的 `build_resources()`**（资源集合的**唯一构建入口**），
+  进程退出时随 lifespan 释放（`dispose`）。
 - **`start()` 只建立引擎对象，不建立连接** —— SQLAlchemy 的连接池是惰性的，
   真正的 TCP 连接发生在第一次执行语句时。沿用 Phase 0.4A 的结论：
   *基础设施故障不被放大成接入层故障*（`CLAUDE.md` §8「lifespan 不建立任何外部连接」的
@@ -63,6 +64,13 @@ Phase 1 要接入 Runtime 的 Task / Run / Event 状态表（PostgreSQL 是状�
 - **生产环境缺少 `EA_DATABASE_URL` 时直接拒绝启动** —— 缺配置属于配置错误，
   应当在启动阶段暴露，而不是等第一次查询。
 - 未配置连接串时（开发 / 测试）数据库资源保持「未启用」状态，不报错、不建引擎。
+
+> **修订**：2026-12-04 —— **Phase 0.6-01**（Issue #62～#71）**D3 补充**：
+> 资源集合的构建入口由 `application/api/lifespan.py` **下沉**到
+> `infrastructure/resource_sets.py` —— 集合里装的都是基础设施层的资源，
+> 由基础设施层负责创建它们；接入层与组合层只负责**按进程角色挑选**并持有。
+> `application/api/lifespan.py` 已删除，应用层只保留 FastAPI 装配职责。
+> **决策本身（登记 `ManagedResource`、惰性建连、生产缺配置拒绝启动）不变。**
 
 ### D4 —— 事务边界显式：写走 `transaction()`，读走 `read_session()`
 

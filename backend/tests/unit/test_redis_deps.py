@@ -108,11 +108,19 @@ async def test_装配就绪时取到真实客户端() -> None:
 
 @pytest.mark.asyncio
 async def test_既有数据库依赖不受影响() -> None:
-    """新增 Redis 依赖**不回退**既有的数据库依赖语义。"""
+    """新增 Redis 依赖**不回退**既有的数据库依赖语义。
+
+    **未配置时同为 503**（Phase 0.6-01 · EA-0601-T04 · Issue #66）——
+    「未配置」与「已释放」都是部署形态 / 生命周期阶段，不是代码缺陷；
+    统一错误契约推广到**所有**访问器（规格 §6.3）。
+    """
     app = create_app(settings.build_app_settings())
 
     async with LifespanManager(app):
         # 未配置连接串 → 数据库资源保持「未启用」，取工厂明确报错。
         assert app.state.database.configured is False
-        with pytest.raises(RuntimeError):
+        with pytest.raises(DependencyUnavailableError) as 异常:
             get_session_factory(_请求(app))
+
+    assert 异常.value.http_status_code == 503
+    assert 异常.value.code == "DEPENDENCY_UNAVAILABLE"

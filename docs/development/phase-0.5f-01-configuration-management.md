@@ -1,6 +1,6 @@
 # Phase 0.5F-01 — 统一配置管理与环境配置规范
 
-- **状态**：**已实施**（工单 #55 ~ #61 全部落地；实际测试结果见文末「实施结果」）
+- **状态**：**已实施并关票**（工单 #55 ~ #61 与规格票 #46 已于 2026-12-04 关闭；实际测试结果见文末「实施结果」）
 - **关联 ADR**：[ADR-0020](../adr/0020-fastapi-application-skeleton.md)（FastAPI 应用骨架 —— 配置入口、`EA_` 前缀、`.env` 不加载的裁决）、
   [ADR-0021](../adr/0021-fastapi-skeleton-supplementary-decisions.md)（骨架补充决策 —— `env_file=None`、错误信封）、
   [ADR-0022](../adr/0022-database-access-foundation.md)（数据库访问基础层 —— 连接串整体按机密承载、生产必填）、

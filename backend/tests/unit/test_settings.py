@@ -50,6 +50,40 @@ def test_环境变量可覆盖配置(monkeypatch: pytest.MonkeyPatch) -> None:
     assert 配置.environment is Environment.TESTING
 
 
+def test_健康检查配置项取默认值() -> None:
+    """健康检查的两个配置项有**明确的默认值**（规格 §6.1）。
+
+    默认值直接决定「探测多久算超时」「结果缓存多久」——
+    没有默认值就等于每次判定都要人肉传参。
+    """
+    配置 = Settings()
+
+    assert 配置.health_probe_timeout_seconds == 2.0
+    assert 配置.health_probe_cache_ttl_seconds == 5.0
+
+
+def test_健康检查配置项可由环境变量覆盖(monkeypatch: pytest.MonkeyPatch) -> None:
+    """两个配置项都能由 ``EA_*`` 环境变量覆盖。"""
+    monkeypatch.setenv("EA_HEALTH_PROBE_TIMEOUT_SECONDS", "3.5")
+    monkeypatch.setenv("EA_HEALTH_PROBE_CACHE_TTL_SECONDS", "0")
+
+    配置 = Settings()
+
+    assert 配置.health_probe_timeout_seconds == 3.5
+    assert 配置.health_probe_cache_ttl_seconds == 0.0
+
+
+def test_健康检查配置项留空视为未设置(monkeypatch: pytest.MonkeyPatch) -> None:
+    """留空 = 未设置 = 取默认值 —— 与全局「任何变量留空 = 未设置」一致。"""
+    monkeypatch.setenv("EA_HEALTH_PROBE_TIMEOUT_SECONDS", "")
+    monkeypatch.setenv("EA_HEALTH_PROBE_CACHE_TTL_SECONDS", "")
+
+    配置 = Settings()
+
+    assert 配置.health_probe_timeout_seconds == 2.0
+    assert 配置.health_probe_cache_ttl_seconds == 5.0
+
+
 def test_构造参数优先于环境变量(monkeypatch: pytest.MonkeyPatch) -> None:
     """显式构造的参数优先级最高 —— 测试据此拿到确定性配置。"""
     monkeypatch.setenv("EA_PORT", "9001")

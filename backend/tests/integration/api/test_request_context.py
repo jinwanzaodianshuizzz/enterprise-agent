@@ -414,12 +414,22 @@ async def test_T11_探针路由行为不变且仍带请求头(契约应用: Fast
     """T11：四个探针路径都正常返回，且**仍带请求头**。
 
     部署侧的探针配置无需调整 —— 上下文机制不得影响探针。
+
+    **状态码口径（Phase 0.7-01）**：存活探针恒 200；就绪探针在**未进入
+    lifespan** 时为 503（阶段 ``INITIALIZING`` → 不就绪）。断言按
+    「存活 200 / 就绪 503」分别写，不笼统断言「都是 200」。
     """
     async with asgi_client(契约应用) as 客户端:
-        for 路径 in ("/health/live", "/health/ready", "/healthz", "/readyz"):
+        for 路径 in ("/health/live", "/healthz"):
             响应 = await 客户端.get(路径)
 
             assert 响应.status_code == 200, f"{路径} 状态码异常"
+            assert 请求ID正则.fullmatch(响应.headers.get("x-request-id", ""))
+
+        for 路径 in ("/health/ready", "/readyz"):
+            响应 = await 客户端.get(路径)
+
+            assert 响应.status_code == 503, f"{路径} 状态码异常"
             assert 请求ID正则.fullmatch(响应.headers.get("x-request-id", ""))
 
 

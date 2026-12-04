@@ -12,9 +12,11 @@
 另附三条同源规则：源码中不得出现 ``create_all`` / ``drop_all``；
 依赖声明中不得出现 Alembic；动态导入必须**显式登记**。
 
-**第五条规则（Redis SDK 归属唯一）**：``redis`` 的 import **只允许**出现在
-``infrastructure/redis/**`` —— 覆盖**全部**被扫描位置（业务包 / ``shared/`` /
-其它基础设施子包 / 组合层 ``apps/``）。规则一只覆盖业务包，而 ``shared/``
+**第五条规则（SDK 归属唯一）**：由 :data:`SDK归属表` **数据驱动** ——
+每个第三方 SDK 顶层包名登记**唯一合法归属路径**；**未登记**的第三方
+SDK 导入同样判失败（「先用再说」不构成放行）。
+覆盖**全部**被扫描位置（业务包 / ``shared/`` / 其它基础设施子包 / 组合层 ``apps/``）。
+规则一只覆盖业务包，而 ``shared/``
 与 ``apps/`` 同样能自建裸 ``ConnectionPool`` 绕过
 :class:`~enterprise_agent.infrastructure.redis.client.RedactedConnectionPool`
 的 ``repr`` 脱敏 —— 明文口令进日志（``CLAUDE.md`` §4 红线 11 / 14）。
@@ -26,10 +28,16 @@
 
 **为什么不误伤 SQLAlchemy**：CLAUDE.md §2 已把 **ORM = SQLAlchemy Async**
 列为已确定技术栈 —— ORM 是工程内的一等公民，不是被封装的外部 SDK。
-因此业务包 import ``sqlalchemy`` 是**合规**的（Spec D10）。
+因此业务包 import ``sqlalchemy`` 是**合规**的（Spec D10）——
+它在归属表里登记为「通用库」，允许出现在任何位置。
 
 **``TYPE_CHECKING`` 块中的 import 同样计入**：那只是把违规推迟到类型检查期，
 运行时一样会被执行。
+
+**第八条规则（连接池参数不得硬编码）**：连接池大小、溢出上限、等待超时等
+参数**只允许**来自进程配置 —— 出现字面量即判失败。
+池参数一旦写死在代码里，就出现了**第二个配置来源**（与规则七同源的问题）：
+改配置不生效、且不同部署形态被迫共用同一个池。
 
 **第六条规则（``shared/`` 不得越层依赖）**：``shared/`` 是分层图上**最底层**的
 通用基础类型层 —— 它不得 import ``application`` / ``runtime`` / ``harness`` /
@@ -51,12 +59,15 @@
 from __future__ import annotations
 
 import ast
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from enterprise_agent.infrastructure.future_contracts import FUTURE_RESOURCE_CONTRACTS
 
 pytestmark = pytest.mark.unit
 
@@ -70,12 +81,70 @@ pytestmark = pytest.mark.unit
 #: **模块路径**，与被导入的具体名字无关。
 #:
 #: **Redis SDK 不在此列**：它的归属约束更强（唯一归属，见
-#: :data:`Redis归属路径段` 与规则五），由规则五统一管 —— 否则同一次违规
+#: :data:`SDK归属表` 与规则五），由规则五统一管 —— 否则同一次违规
 #: 会被两条规则各报一次，噪音淹没真问题。
 禁用驱动 = frozenset({"psycopg", "psycopg2", "asyncpg"})
 
-#: Redis SDK 的**唯一合法归属**（ADR-0024 D5-5）：``infrastructure/redis/``。
-Redis归属路径段 = ("infrastructure", "redis")
+@dataclass(frozen=True)
+class SDK归属:
+    """一条 **SDK 归属记录**（规则五的表结构）。
+
+    * ``SDK`` —— 第三方 SDK 的**顶层包名**（判定只看它，与被导入的
+      具体名字无关）。
+    * ``归属路径段`` —— **唯一合法归属**的包路径段；``None`` 表示
+      **通用库**，允许出现在任何位置（但仍须**登记**）。
+    * ``已落地`` —— 依赖**尚未落地**的预留条目：``False`` 时
+      **不参与越界判定**（依赖都还没装，自然不会有人 import 它 ——
+      不误报），但**仍算已登记**。
+    """
+
+    SDK: str
+    归属路径段: tuple[str, ...] | None = None
+    已落地: bool = True
+
+
+#: **SDK 归属表** —— 第三方 SDK 顶层包名 → 唯一合法归属。
+#:
+#: **数据驱动**：新增基础设施时**必须先在表中登记**；未登记的第三方
+#: SDK 导入一律判失败（规则五的第二段判定）。
+#:
+#: * **受限 SDK**（``归属路径段`` 非空）—— 只能出现在登记的路径下。
+#:   Redis SDK 只能落在 ``infrastructure/redis/``（ADR-0024 D5-5）：
+#:   别处自建裸 ``ConnectionPool`` 会绕过 ``repr`` 脱敏，
+#:   明文口令进日志（``CLAUDE.md`` §4 红线 11 / 14）。
+#: * **通用库**（``归属路径段`` 为 ``None``）—— 允许出现在任何位置，
+#:   但必须登记 —— 登记本身就是一次「这个依赖确实是我们要的」的评审。
+#: * **预留条目**（``已落地=False``）—— 依赖尚未落地，不参与越界判定。
+SDK归属表: dict[str, SDK归属] = {
+    # —— 受限 SDK：唯一合法归属 ——
+    "redis": SDK归属("redis", ("infrastructure", "redis")),
+    "psycopg": SDK归属("psycopg", ("infrastructure", "database")),
+    "psycopg2": SDK归属("psycopg2", ("infrastructure", "database")),
+    "asyncpg": SDK归属("asyncpg", ("infrastructure", "database")),
+    # —— 通用第三方库：允许任意位置，但必须登记 ——
+    "fastapi": SDK归属("fastapi"),
+    "starlette": SDK归属("starlette"),
+    "pydantic": SDK归属("pydantic"),
+    "pydantic_core": SDK归属("pydantic_core"),
+    "pydantic_settings": SDK归属("pydantic_settings"),
+    "sqlalchemy": SDK归属("sqlalchemy"),
+    "uvicorn": SDK归属("uvicorn"),
+    "uuid6": SDK归属("uuid6"),
+}
+
+# —— 预留条目（依赖尚未落地）：**由未来资源接入契约派生** ——
+#
+# **单一来源**：预留条目不在这张表里手写，而是从
+# :data:`~enterprise_agent.infrastructure.future_contracts.FUTURE_RESOURCE_CONTRACTS`
+# 派生 —— 契约是「将来接入时必须满足什么」的唯一评审点，
+# 两处各写一份必然漂移（契约改了归属路径，守卫表却没改）。
+#
+# 依赖尚未落地 → ``已落地=False`` → 不参与越界判定，也不算「未登记」。
+for _契约 in FUTURE_RESOURCE_CONTRACTS.values():
+    SDK归属表[_契约.sdk] = SDK归属(_契约.sdk, _契约.owner_path, 已落地=False)
+
+#: 工程**内部**的顶层包名 —— 不属于第三方 SDK。
+内部顶层包 = frozenset({"enterprise_agent", "apps"})
 
 #: 基础设施层**不得**反向依赖的业务层包名。
 业务层包名 = frozenset({"application", "runtime", "harness"})
@@ -262,8 +331,31 @@ def 规则一_业务包不得直连驱动(路径: Path, 源码: str) -> list[违
     return 违规
 
 
-def 规则五_Redis归属唯一(路径: Path, 源码: str) -> list[违规记录]:
-    """Redis SDK 的 import **只允许**出现在 ``infrastructure/redis/`` 下。
+def _是第三方导入(记录: 导入记录) -> bool:
+    """判断一条 import 是否指向**第三方**（非标准库、非工程内部）。
+
+    * **相对导入** → 工程内部，不算第三方；
+    * **工程内部顶层包**（``enterprise_agent`` / ``apps``）→ 不算；
+    * **标准库**（``sys.stdlib_module_names``）→ 不算；
+    * 其余 → 第三方。
+    """
+    if 记录.相对层级 > 0:
+        return False
+    顶层 = 顶层模块(记录.模块)
+    if not 顶层:
+        return False
+    if 顶层 in 内部顶层包:
+        return False
+    return 顶层 not in sys.stdlib_module_names
+
+
+def 规则五_SDK归属唯一(路径: Path, 源码: str) -> list[违规记录]:
+    """受限 SDK 的 import **只允许**出现在登记的归属路径下。
+
+    **判定口径**：import 的**顶层包名**命中归属表且该条目**受限**
+    （``归属路径段`` 非空）即判定 —— 与被导入的具体名字无关
+    （``import redis`` / ``import redis.asyncio`` /
+    ``from redis.asyncio import Redis`` 一律算）。
 
     **为什么需要这条独立规则**：规则一只覆盖业务包（``runtime`` /
     ``application`` / ``harness``），而 ``shared/``、``apps/``（组合层）
@@ -273,24 +365,54 @@ def 规则五_Redis归属唯一(路径: Path, 源码: str) -> list[违规记录]
     的 ``repr`` 脱敏：一次 ``logger.debug("pool=%s", pool)`` 就把明文口令
     写进日志（``CLAUDE.md`` §4 红线 11 / 14）。
 
-    **判定口径**：import 的**顶层包名**是 ``redis`` 即命中
-    （``import redis`` / ``import redis.asyncio`` /
-    ``from redis.asyncio import Redis`` 一律算），与被导入的具体名字无关。
+    **不与规则一重复报告**：``psycopg`` 一类底层驱动在业务包中的越界
+    已由规则一报告 —— 同一次违规被两条规则各报一次，噪音淹没真问题。
+    规则一**不覆盖**的位置（``shared/`` / 组合层 / 其它基础设施子包）
+    则由本规则报出 —— 那是规则一的缺口，不是重复。
     """
     违规: list[违规记录] = []
     for 记录 in 收集导入(源码):
-        if 顶层模块(记录.模块) != "redis":
+        顶层 = 顶层模块(记录.模块)
+        条目 = SDK归属表.get(顶层)
+        if 条目 is None or 条目.归属路径段 is None or not 条目.已落地:
             continue
-        if 归属路径段(路径)[: len(Redis归属路径段)] == Redis归属路径段:
+        if 归属路径段(路径)[: len(条目.归属路径段)] == 条目.归属路径段:
+            continue
+        if 顶层 in 禁用驱动 and 是业务包文件(路径):
+            continue  # 规则一已报
+        违规.append(
+            违规记录(
+                规则="SDK 归属越界",
+                位置=f"{路径}:{记录.行号}",
+                说明=(
+                    f"{顶层} SDK 的 import 只允许出现在 "
+                    f"{'/'.join(条目.归属路径段)}/ 下 —— 此处 import {记录.模块}"
+                ),
+            )
+        )
+    return 违规
+
+
+def 规则五_未登记第三方SDK(路径: Path, 源码: str) -> list[违规记录]:
+    """**未登记**的第三方 SDK 导入一律判失败。
+
+    **为什么**：归属表是「这个依赖我们确实要用」的**唯一评审点**。
+    未登记就用，等于绕过评审 —— 「先用再说」在本仓库不成立。
+    """
+    违规: list[违规记录] = []
+    for 记录 in 收集导入(源码):
+        if not _是第三方导入(记录):
+            continue
+        顶层 = 顶层模块(记录.模块)
+        if 顶层 in SDK归属表:
             continue
         违规.append(
             违规记录(
-                规则="Redis SDK 归属越界",
+                规则="第三方 SDK 未登记",
                 位置=f"{路径}:{记录.行号}",
                 说明=(
-                    f"Redis SDK 的 import 只允许出现在 "
-                    f"{'/'.join(Redis归属路径段)}/ 下（ADR-0024 D5-5）—— "
-                    f"此处 import {记录.模块}"
+                    f"第三方 SDK {顶层} 未在 SDK 归属表中登记 —— "
+                    "新增依赖必须先登记归属（受限 SDK 还要登记唯一合法路径）"
                 ),
             )
         )
@@ -661,8 +783,164 @@ def 规则七_禁止直读环境变量(路径: Path, 源码: str) -> list[违规
     return 违规
 
 
-def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违规记录]:
-    """扫描目录下的全部 ``.py`` 文件，返回全部违规。"""
+# --------------------------------------------------------------------------------------
+# 规则八：连接池参数不得硬编码（Phase 0.6-01 · EA-0601-T06 · Issue #68）
+# --------------------------------------------------------------------------------------
+
+#: **连接池参数** —— 只允许来自进程配置。
+#:
+#: 覆盖 SQLAlchemy（``pool_size`` / ``max_overflow`` / ``pool_timeout`` /
+#: ``pool_recycle`` / ``connect_timeout``）与 redis-py（``max_connections`` /
+#: ``socket_connect_timeout`` / ``socket_timeout`` / ``health_check_interval``）。
+#:
+#: **为什么禁**：池参数写死在代码里 = 长出**第二个配置来源**
+#: （与规则七同源的问题）—— 改配置不生效，且不同部署形态被迫共用同一个池。
+连接池参数 = frozenset(
+    {
+        "pool_size",
+        "max_overflow",
+        "pool_timeout",
+        "pool_recycle",
+        "connect_timeout",
+        "max_connections",
+        "socket_connect_timeout",
+        "socket_timeout",
+        "health_check_interval",
+    }
+)
+
+
+def _是数值字面量(节点: ast.expr) -> bool:
+    """判断一个节点是否为**数值字面量**。
+
+    **布尔不算数值** —— ``True`` / ``False`` 是 ``bool``，
+    而 ``bool`` 是 ``int`` 的子类，不排除就会把开关参数误判成池参数。
+    """
+    return (
+        isinstance(节点, ast.Constant)
+        and isinstance(节点.value, (int, float))
+        and not isinstance(节点.value, bool)
+    )
+
+
+def 规则八_连接池参数不得硬编码(路径: Path, 源码: str) -> list[违规记录]:
+    """连接池参数**只允许**来自进程配置 —— 出现字面量即判失败。
+
+    **判定两种形态**：
+
+    * **关键字实参**：``create_async_engine(url, pool_size=5)``；
+    * **字典字面量**：``connect_args={"connect_timeout": 10}``
+      （SQLAlchemy 的连接参数走字典，不走关键字）。
+
+    **不误伤配置项的默认值**：``Settings`` 里的
+    ``database_pool_size: int = 5`` 是**配置默认值**（合法的单一来源），
+    它既不是调用实参也不是字典字面量 —— 判定口径因此不受影响。
+    """
+    违规: list[违规记录] = []
+    树 = _解析(源码)
+    for 节点 in ast.walk(树):
+        if isinstance(节点, ast.Call):
+            for 关键字 in 节点.keywords:
+                if 关键字.arg in 连接池参数 and _是数值字面量(关键字.value):
+                    违规.append(
+                        违规记录(
+                            规则="连接池参数硬编码",
+                            位置=f"{路径}:{getattr(节点, 'lineno', 0)}",
+                            说明=(
+                                f"连接池参数 {关键字.arg} 不得写死 —— "
+                                "只允许来自进程配置（Settings）"
+                            ),
+                        )
+                    )
+        elif isinstance(节点, ast.Dict):
+            for 键, 值 in zip(节点.keys, 节点.values, strict=True):
+                if (
+                    isinstance(键, ast.Constant)
+                    and isinstance(键.value, str)
+                    and 键.value in 连接池参数
+                    and _是数值字面量(值)
+                ):
+                    违规.append(
+                        违规记录(
+                            规则="连接池参数硬编码",
+                            位置=f"{路径}:{getattr(节点, 'lineno', 0)}",
+                            说明=(
+                                f"连接池参数 {键.value} 不得写死 —— "
+                                "只允许来自进程配置（Settings）"
+                            ),
+                        )
+                    )
+    return 违规
+
+
+# --------------------------------------------------------------------------------------
+# 规则九：生产代码的标识符必须用英文（Phase 0.7-01）
+# --------------------------------------------------------------------------------------
+
+#: CJK 统一表意文字区 —— 标识符里出现这些字符即判违规。
+_CJK起 = "一"
+_CJK止 = "鿿"
+
+
+def _含中文(名字: str) -> bool:
+    """标识符里是否含中文字符。"""
+    return any(_CJK起 <= 字 <= _CJK止 for 字 in 名字)
+
+
+def 规则九_生产标识符必须英文(路径: Path, 源码: str) -> list[违规记录]:
+    """**生产代码的标识符一律用英文** —— 出现中文标识符即判失败。
+
+    **为什么需要这条规则**（``CLAUDE.md`` / ``pyproject.toml`` 的
+    ``per-file-ignores`` 注释）：测试代码统一使用中文标识符（用例名即
+    断言意图），**生产代码的标识符一律用英文** —— 生产代码是团队协作
+    与外部阅读的界面，混用两套命名会让「哪条约束适用于哪里」失焦。
+
+    **判定范围**：函数名 / 类名 / 参数名 / 赋值目标 / 属性名 / 导入别名。
+    **不判定字符串字面量与注释** —— 中文文案、日志文本、文档字符串
+    全部合法（这也是为什么用 AST 而不是文本 grep）。
+    """
+    违规: list[违规记录] = []
+    树 = _解析(源码)
+    for 节点 in ast.walk(树):
+        候选: list[str] = []
+        if isinstance(节点, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            候选.append(节点.name)
+        elif isinstance(节点, ast.arg):
+            候选.append(节点.arg)
+        elif isinstance(节点, ast.Name) and isinstance(节点.ctx, ast.Store):
+            候选.append(节点.id)
+        elif isinstance(节点, ast.Attribute):
+            候选.append(节点.attr)
+        elif isinstance(节点, ast.alias):
+            候选.append(节点.asname or 节点.name.split(".")[0])
+        for 名字 in 候选:
+            if _含中文(名字):
+                违规.append(
+                    违规记录(
+                        规则="生产标识符含中文",
+                        位置=f"{路径}:{getattr(节点, 'lineno', 0)}",
+                        说明=f"标识符 {名字!r} 含中文 —— 生产代码标识符一律用英文",
+                    )
+                )
+    return 违规
+
+
+def 扫描目录(
+    根: Path,
+    白名单: Mapping[str, frozenset[str]],
+    *,
+    检查标识符: bool,
+) -> list[违规记录]:
+    """扫描目录下的全部 ``.py`` 文件，返回全部违规。
+
+    :param 检查标识符: 是否启用**规则九**（生产标识符必须英文）。
+        规则九只对**生产代码**成立 —— 测试代码按 ``pyproject.toml``
+        的 ``per-file-ignores`` 统一使用中文标识符。
+
+        **这个参数没有默认值 —— 必须显式声明**。给了默认值 ``False``，
+        真实源码树哨兵一旦忘记传 ``True``，规则九就**静默失效**，
+        而哨兵依然绿灯 —— 守卫失去作用却不留痕迹。
+    """
     违规: list[违规记录] = []
     for 路径 in sorted(根.rglob("*.py")):
         源码 = 路径.read_text(encoding="utf-8")
@@ -670,9 +948,13 @@ def 扫描目录(根: Path, 白名单: Mapping[str, frozenset[str]]) -> list[违
         违规.extend(规则二_基础设施不得反向依赖业务层(路径, 源码))
         违规.extend(规则三_禁止create_all与drop_all(源码, str(路径)))
         违规.extend(规则四_动态导入必须显式登记(路径, 源码, 白名单))
-        违规.extend(规则五_Redis归属唯一(路径, 源码))
+        违规.extend(规则五_SDK归属唯一(路径, 源码))
+        违规.extend(规则五_未登记第三方SDK(路径, 源码))
         违规.extend(规则六_shared不得越层依赖(路径, 源码))
         违规.extend(规则七_禁止直读环境变量(路径, 源码))
+        违规.extend(规则八_连接池参数不得硬编码(路径, 源码))
+        if 检查标识符:
+            违规.extend(规则九_生产标识符必须英文(路径, 源码))
     return 违规
 
 
@@ -773,10 +1055,10 @@ def test_规则五_业务包import_redis被检出(tmp_path: Path) -> None:
         "import redis\n",
     )
 
-    违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+    违规 = 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
     assert 违规, "业务包 import redis 未被检出"
-    assert 违规[0].规则 == "Redis SDK 归属越界"
+    assert 违规[0].规则 == "SDK 归属越界"
     assert "redis" in 违规[0].说明
 
 
@@ -791,7 +1073,7 @@ def test_规则五_业务包import_redis子模块同样被检出(tmp_path: Path)
             "bad.py",
             源码,
         )
-        违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+        违规 = 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
         assert 违规, f"{源码.strip()} 未被检出"
 
 
@@ -806,7 +1088,7 @@ def test_规则五_基础设施redis目录import_redis不违规(tmp_path: Path) 
         "from redis.asyncio import Redis\n",
     )
 
-    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
 
 
 def test_规则五_业务包经基础设施层引用Redis类型不违规(tmp_path: Path) -> None:
@@ -821,7 +1103,7 @@ def test_规则五_业务包经基础设施层引用Redis类型不违规(tmp_pat
         "from enterprise_agent.infrastructure.redis.client import Redis\n",
     )
 
-    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
 
 
 def test_规则五_shared包import_redis被检出(tmp_path: Path) -> None:
@@ -837,10 +1119,10 @@ def test_规则五_shared包import_redis被检出(tmp_path: Path) -> None:
         "import redis.asyncio\n",
     )
 
-    违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+    违规 = 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
     assert 违规, "shared 包 import redis 未被检出"
-    assert 违规[0].规则 == "Redis SDK 归属越界"
+    assert 违规[0].规则 == "SDK 归属越界"
 
 
 def test_规则五_组合层import_redis被检出(tmp_path: Path) -> None:
@@ -854,7 +1136,7 @@ def test_规则五_组合层import_redis被检出(tmp_path: Path) -> None:
         "from redis.asyncio import Redis\n",
     )
 
-    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
 
 def test_规则五_其它基础设施子包import_redis被检出(tmp_path: Path) -> None:
@@ -868,7 +1150,7 @@ def test_规则五_其它基础设施子包import_redis被检出(tmp_path: Path)
         "import redis\n",
     )
 
-    违规 = 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+    违规 = 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
     assert 违规, "其它基础设施子包 import redis 未被检出"
 
@@ -881,7 +1163,7 @@ def test_规则五_TYPE_CHECKING中的redis导入同样计入(tmp_path: Path) ->
         "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import redis\n",
     )
 
-    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8"))
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
 
 def test_规则五_提到redis的注释不误伤(tmp_path: Path) -> None:
@@ -892,7 +1174,7 @@ def test_规则五_提到redis的注释不误伤(tmp_path: Path) -> None:
         '"""本模块不直接使用 redis —— 走基础设施层。"""\n\n# 曾经用过 redis，后来移除\n',
     )
 
-    assert 规则五_Redis归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
 
 
 def test_TYPE_CHECKING标记本身正确() -> None:
@@ -1163,7 +1445,7 @@ def test_依赖声明中不得出现Alembic() -> None:
 
 def test_真实源码树无架构违规() -> None:
     """对**真实源码树**跑一遍全量判定 —— 作为回归哨兵。"""
-    违规 = 扫描目录(源码根, 动态导入白名单)
+    违规 = 扫描目录(源码根, 动态导入白名单, 检查标识符=True)
 
     assert 违规 == [], "架构违规:\n" + "\n".join(
         f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
@@ -1172,7 +1454,7 @@ def test_真实源码树无架构违规() -> None:
 
 def test_真实组合层无架构违规() -> None:
     """组合层（``apps/``）同样不得出现 ``create_all`` / 未登记的动态导入。"""
-    违规 = 扫描目录(组合层根, 动态导入白名单)
+    违规 = 扫描目录(组合层根, 动态导入白名单, 检查标识符=True)
 
     assert 违规 == [], "架构违规:\n" + "\n".join(
         f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
@@ -1190,7 +1472,7 @@ def test_扫描目录能检出注入的违规(tmp_path: Path) -> None:
         "import psycopg\n\nBase.metadata.create_all(engine)\n",
     )
 
-    违规 = 扫描目录(tmp_path, {})
+    违规 = 扫描目录(tmp_path, {}, 检查标识符=False)
 
     规则集 = {项.规则 for 项 in 违规}
     assert "业务包驱动直连" in 规则集
@@ -1349,7 +1631,7 @@ def test_规则六_扫描目录能检出注入的shared越层依赖(tmp_path: Pa
         "from enterprise_agent.application.api.deps import get_settings\n",
     )
 
-    违规 = 扫描目录(tmp_path, {})
+    违规 = 扫描目录(tmp_path, {}, 检查标识符=False)
 
     assert "shared 越层依赖" in {项.规则 for 项 in 违规}
 
@@ -1548,8 +1830,381 @@ def test_规则七_组合层直读被检出(tmp_path: Path) -> None:
 
 def test_规则七_真实源码树无直读环境变量() -> None:
     """回归哨兵 —— ``src/`` 与组合层内**零命中**（验收项 A1）。"""
-    违规 = 扫描目录(源码根, 动态导入白名单) + 扫描目录(组合层根, 动态导入白名单)
+    违规 = 扫描目录(
+        源码根, 动态导入白名单, 检查标识符=True
+    ) + 扫描目录(组合层根, 动态导入白名单, 检查标识符=True)
 
     assert 违规 == [], "架构违规:\n" + "\n".join(
         f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+# --------------------------------------------------------------------------------------
+# 规则五（数据驱动）：SDK 归属表（Phase 0.6-01 · EA-0601-T06 · Issue #68）
+# --------------------------------------------------------------------------------------
+
+
+def _受限条目() -> list[SDK归属]:
+    """返回归属表中**已落地且受限**的条目。
+
+    **通用库**（``归属路径段`` 为 ``None``）不参与越界判定，
+    **预留条目**（``已落地=False``）依赖尚未落地 —— 两者都不在此列。
+    """
+    return [
+        条目
+        for 条目 in SDK归属表.values()
+        if 条目.归属路径段 is not None and 条目.已落地
+    ]
+
+
+def test_规则五_归属表可登记多条() -> None:
+    """归属表是**数据驱动**的 —— 能登记多条，且受限条目不止一个。"""
+    assert len(SDK归属表) >= 2, "归属表应能容纳多条记录"
+    assert len(_受限条目()) >= 2, "受限 SDK（唯一归属）应不止一个"
+
+
+def test_规则五_每条受限记录的正例与反例(tmp_path: Path) -> None:
+    """**逐条**验证归属表：正确位置放行、越界位置检出。
+
+    **逐条**而不是抽样 —— 表是数据驱动的，抽样验证等于放任表里
+    其它条目出错。
+    """
+    for 条目 in _受限条目():
+        assert 条目.归属路径段 is not None
+        归属 = 条目.归属路径段
+
+        合法路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / 归属[0] / 归属[1] / "ok.py",
+            "ok.py",
+            f"import {条目.SDK}\n",
+        )
+        assert 规则五_SDK归属唯一(合法路径, 合法路径.read_text(encoding="utf-8")) == [], (
+            f"{条目.SDK} 在合法归属 {归属} 下被判违规"
+        )
+
+        越界路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / "shared" / "bad.py",
+            "bad.py",
+            f"import {条目.SDK}\n",
+        )
+        违规 = 规则五_SDK归属唯一(越界路径, 越界路径.read_text(encoding="utf-8"))
+        assert 违规, f"{条目.SDK} 在越界位置未被检出"
+        assert 违规[0].规则 == "SDK 归属越界"
+        assert 条目.SDK in 违规[0].说明
+
+
+def test_规则五_通用库允许出现在任意位置(tmp_path: Path) -> None:
+    """**通用库**（如 SQLAlchemy）登记后可出现在任何位置 —— 不误伤。
+
+    ORM 是工程内的一等公民（CLAUDE.md §2），业务包 import ``sqlalchemy``
+    是合规的（Spec D10）。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        "ok.py",
+        "from sqlalchemy import select\n",
+    )
+
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则五_预留条目不误报(tmp_path: Path) -> None:
+    """**依赖尚未落地**的预留条目 → 不参与越界判定，也不算「未登记」。
+
+    依赖都还没装，自然不会有人 import 它 —— 判违规等于误报。
+    """
+    预留 = [条目 for 条目 in SDK归属表.values() if not 条目.已落地]
+    assert 预留, "归属表应至少保留一条预留条目（依赖尚未落地）"
+
+    for 条目 in 预留:
+        路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / "shared" / "x.py",
+            "x.py",
+            f"import {条目.SDK}\n",
+        )
+        源码 = 路径.read_text(encoding="utf-8")
+        assert 规则五_SDK归属唯一(路径, 源码) == [], (
+            f"预留条目 {条目.SDK} 被判越界 —— 依赖尚未落地，不应误报"
+        )
+        assert 规则五_未登记第三方SDK(路径, 源码) == [], (
+            f"预留条目 {条目.SDK} 被判未登记 —— 预留条目同样算已登记"
+        )
+
+
+def test_规则五_预留条目与未来资源契约一一对应() -> None:
+    """预留条目**必须**来自未来资源接入契约 —— 契约与守卫表不得各写一份。
+
+    **为什么这是一条断言而不是约定**：两处各写一份必然漂移 ——
+    契约改了归属路径而守卫表没改，越界判定就会指向错误的目录。
+    """
+    契约SDK = {契约.sdk for 契约 in FUTURE_RESOURCE_CONTRACTS.values()}
+    预留SDK = {条目.SDK for 条目 in SDK归属表.values() if not 条目.已落地}
+
+    assert 预留SDK == 契约SDK, (
+        "预留条目与未来资源接入契约不一致 —— "
+        f"契约: {sorted(契约SDK)}，预留条目: {sorted(预留SDK)}"
+    )
+
+    # 归属路径也必须一致 —— 不只是 SDK 名字对得上。
+    for 契约 in FUTURE_RESOURCE_CONTRACTS.values():
+        条目 = SDK归属表[契约.sdk]
+        assert 条目.归属路径段 == 契约.owner_path, (
+            f"{契约.sdk} 的归属路径与契约不一致"
+        )
+
+
+def test_规则五_未登记第三方SDK被检出(tmp_path: Path) -> None:
+    """反例：未登记的第三方 SDK 导入 → 检出（「先用再说」不成立）。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        "bad.py",
+        "import pymongo\n",
+    )
+
+    违规 = 规则五_未登记第三方SDK(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "未登记的第三方 SDK 未被检出"
+    assert 违规[0].规则 == "第三方 SDK 未登记"
+    assert "pymongo" in 违规[0].说明
+
+
+def test_规则五_已登记的通用库不被判未登记(tmp_path: Path) -> None:
+    """正例：已登记的通用第三方库 → 不判未登记。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "application" / "ok.py",
+        "ok.py",
+        "from fastapi import FastAPI\n",
+    )
+
+    assert 规则五_未登记第三方SDK(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则五_标准库与工程内部导入不被判未登记(tmp_path: Path) -> None:
+    """正例：标准库与工程内部导入 → 不判未登记。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "shared" / "ok.py",
+        "ok.py",
+        "import json\n"
+        "from dataclasses import dataclass\n"
+        "from enterprise_agent.shared.enums import ErrorCategory\n",
+    )
+
+    assert 规则五_未登记第三方SDK(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则五_shared与组合层的驱动越界被检出(tmp_path: Path) -> None:
+    """反例：``shared/`` 与组合层 import 底层驱动 → 检出。
+
+    **这是规则一的缺口**：规则一只覆盖业务包，而 ``shared/`` 与组合层
+    同样能自建连接 —— 不补上，缺口就一直敞着。
+    """
+    for 目录 in (
+        tmp_path / "enterprise_agent" / "shared" / "bad.py",
+        tmp_path / "apps" / "api" / "bad.py",
+    ):
+        路径 = _写临时文件(目录, "bad.py", "import psycopg\n")
+        违规 = 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
+        assert 违规, f"{目录} 处的驱动越界未被检出"
+        assert 违规[0].规则 == "SDK 归属越界"
+
+
+def test_规则五_业务包的驱动越界由规则一报告而非重复报告(tmp_path: Path) -> None:
+    """反例：业务包 import 底层驱动 → **规则一**报告，规则五不重复报。
+
+    同一次违规被两条规则各报一次，噪音淹没真问题。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "bad.py",
+        "bad.py",
+        "import psycopg\n",
+    )
+    源码 = 路径.read_text(encoding="utf-8")
+
+    assert 规则一_业务包不得直连驱动(路径, 源码)
+    assert 规则五_SDK归属唯一(路径, 源码) == []
+
+
+# --------------------------------------------------------------------------------------
+# 规则八：连接池参数不得硬编码（Phase 0.6-01 · EA-0601-T06 · Issue #68）
+# --------------------------------------------------------------------------------------
+
+
+def test_规则八_关键字形式的池参数被检出(tmp_path: Path) -> None:
+    """反例：``create_async_engine(url, pool_size=5)`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database" / "bad.py",
+        "bad.py",
+        "def 建引擎(url):\n    return create_async_engine(url, pool_size=5)\n",
+    )
+
+    违规 = 规则八_连接池参数不得硬编码(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "硬编码的 pool_size 未被检出"
+    assert 违规[0].规则 == "连接池参数硬编码"
+    assert "pool_size" in 违规[0].说明
+
+
+def test_规则八_字典形式的池参数被检出(tmp_path: Path) -> None:
+    """反例：``connect_args={"connect_timeout": 10}`` → 检出。
+
+    SQLAlchemy 的连接参数走**字典**而非关键字 —— 只判关键字会漏。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database" / "bad.py",
+        "bad.py",
+        "def 建引擎(url):\n"
+        "    return create_async_engine(url, connect_args={'connect_timeout': 10})\n",
+    )
+
+    违规 = 规则八_连接池参数不得硬编码(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "硬编码的 connect_timeout 未被检出"
+
+
+def test_规则八_来自进程配置的池参数不违规(tmp_path: Path) -> None:
+    """正例：池参数取自 ``Settings`` → 不违规。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database" / "ok.py",
+        "ok.py",
+        "def 建引擎(url, settings):\n"
+        "    return create_async_engine(url, pool_size=settings.database_pool_size)\n",
+    )
+
+    assert 规则八_连接池参数不得硬编码(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则八_布尔字面量不算池参数(tmp_path: Path) -> None:
+    """正例：``bool`` 不是数值 —— ``True`` / ``False`` 不判违规。
+
+    ``bool`` 是 ``int`` 的子类，不排除就会把开关类参数误判成池参数。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "redis" / "ok.py",
+        "ok.py",
+        "def 建池(**参数):\n    return ConnectionPool(pool_size=True, **参数)\n",
+    )
+
+    assert 规则八_连接池参数不得硬编码(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则八_注释与文档字符串提到池参数不误伤(tmp_path: Path) -> None:
+    """正例：注释 / docstring 里提到池参数 → 不违规。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database" / "ok.py",
+        "ok.py",
+        '"""池大小来自配置 —— 不得写死 pool_size=5。"""\n\n# 曾经硬编码 pool_size=5\n',
+    )
+
+    assert 规则八_连接池参数不得硬编码(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则八_配置项的默认值不违规() -> None:
+    """正例：``Settings`` 里的**配置默认值**不是硬编码。
+
+    ``database_pool_size: int = 5`` 是配置的默认值 —— 配置的**唯一来源**
+    恰恰就在这里（规格 D7(4)）。
+    """
+    路径 = _写临时文件(
+        Path("/tmp") / "ea_pool_default_check.py",
+        "ea_pool_default_check.py",
+        "class Settings:\n    database_pool_size: int = 5\n",
+    )
+
+    assert 规则八_连接池参数不得硬编码(路径, 路径.read_text(encoding="utf-8")) == []
+
+
+def test_规则八_真实源码树无硬编码池参数() -> None:
+    """回归哨兵 —— 真实源码树里的池参数**全部**来自进程配置。"""
+    违规 = 扫描目录(
+        源码根, 动态导入白名单, 检查标识符=True
+    ) + 扫描目录(组合层根, 动态导入白名单, 检查标识符=True)
+
+    assert not [项 for 项 in 违规 if 项.规则 == "连接池参数硬编码"], "池参数不得硬编码"
+
+
+def test_扫描目录能检出注入的归属与池参数违规(tmp_path: Path) -> None:
+    """**扫描函数本身**的有效性：注入违规后必须被扫出来。
+
+    没有这一条，「真实源码树无违规」可能只是**扫描器没生效**的空断言。
+    """
+    _写临时文件(
+        tmp_path / "enterprise_agent" / "shared",
+        "bad.py",
+        "import pymongo\nimport psycopg\n",
+    )
+    _写临时文件(
+        tmp_path / "apps" / "api",
+        "bad.py",
+        "from redis.asyncio import Redis\n",
+    )
+    _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "database",
+        "bad.py",
+        "create_async_engine(url, pool_size=5)\n",
+    )
+
+    规则集 = {项.规则 for 项 in 扫描目录(tmp_path, {}, 检查标识符=False)}
+
+    assert "第三方 SDK 未登记" in 规则集
+    assert "SDK 归属越界" in 规则集
+    assert "连接池参数硬编码" in 规则集
+
+
+# --------------------------------------------------------------------------------------
+# 规则九：生产代码的标识符必须用英文（Phase 0.7-01）
+# --------------------------------------------------------------------------------------
+
+
+def test_规则九_中文函数名被检出(tmp_path: Path) -> None:
+    """反例：生产代码出现中文函数名 → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure",
+        "bad.py",
+        "def 探测数据库() -> None:\n    pass\n",
+    )
+
+    违规 = 规则九_生产标识符必须英文(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规
+    assert 违规[0].规则 == "生产标识符含中文"
+
+
+def test_规则九_中文变量与属性名被检出(tmp_path: Path) -> None:
+    """反例：中文赋值目标 / 属性名 → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure",
+        "bad.py",
+        "def run() -> None:\n    计数 = 1\n    对象.属性 = 计数\n",
+    )
+
+    违规 = 规则九_生产标识符必须英文(路径, 路径.read_text(encoding="utf-8"))
+
+    assert len(违规) == 2, f"应检出中文变量与中文属性各一处，实际 {违规}"
+
+
+def test_规则九_英文标识符与中文文案不误伤(tmp_path: Path) -> None:
+    """英文标识符 + 中文注释 / 字符串 / 文档字符串 → **不判违规**。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure",
+        "good.py",
+        '"""中文模块说明。"""\n\n\ndef run(value: int) -> str:\n'
+        '    """中文文档字符串。"""\n'
+        '    # 中文注释\n'
+        '    return "中文文案"\n',
+    )
+
+    违规 = 规则九_生产标识符必须英文(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规 == []
+
+
+def test_规则九_真实源码树与组合层无中文标识符() -> None:
+    """回归哨兵 —— 生产代码的标识符**全部**是英文。"""
+    违规 = 扫描目录(源码根, 动态导入白名单, 检查标识符=True) + 扫描目录(
+        组合层根, 动态导入白名单, 检查标识符=True
+    )
+
+    assert not [项 for 项 in 违规 if 项.规则 == "生产标识符含中文"], (
+        "生产代码标识符必须用英文:\n"
+        + "\n".join(f"{项.位置} —— {项.说明}" for 项 in 违规)
     )
