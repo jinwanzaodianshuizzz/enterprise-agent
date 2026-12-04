@@ -612,7 +612,8 @@ Run / Worker / Lease / Event / Checkpoint Coordinator / Scheduler。
 | 图构建 | `harness/graph/builder.py` | 节点与边的**唯一集中定义处** |
 | LangGraph Executor | `harness/graph/executor.py` | 编译、执行、迭代上限、`GraphRecursionError` 翻译 |
 | Agent Engine | `harness/engine/agent_engine.py` | 编排一次执行；**零** langgraph import |
-| 执行上限 / 提示词 / 异常 | `harness/engine/limits.py` / `prompts.py` / `errors.py` | 上限注入、内置最小提示词、校验与超时异常 |
+| 执行上限 / 异常 | `harness/engine/limits.py` / `errors.py` | 上限注入、校验与超时异常 |
+| 内置文案常量 | `harness/prompts.py` | 内置最小 system prompt + 答复兜底文案（**唯一一份定义**，图节点与 Engine 共用） |
 | LLM 契约 | `integration/llm/contracts.py` | `ChatModel` 协议（**只有 `generate`**）+ 响应类型 |
 | LLM 实现 | `integration/llm/openai_compatible.py` | OpenAI-compatible `/chat/completions`；**惰性**建连、错误归一化 |
 | LLM 错误 | `integration/llm/errors.py` | 模型侧错误 → 九类统一分类的**唯一出口** |

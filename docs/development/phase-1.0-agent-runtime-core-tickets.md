@@ -986,7 +986,11 @@ T03 ─────────────────────────�
   在类 docstring 中写明**为什么**以及**何时补齐**（Phase 2 / Phase 4），并指向 ADR-0026。
 - **`ExecutionLimits`**（`limits.py`）：`max_iterations` 与 `execution_timeout_seconds`，
   由装配层从 `Settings` 构造后**注入**（Engine 不读全局配置 —— 规格 §15.3）。
-- **`DEFAULT_SYSTEM_PROMPT`**（`prompts.py`）：内置**最小** system prompt，**可注入覆盖**。
+- **`DEFAULT_SYSTEM_PROMPT`**（`harness/prompts.py`）：内置**最小** system prompt，
+  **可注入覆盖** —— Engine 每次执行经 `configurable` 通道下发，
+  运行期覆盖优先于构图期默认值。
+  （同模块的 `DEFAULT_FALLBACK_ANSWER` 是**唯一一份**兜底文案定义，
+  图节点与 Engine 共用。）
 - **`AgentExecutionResult`**：`answer` / `model` / `usage` / `finish_reason`。
   `answer` **保证非空**；**不放**原始上游报文、异常堆栈、API Key、内部诊断细节。
 - **执行流程严格按规格 §10.5 五步**：
