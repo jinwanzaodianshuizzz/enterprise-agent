@@ -18,13 +18,23 @@
 
 ⚠️ **不得**在 pydantic 层把 ``query`` 先 strip 再判空 —— 那会让空白串落成
 422，与规格要求的 400 冲突。
+
+**依赖不可用优先于入参校验**（规格 §11.3 的补充口径）：
+
+FastAPI **先解析依赖、再校验请求体** —— 身份提供方未装配时，依赖注入
+先抛 503，请求体的 422 / 空白串的 400 **根本走不到**。
+
+**这是有意为之**：服务在「身份提供方未装配」时**整体不可用**，
+此时报 503（服务不可用）比报 422（你的参数错了）更贴近真实 ——
+调用方改参数并不能让服务变得可用。规格 §11.3 的状态码表按**情形**
+列举，本条补充说明**情形的优先级**。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -120,7 +130,6 @@ def _validate_query_length(query: str, limit: int) -> None:
     response_description="Agent 答复与用量",
 )
 async def execute_agent(
-    request: Request,
     body: AgentExecuteRequest,
     # **B008 豁免**：``Depends(...)`` 是 FastAPI 的标准依赖注入写法 ——
     # 它在**函数定义时**声明依赖，正是该框架的既定契约。

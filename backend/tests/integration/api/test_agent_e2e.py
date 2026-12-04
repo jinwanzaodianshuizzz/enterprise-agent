@@ -20,6 +20,7 @@ from langchain_core.messages import BaseMessage
 
 from enterprise_agent.application.api import app as app模块
 from enterprise_agent.application.api.app import create_app
+from enterprise_agent.harness.graph.executor import LangGraphExecutor
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.integration.llm.contracts import ChatResponse
 from enterprise_agent.integration.llm.errors import (
@@ -265,17 +266,32 @@ async def test_第二次调用看不到第一次的消息() -> None:
 
 @pytest.mark.asyncio
 async def test_编译产物跨请求复用() -> None:
-    """**验收 A3**：编译产物**跨请求复用** —— 每次请求不重新编译。"""
+    """**验收 A3**：编译产物**跨请求复用** —— 每次请求不重新编译。
+
+    **审计问题 #11**：原断言是**空断言** —— ``app.state.agent_engine``
+    在进程内恒为同一对象（``app.state`` 不按请求重绑），它证明不了
+    「每请求不重新 compile」。
+
+    这里断言**真正的验收点**：编译产物的**身份**在两次请求前后不变 ——
+    重新编译会产出**新产物**，身份即变。
+    """
     模型 = ScriptedChatModel(回复=["答复"])
 
     async with _完整应用(模型) as 应用:
         第一次引擎 = 应用.state.agent_engine
+        执行器 = 第一次引擎.graph_runner
+        assert isinstance(执行器, LangGraphExecutor)
+        第一次产物 = 执行器.compiled_graph
+
         async with asgi_client(应用) as 客户端:
             await 客户端.post(_执行路径, json={"query": "问题一"})
             await 客户端.post(_执行路径, json={"query": "问题二"})
 
         # **同一个引擎实例**服务了两次请求 —— 图没有按请求重建。
         assert 应用.state.agent_engine is 第一次引擎
+        # 编译产物的**身份不变** ⇒ 每请求**没有**重新编译。
+        assert 第一次产物 is not None
+        assert 执行器.compiled_graph is 第一次产物
 
 
 # --------------------------------------------------------------------------------------

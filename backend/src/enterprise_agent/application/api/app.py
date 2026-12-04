@@ -35,9 +35,9 @@ from enterprise_agent.application.iam.identity import (
 )
 from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.harness.engine.limits import ExecutionLimits
-from enterprise_agent.harness.engine.prompts import DEFAULT_SYSTEM_PROMPT
-from enterprise_agent.harness.graph.builder import build_state_graph
+from enterprise_agent.harness.graph.builder import MIN_RECURSION_LIMIT, build_state_graph
 from enterprise_agent.harness.graph.executor import LangGraphExecutor
+from enterprise_agent.harness.prompts import DEFAULT_SYSTEM_PROMPT
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.health import DatabaseProbe
 from enterprise_agent.infrastructure.health.service import HealthService
@@ -106,10 +106,22 @@ async def assemble_agent_runtime(settings: Settings) -> AgentRuntime:
 
     **模型接入参数未配置不构成启动失败** —— 构图与编译**不依赖模型连通性**。
 
+    **迭代上限不足在启动期暴露** —— ``EA_AGENT_MAX_ITERATIONS`` 配得过小
+    （低于 :data:`MIN_RECURSION_LIMIT`）时，**每个请求**都会立刻触发迭代
+    超限。这样的配置错误**必须启动即失败**，而不是让进程带着一个
+    「所有请求都 400」的运行时炸点跑起来。
+
     :param settings: 进程配置。
     :return: 装配好的组件。
     :raises Exception: 构图 / 编译失败**原样抛出** —— 由 lifespan 转成启动失败。
+    :raises ValueError: 迭代上限低于本图所需的最小值。
     """
+    if settings.agent_max_iterations < MIN_RECURSION_LIMIT:
+        raise ValueError(
+            f"EA_AGENT_MAX_ITERATIONS={settings.agent_max_iterations} 过小："
+            f"本图至少需要 {MIN_RECURSION_LIMIT}（节点数 + 1）"
+        )
+
     chat_model = build_chat_model(settings)
 
     graph = build_state_graph(

@@ -188,3 +188,23 @@ def test_默认值映射不可被调用方改写() -> None:
     上下文 = _构造()
 
     assert isinstance(上下文.conversation_metadata, types.MappingProxyType)
+
+
+def test_丢弃非空运行时ID时记warning(caplog: pytest.LogCaptureFixture) -> None:
+    """**审计问题 #10**：丢弃**可见** —— 传入非 ``None`` 值时记一条 warning。
+
+    静默丢弃会让 Phase 2 的实现者以为标识符已经带上去了。
+    """
+    with caplog.at_level("WARNING", logger="enterprise_agent.shared.execution_context"):
+        上下文 = ExecutionContext(
+            tenant_id="t-1",
+            user_id="u-1",
+            session_id="s-1",
+            task_id="task-1",
+            run_id="run-1",
+        )
+
+    assert 上下文.session_id is None
+    assert 上下文.task_id is None
+    assert 上下文.run_id is None
+    assert "session_id" in caplog.text

@@ -8,13 +8,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from enterprise_agent.harness.engine.agent_engine import (
-    DEFAULT_FALLBACK_ANSWER as 兜底文案,
-)
 from enterprise_agent.harness.engine.agent_engine import (
     AgentEngine,
     AgentExecutionResult,
@@ -24,8 +21,10 @@ from enterprise_agent.harness.engine.errors import (
     AgentValidationError,
 )
 from enterprise_agent.harness.engine.limits import ExecutionLimits
-from enterprise_agent.harness.engine.prompts import DEFAULT_SYSTEM_PROMPT
+from enterprise_agent.harness.graph.contracts import CompiledGraph
 from enterprise_agent.harness.graph.errors import AgentMaxIterationsExceededError
+from enterprise_agent.harness.prompts import DEFAULT_FALLBACK_ANSWER as 兜底文案
+from enterprise_agent.harness.prompts import DEFAULT_SYSTEM_PROMPT
 from enterprise_agent.integration.llm.contracts import ChatResponse, TokenUsage
 from enterprise_agent.shared.enums import ErrorCategory
 from enterprise_agent.shared.execution_context import ExecutionContext
@@ -58,9 +57,9 @@ class 假Runner:
         self.收到的上下文: list[ExecutionContext] = []
         self.收到的配置: list[Mapping[str, Any]] = []
 
-    async def compile(self) -> object:
+    async def compile(self) -> CompiledGraph:
         """编译（假实现不做事）。"""
-        return object()
+        return cast("CompiledGraph", object())
 
     async def invoke(
         self,
@@ -140,6 +139,47 @@ def test_默认提示词可注入覆盖() -> None:
     )
     assert isinstance(DEFAULT_SYSTEM_PROMPT, str)
     assert DEFAULT_SYSTEM_PROMPT.strip() != ""
+
+
+@pytest.mark.asyncio
+async def test_自定义提示词经配置通道下发() -> None:
+    """**审计问题 #1**：``prompt`` **真的被下发**，不是死参数。
+
+    Engine 把提示词放进 ``configurable`` 通道 —— 图节点在运行期读取它，
+    覆盖构图期的默认值。
+    """
+    from enterprise_agent.harness.graph.contracts import SYSTEM_PROMPT_CONFIG_KEY
+
+    运行器 = 假Runner()
+    引擎 = AgentEngine(
+        graph_runner=运行器,
+        chat_model=ScriptedChatModel(回复=["x"]),
+        prompt="你是自定义助手",
+        limits=ExecutionLimits(max_iterations=10, execution_timeout_seconds=5.0),
+    )
+
+    await 引擎.execute(_上下文(), "问题")
+
+    配置 = 运行器.收到的配置[0]
+    assert 配置["configurable"][SYSTEM_PROMPT_CONFIG_KEY] == "你是自定义助手"
+
+
+@pytest.mark.asyncio
+async def test_默认提示词同样经配置通道下发() -> None:
+    """未自定义时，下发的也是**内置默认值** —— 通道始终有值。"""
+    from enterprise_agent.harness.graph.contracts import SYSTEM_PROMPT_CONFIG_KEY
+
+    运行器 = 假Runner()
+    引擎 = AgentEngine(
+        graph_runner=运行器,
+        chat_model=ScriptedChatModel(回复=["x"]),
+        limits=ExecutionLimits(max_iterations=10, execution_timeout_seconds=5.0),
+    )
+
+    await 引擎.execute(_上下文(), "问题")
+
+    配置 = 运行器.收到的配置[0]
+    assert 配置["configurable"][SYSTEM_PROMPT_CONFIG_KEY] == DEFAULT_SYSTEM_PROMPT
 
 
 def test_engine不import_langgraph() -> None:

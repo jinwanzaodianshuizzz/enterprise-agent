@@ -11,11 +11,11 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from enterprise_agent.harness.graph.nodes import (
-    DEFAULT_FALLBACK_ANSWER,
     build_format_answer,
     build_generate,
     build_load_context,
 )
+from enterprise_agent.harness.prompts import DEFAULT_FALLBACK_ANSWER
 from enterprise_agent.harness.state.agent_state import EnterpriseAgentState
 
 from .._support.fakes import ScriptedChatModel

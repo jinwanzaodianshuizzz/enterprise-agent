@@ -32,6 +32,16 @@ from enterprise_agent.integration.llm.contracts import ChatModel
 #: 图的**节点名** —— 恰为三个，顺序即执行顺序。
 NODE_NAMES: tuple[str, str, str] = ("load_context", "generate", "format_answer")
 
+#: 本图完成一次执行所需的**最小** ``recursion_limit``。
+#:
+#: **为什么是节点数 + 1**：LangGraph 的 ``recursion_limit`` 计的是
+#: **super-step 数** —— 三个节点各占一个 super-step，加上收尾的那一步，
+#: 最少需要 4（实测：配 1 / 2 / 3 全部立刻 ``GraphRecursionError``）。
+#:
+#: **它是「配错即失败」的下界** —— 配置低于此值时，**每个请求**都会
+#: 立刻触发迭代超限（而不是只影响复杂请求）。
+MIN_RECURSION_LIMIT = len(NODE_NAMES) + 1
+
 
 def build_state_graph(
     *,
@@ -43,7 +53,9 @@ def build_state_graph(
     """构造**未编译**的固定图。
 
     :param chat_model: 模型调用实现。
-    :param system_prompt: 系统提示词。
+    :param system_prompt: 系统提示词 —— **构图期默认值**。
+        运行期由 Agent Engine 经 ``configurable`` 通道下发覆盖值
+        （见 :data:`~enterprise_agent.harness.graph.contracts.SYSTEM_PROMPT_CONFIG_KEY`）。
     :param model_name: 模型标识（构造期注入节点）。
     :param timeout_seconds: 单次模型调用超时（构造期注入节点）。
     :return: 未编译的图 —— 编译在 :mod:`.executor`。

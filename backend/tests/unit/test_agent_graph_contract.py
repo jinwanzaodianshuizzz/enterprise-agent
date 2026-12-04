@@ -118,8 +118,8 @@ async def test_五路并发互不干扰() -> None:
         model_name="m",
         timeout_seconds=5.0,
     )
-    执行器 = _执行器(模型=ScriptedChatModel(回复=["x"]))  # type: ignore[arg-type]
-    执行器._graph = 图
+    # **只经公开面操作**（审计问题 #20）—— 用构造参数换图，不改私有属性。
+    执行器 = LangGraphExecutor(graph=图, max_iterations=10)
     await 执行器.compile()
 
     async def _一次(序号: int) -> str:
@@ -294,3 +294,109 @@ async def test_上下文经上下文通道到达节点() -> None:
     await 执行器.invoke(_初始状态(), context=_上下文("req-77"), config={})
 
     assert 收到的 == ["req-77"]
+
+
+# --------------------------------------------------------------------------------------
+# 审计问题 #1：system prompt 的运行期覆盖
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_运行期提示词覆盖构图期默认值() -> None:
+    """**审计问题 #1**：自定义 prompt **真的**出现在模型看到的 system 消息里。
+
+    构图期给了 ``构图期默认值``，运行期经 ``configurable`` 通道下发
+    ``运行期提示词`` —— **运行期优先**。
+    """
+    from enterprise_agent.harness.graph.contracts import SYSTEM_PROMPT_CONFIG_KEY
+
+    收到的: list[list[str]] = []
+
+    class _记录模型:
+        async def generate(self, **kwargs: Any) -> Any:
+            from enterprise_agent.integration.llm.contracts import ChatResponse
+
+            收到的.append([str(项.content) for 项 in kwargs["messages"]])
+            return ChatResponse(content="答复", model="m")
+
+    图 = build_state_graph(
+        chat_model=_记录模型(),
+        system_prompt="构图期默认值",
+        model_name="m",
+        timeout_seconds=1.0,
+    )
+    执行器 = LangGraphExecutor(graph=图, max_iterations=10)
+
+    await 执行器.invoke(
+        _初始状态(),
+        context=_上下文(),
+        config={"configurable": {SYSTEM_PROMPT_CONFIG_KEY: "运行期提示词"}},
+    )
+
+    assert 收到的 == [["运行期提示词", "问题"]]
+
+
+@pytest.mark.asyncio
+async def test_未下发覆盖时沿用构图期默认值() -> None:
+    """没有下发覆盖值时，节点沿用**构图期默认值**。"""
+    收到的: list[list[str]] = []
+
+    class _记录模型:
+        async def generate(self, **kwargs: Any) -> Any:
+            from enterprise_agent.integration.llm.contracts import ChatResponse
+
+            收到的.append([str(项.content) for 项 in kwargs["messages"]])
+            return ChatResponse(content="答复", model="m")
+
+    图 = build_state_graph(
+        chat_model=_记录模型(),
+        system_prompt="构图期默认值",
+        model_name="m",
+        timeout_seconds=1.0,
+    )
+    执行器 = LangGraphExecutor(graph=图, max_iterations=10)
+
+    await 执行器.invoke(_初始状态(), context=_上下文(), config={})
+
+    assert 收到的 == [["构图期默认值", "问题"]]
+
+
+# --------------------------------------------------------------------------------------
+# 审计问题 #5：状态容器的隔离（浅拷贝不够）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_执行器不共享调用方的列表容器() -> None:
+    """**审计问题 #5**：执行器**不共享**调用方的列表容器。
+
+    浅拷贝只换掉映射本身；列表仍与调用方共享 —— 调用方事后改动列表，
+    图就会看到改过的内容。
+    """
+    原始消息: list[Any] = []
+    收到的: list[list[Any]] = []
+
+    class _记录模型:
+        async def generate(self, **kwargs: Any) -> Any:
+            from enterprise_agent.integration.llm.contracts import ChatResponse
+
+            收到的.append(list(kwargs["messages"]))
+            return ChatResponse(content="答复", model="m")
+
+    图 = build_state_graph(
+        chat_model=_记录模型(),
+        system_prompt="p",
+        model_name="m",
+        timeout_seconds=1.0,
+    )
+    执行器 = LangGraphExecutor(graph=图, max_iterations=10)
+
+    状态 = _初始状态()
+    状态["messages"] = 原始消息
+
+    await 执行器.invoke(状态, context=_上下文(), config={})
+
+    # 调用方的列表**没有被图写入**任何消息 —— 图用的是它自己的副本。
+    assert 原始消息 == []
+    # 模型确实收到了图装配出的两条消息（system + user）。
+    assert len(收到的[0]) == 2

@@ -25,10 +25,13 @@ ID 一律用字符串表示，跨层不泄漏 ORM 类型。
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 #: **空的不可变映射** —— ``conversation_metadata`` 的默认值。
 #:
@@ -36,6 +39,13 @@ from typing import Any
 #: 调用方就能在执行途中改掉它 —— 而那正是「上下文不可变」要防的事。
 #: 共享单例（而非每次新建）避免每个实例都分配一次。
 _EMPTY_METADATA: Mapping[str, Any] = MappingProxyType({})
+
+#: **三个「本阶段恒为 ``None``」的运行时 ID 字段**。
+#:
+#: 规格 §9.2 / §18.3 #5：Phase 1.0 没有 Session / Task / Run 的持久化
+#: 来源，这三个标识符**没有生产者**。保留字段是为了不与
+#: ``CLAUDE.md`` §5.9 的已确认字段集冲突。
+_RUNTIME_ID_FIELDS: tuple[str, str, str] = ("session_id", "task_id", "run_id")
 
 
 @dataclass(frozen=True)
@@ -84,8 +94,16 @@ class ExecutionContext:
         # **规整（而非拒绝）**：静默拒绝会让调用方拿到一个「构造失败」
         # 的异常，却说不出「为什么」；规整为 ``None`` 则把不变式写在
         # **类型之外的唯一一处** —— 读代码的人不必逐处检查。
-        for name in ("session_id", "task_id", "run_id"):
+        #
+        # **但丢弃必须可见**：调用方**主动传了**非 ``None`` 值却被
+        # 静默丢弃，是「传了没生效」—— 与审计问题 #1（死参数）
+        # **同一类缺陷**。因此这里**记一条 warning**：Phase 2 的实现者
+        # 看到它就知道该类需要改造，而不是以为标识符已经带上去了。
+        for name in _RUNTIME_ID_FIELDS:
             if getattr(self, name) is not None:
+                logger.warning(
+                    "ExecutionContext.%s 本阶段尚无持久化来源，已丢弃传入值", name
+                )
                 object.__setattr__(self, name, None)
 
         # **metadata 冻结为不可变映射** —— 防止调用方事后改写。

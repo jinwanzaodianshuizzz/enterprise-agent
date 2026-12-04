@@ -68,6 +68,31 @@
 | `UPSTREAM_ERROR` | 502 | **上游返回了失败结果**（业务系统 / 上游服务执行失败） |
 | `DEPENDENCY_UNAVAILABLE` | 503 | **依赖此刻不具备**（Redis 未启用 / 已释放）—— 服务本身正常，调用方重试有意义 |
 
+## Agent 端点的稳定错误码
+
+Phase 1.0 的 Agent 端点（`POST /api/v1/agent/execute`）引入下列**稳定错误码** ——
+调用方**按 `code` 分支**，不看 `message` 文本。
+
+| `code` | HTTP 状态码 | `category` | 语义 |
+|---|---|---|---|
+| `MODEL_UPSTREAM_ERROR` | 502 | `UPSTREAM_ERROR` | **模型上游返回失败或不可达** —— 含非 2xx、报文不可解析、连接失败、地址畸形 |
+| `MODEL_RATE_LIMITED` | 429 | `RATE_LIMITED` | **模型上游限流**（HTTP 429）—— 稍后重试有意义 |
+| `MODEL_TIMEOUT` | 504 | `TIMEOUT` | **模型调用超时**（单次调用超时上限） |
+| `MODEL_NOT_CONFIGURED` | 503 | `UPSTREAM_ERROR` | **模型接入参数未配置** —— 部署形态，进程照常启动 |
+| `AGENT_EXECUTION_TIMEOUT` | 504 | `TIMEOUT` | **本次执行超出总执行时长** |
+| `AGENT_MAX_ITERATIONS_EXCEEDED` | 400 | `VALIDATION_ERROR` | **本次执行超出迭代预算** —— 简化请求后重试 |
+
+**`MODEL_NOT_CONFIGURED` 的实际落点**：它由 Integration 层抛出，
+在**服务层**被翻译为 `DEPENDENCY_UNAVAILABLE`（503）—— 因为「HTTP 语义的
+翻译权在 Application 层」。调用方看到的 `code` 是 `DEPENDENCY_UNAVAILABLE`；
+`MODEL_NOT_CONFIGURED` 是**内部**错误码，不直接出现在响应里。
+
+**依赖不可用优先于入参校验**：FastAPI **先解析依赖、再校验请求体** ——
+身份提供方未装配时，依赖注入先抛 503，请求体的 422 与空白串的 400
+**根本走不到**。这是有意为之：服务在「身份提供方未装配」时**整体不可用**，
+此时报 503（服务不可用）比报 422（你的参数错了）更贴近真实 ——
+调用方改参数并不能让服务变得可用。
+
 ## 探针路径
 
 规范路径（不在 `/api/v1` 版本前缀之下）：

@@ -245,3 +245,31 @@ def test_引擎使用构造注入的上限() -> None:
 
     assert 引擎.limits.max_iterations == 3
     assert 引擎.limits.execution_timeout_seconds == 9.0
+
+
+# --------------------------------------------------------------------------------------
+# 审计问题 #3：迭代上限不足在启动期暴露
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_迭代上限过小导致启动失败() -> None:
+    """**审计问题 #3**：迭代上限配得过小 → **启动失败**，不是每个请求 400。
+
+    配置低于本图所需的最小值时，每个请求都会立刻触发迭代超限 ——
+    这样的配置错误必须启动即失败。
+    """
+    from enterprise_agent.harness.graph.builder import MIN_RECURSION_LIMIT
+
+    with pytest.raises(ValueError, match="EA_AGENT_MAX_ITERATIONS"):
+        await assemble_agent_runtime(_配置(agent_max_iterations=MIN_RECURSION_LIMIT - 1))
+
+
+@pytest.mark.asyncio
+async def test_迭代上限等于最小值时可正常装配() -> None:
+    """迭代上限**恰好等于**最小值时，装配正常（不是「小于」才失败）。"""
+    from enterprise_agent.harness.graph.builder import MIN_RECURSION_LIMIT
+
+    组件 = await assemble_agent_runtime(_配置(agent_max_iterations=MIN_RECURSION_LIMIT))
+
+    assert isinstance(组件.engine, AgentEngine)

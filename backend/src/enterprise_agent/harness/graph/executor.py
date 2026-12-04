@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any
 
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import StateGraph
@@ -60,9 +60,10 @@ class LangGraphExecutor:
 
     @property
     def compiled_graph(self) -> CompiledGraph | None:
-        """已编译的图产物 —— **未编译时为 ``None````。
+        """已编译的图产物 —— **未编译时为 ``None``。
 
-        供契约测试断言图的形状（节点集合 / 边集合）。
+        供契约测试断言图的形状（节点集合 / 边集合），并断言
+        「跨请求复用同一产物」（产物**身份**不变 ⇒ 未重新编译）。
         """
         return self._compiled
 
@@ -88,9 +89,11 @@ class LangGraphExecutor:
     ) -> Mapping[str, Any]:
         """执行一次图。
 
-        **状态隔离**（规格 §7.5）：每次调用传入**全新构造**的初始状态
-        （``dict(state)`` 复制一份 —— 浅拷贝调用方的对象不够，
-        容器必须是新的）。
+        **状态隔离**（规格 §7.5）：每次调用传入**全新构造**的初始状态。
+
+        本层复制**映射本身**（新 ``dict``），并把其中的**列表容器**换成
+        **新列表** —— 规格 §7.5 要求「浅拷贝不可用，必须新建容器」：
+        浅拷贝只换掉映射，里面的列表仍与调用方共享。
 
         **上下文通道**（规格 §13.8 D8#2）：``context`` 必须是 ``ainvoke()``
         的**关键字参数** —— 放进 ``config`` 里**不生效**（实测确认）。
@@ -105,14 +108,13 @@ class LangGraphExecutor:
         merged_config = {"recursion_limit": self._max_iterations, **dict(config)}
 
         try:
-            result = await compiled.ainvoke(  # type: ignore[attr-defined]
-                dict(state),
+            result = await compiled.ainvoke(
+                _copy_state(state),
                 context=context,
                 config=merged_config,
             )
-            return cast(Mapping[str, Any], result)
         except GraphRecursionError as exc:
-            # **翻译在本层** —— Engine 不 import langgraph，看不到框架异常。
+            # **翻译在本层** —— Engine 不 import langgraph，看不到框架的异常类型。
             logger.warning(
                 "图迭代次数超出上限: recursion_limit=%s", merged_config["recursion_limit"]
             )
@@ -120,6 +122,21 @@ class LangGraphExecutor:
                 "图迭代次数超出本阶段允许的执行预算，请简化请求后重试",
                 details={"reason": "recursion_limit_exceeded"},
             ) from exc
+
+        return result
+
+
+def _copy_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    """复制初始状态 —— **新映射 + 新列表容器**。
+
+    **为什么不是 ``dict(state)``**：浅拷贝只换掉了映射本身，
+    其中的**列表**仍与调用方共享 —— 调用方事后改动列表，图就会看到
+    改过的内容（规格 §7.5 要求「浅拷贝不可用，必须新建容器」）。
+
+    **只换列表**：State 里的容器类型只有列表（``roles`` / ``messages``）；
+    其余是不可变标量，透传即可。
+    """
+    return {key: list(value) if isinstance(value, list) else value for key, value in state.items()}
 
 
 __all__ = ["LangGraphExecutor"]

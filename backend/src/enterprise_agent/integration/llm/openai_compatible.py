@@ -56,6 +56,20 @@ _ROLE_BY_TYPE: dict[type[BaseMessage], str] = {
 }
 
 
+def _log_upstream_failure(reason: str, status_code: int | None) -> None:
+    """记录一条上游失败的 **warning** —— 只带归一化 reason 与状态码。
+
+    **为什么需要它**：应用层只在 debug 级别记录 ``details``（规格 §12.4
+    「诊断明细走 debug」），生产默认 INFO 下运维只能看到
+    ``MODEL_UPSTREAM_ERROR`` 这个码，**无法区分 401 / 429 / 500**。
+
+    **只记归一化字段**：``reason`` 是本层定义的固定字符串，``status_code``
+    是整数 —— **不记上游报文、不记 URL、不记 API Key**（``CLAUDE.md``
+    §4 红线 11 / 14）。
+    """
+    logger.warning("模型上游调用失败 reason=%s status_code=%s", reason, status_code)
+
+
 def _to_upstream_message(message: BaseMessage) -> dict[str, Any]:
     """把一条 ``BaseMessage`` 转成 OpenAI-compatible 的消息形态。
 
@@ -179,12 +193,26 @@ class OpenAICompatibleChatModel:
                 timeout=timeout_seconds,
             )
         except httpx.TimeoutException as exc:
+            _log_upstream_failure("timeout", None)
             raise LLMTimeoutError(
                 "模型调用超时",
                 details={"reason": "timeout"},
             ) from exc
+        except httpx.InvalidURL as exc:
+            # **``InvalidURL`` 不是 ``TransportError`` 的子类**（实测
+            # ``MRO = (InvalidURL, Exception)``）—— 它由**畸形 base_url**
+            # 触发，在构造请求时抛出，**不发出任何网络流量**。
+            #
+            # 不显式捕获，它会穿过本层逃逸成 500（``INTERNAL_ERROR``），
+            # 违反规格 §12.1「模型调用失败的统一出口」。
+            _log_upstream_failure("invalid_base_url", None)
+            raise LLMUpstreamError(
+                "模型上游地址不合法",
+                details={"reason": "invalid_base_url"},
+            ) from exc
         except httpx.TransportError as exc:
             # **不把异常原文放进 details** —— 原文可能含主机名、路径细节。
+            _log_upstream_failure("transport_error", None)
             raise LLMUpstreamError(
                 "模型上游连接失败",
                 details={"reason": "transport_error"},
@@ -200,6 +228,7 @@ class OpenAICompatibleChatModel:
         """
         status_code = response.status_code
         if status_code == 429:
+            _log_upstream_failure("http_429", status_code)
             raise LLMRateLimitedError(
                 "模型上游限流",
                 details={"reason": "http_429", "status_code": status_code},
@@ -207,6 +236,7 @@ class OpenAICompatibleChatModel:
         if status_code >= 400:
             # **401 / 403 也归上游错误** —— 凭据失效是**部署问题**，
             # 不是调用方问题；因此不回显上游报文。
+            _log_upstream_failure(f"http_{status_code}", status_code)
             raise LLMUpstreamError(
                 "模型上游返回失败",
                 details={"reason": f"http_{status_code}", "status_code": status_code},
@@ -215,12 +245,14 @@ class OpenAICompatibleChatModel:
         try:
             data = response.json()
         except ValueError as exc:
+            _log_upstream_failure("invalid_json", status_code)
             raise LLMUpstreamError(
                 "模型上游返回了不可解析的响应",
                 details={"reason": "invalid_json", "status_code": status_code},
             ) from exc
 
         if not isinstance(data, dict):
+            _log_upstream_failure("invalid_payload", status_code)
             raise LLMUpstreamError(
                 "模型上游返回了不可解析的响应",
                 details={"reason": "invalid_payload", "status_code": status_code},
@@ -228,24 +260,28 @@ class OpenAICompatibleChatModel:
 
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
+            _log_upstream_failure("missing_choices", status_code)
             raise LLMUpstreamError(
                 "模型上游响应缺少必要字段",
                 details={"reason": "missing_choices", "status_code": status_code},
             )
         first_choice = choices[0]
         if not isinstance(first_choice, dict):
+            _log_upstream_failure("invalid_choice", status_code)
             raise LLMUpstreamError(
                 "模型上游响应缺少必要字段",
                 details={"reason": "invalid_choice", "status_code": status_code},
             )
         message = first_choice.get("message")
         if not isinstance(message, dict):
+            _log_upstream_failure("missing_message", status_code)
             raise LLMUpstreamError(
                 "模型上游响应缺少必要字段",
                 details={"reason": "missing_message", "status_code": status_code},
             )
         content = message.get("content")
         if not isinstance(content, str):
+            _log_upstream_failure("missing_content", status_code)
             raise LLMUpstreamError(
                 "模型上游响应缺少必要字段",
                 details={"reason": "missing_content", "status_code": status_code},

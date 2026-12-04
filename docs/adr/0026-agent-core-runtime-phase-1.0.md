@@ -232,6 +232,30 @@ Task / 前端）的**最终字段集**；本阶段是 Phase 1 的**第一个可�
 | 拒绝（`extra="forbid"`） | 携带身份字段会得到 422 —— 但那会让客户端**误以为身份字段是被支持的**，反而更容易被误用；而且任何前端的额外字段都会导致请求失败 |
 | 接受并**生效** | 直接违反「身份绝不由客户端提供」（`CLAUDE.md` §4 红线 6） |
 
+## 实施期偏差与追溯
+
+规格 §「实施后的偏差回填」列出实施期发现的六条偏差。本节是它们的**留痕** ——
+规格声明「已在 ADR-0026 中留痕」，此处即该声明的落点。
+
+| # | 偏差 | 处置 |
+|---|---|---|
+| 1 | §2.3 的「同步节点在 `ainvoke()` 下抛 `TypeError`」不成立 —— 实测 `langgraph==1.2.25` 会卸载到线程池、`ainvoke()` 正常返回 | 约束**保留**（节点仍须 `async def`），但**实测描述**改写；由 `tests/unit/test_langgraph_contract.py` 断言**实测行为** |
+| 2 | §10.2 的 `model` / `usage` / `finish_reason` 无处安放 —— State 字段集恰为六个（验收 A5） | 三项**不新增 State 字段**，改随 assistant 消息的 `response_metadata` 携带，由 `harness/state/agent_state.py::read_run_metadata` 读出 |
+| 3 | §7.3 的「Executor 是唯一 import `langgraph` 的 Harness 模块」与 §13.2 D2「`add_messages` reducer 天然跨 `harness/state`、`harness/graph` 使用」存在张力 | 口径改为：图框架的**执行细节**集中在 `harness/graph/builder.py` 与 `harness/graph/executor.py`；**`harness/engine/` 零 langgraph import**（这条纪律才是「Engine 可用假 Runner 测」的前提，由测试守住）；`harness/state/` 与 `harness/graph/nodes.py` 只用到 reducer 与运行时上下文读取 |
+| 4 | §11.2 的 `query` 长度上限在协议层设静态上限会让「把上限调大」不生效 | 长度校验移到路由层，**上限取自配置项** `EA_AGENT_MAX_QUERY_LENGTH`；失败仍产出 422 信封 |
+| 5 | §11.3 的「`query` 空白串 → 400」在服务层与 Engine 各有一份 | **两处都保留**：服务层那份是接入层契约（面对「执行入口」，不应依赖被调用方的内部实现），Engine 那份是纵深防御。两处抛同一异常类型 |
+| 6 | §10.1 的 `AgentEngine.__init__` 保留 `chat_model` 参数，但 Engine 本阶段不直接调用它 | 保留该参数是为了让 Engine 的依赖集**完整**（将来接模型路由 / 工具时不必改构造签名）。模型调用收敛在 `generate` 节点 |
+
+**后续补记（模块级验收审计后）**：
+
+| # | 偏差 | 处置 |
+|---|---|---|
+| 7 | §10.1 的 `prompt` 构造参数**曾是死参数** —— 装配层把它喂给 Engine 的同时又喂给图构建器，Engine 那份从未被读取，「可注入覆盖」静默失效 | **不再死参数**：Engine 每次执行经 `configurable` 通道下发 system prompt（`harness/graph/contracts.py::SYSTEM_PROMPT_CONFIG_KEY`），**运行期覆盖优先于构图期默认值**。同时把两份文案常量合并到 `harness/prompts.py`（唯一一份定义） |
+| 8 | §13.8 D8#1 的「节点必须 `async def`」之外，本阶段新增一条约束：**system prompt 走运行期通道**，故节点需能读取执行期配置 | 节点用 `langgraph.config.get_config()` 读取 `configurable`；不在图执行中（节点独立调用测试）时**捕获 `RuntimeError` 并回退**到构图期默认值 |
+| 9 | §7.4 的迭代上限只约束了「不小于 1」，但本图**最少需要 4**（节点数 + 1）—— 配得过小会让**每个请求**都立刻超限，且被误报为「调用方请简化请求」 | 下界**上移到图拓扑**（`harness/graph/builder.py::MIN_RECURSION_LIMIT`），由**装配层在启动期校验**：配置不足 → **启动失败**，而不是让进程带着一个「所有请求都 400」的炸点跑起来 |
+| 10 | §12.1 的「模型调用失败的统一出口」漏了 `httpx.InvalidURL` —— 它**不是** `TransportError` 的子类，畸形 `base_url` 会穿过 Integration 层逃逸成 500 | Integration 层**显式捕获**并归一化为 `LLMUpstreamError`（`reason=invalid_base_url`）→ 502，保持「模型调用失败的统一出口」 |
+| 11 | §12.4 的日志纪律只记「诊断明细走 debug」，运维在 INFO 级别**无法区分 401 / 429 / 500** | Integration 层在**上游失败**时记一条 **warning**，只带归一化 `reason` 与 `status_code` —— **不记报文、不记 URL、不记 API Key** |
+
 ## 影响
 
 - **代码落位**：新增生产代码落在 `harness/`、`integration/`、`application/`、

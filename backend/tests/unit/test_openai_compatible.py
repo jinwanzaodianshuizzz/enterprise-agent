@@ -390,3 +390,39 @@ async def test_失败不重试() -> None:
         await _调用(模型)
 
     assert len(记录.请求) == 1
+
+
+# --------------------------------------------------------------------------------------
+# 审计问题 #2：畸形 base_url 不得逃逸成 500
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_畸形地址归类为上游错误() -> None:
+    """**审计问题 #2**：畸形 ``base_url`` → 上游错误（502），**不是** 500。
+
+    ``httpx.InvalidURL`` **不是** ``TransportError`` 的子类（实测
+    ``MRO = (InvalidURL, Exception)``）—— 不显式捕获，它会穿过本层
+    逃逸成 ``INTERNAL_ERROR``，违反规格 §12.1「模型调用失败的统一出口」。
+
+    用**真实畸形 URL**（而非替身）—— 替身无法复现该异常。
+    """
+    模型 = _构造模型(base_url="http://[::1")
+
+    with pytest.raises(LLMUpstreamError) as 异常:
+        await _调用(模型)
+
+    assert 异常.value.code == "MODEL_UPSTREAM_ERROR"
+    assert 异常.value.details["reason"] == "invalid_base_url"
+
+
+@pytest.mark.asyncio
+async def test_畸形地址不泄露原始URL() -> None:
+    """畸形地址的错误信息**不回显** URL 细节。"""
+    模型 = _构造模型(base_url="http://[::1")
+
+    with pytest.raises(LLMUpstreamError) as 异常:
+        await _调用(模型)
+
+    assert "[::1" not in 异常.value.message
+    assert "Invalid port" not in str(异常.value.details)

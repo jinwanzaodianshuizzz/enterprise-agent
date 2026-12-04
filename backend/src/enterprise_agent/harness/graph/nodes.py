@@ -26,16 +26,31 @@
 
 **模型名与单次调用超时由构造期注入**（规格 §五已确认裁决 #2）——
 Engine **不感知**模型参数（保持规格 §10.1 的构造签名不变）。
+
+**system prompt 的两个来源**（规格 §13.8 D8#1 补充）：
+
+* **构图期默认值** —— ``build_load_context(system_prompt=...)`` 构造时注入；
+* **运行期覆盖** —— Agent Engine 每次执行经 ``configurable`` 通道下发
+  （:data:`~enterprise_agent.harness.graph.contracts.SYSTEM_PROMPT_CONFIG_KEY`），
+  **覆盖优先于构图期默认值**。
+
+**为什么需要运行期覆盖**：system prompt 若只在构图期确定，Engine 就没有
+「按执行覆盖」的能力 —— 装配层喂给两处的同一个常量会让这个能力看起来
+存在、实则静默失效（Phase 1.0 验收审计问题 #1）。
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Protocol
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.config import get_config
 from langgraph.runtime import get_runtime
 
+from enterprise_agent.harness.graph.contracts import SYSTEM_PROMPT_CONFIG_KEY
+from enterprise_agent.harness.prompts import DEFAULT_FALLBACK_ANSWER
 from enterprise_agent.harness.state.agent_state import EnterpriseAgentState
 from enterprise_agent.integration.llm.contracts import ChatModel
 
@@ -43,7 +58,7 @@ logger = logging.getLogger(__name__)
 
 
 def _read_runtime_context() -> Any | None:
-    """读取本次执行的运行时上下文 —— **不在图执行中时返回 ``None``**。
+    """读取本次执行的运行时上下文 —— **不在图执行中时返回 ``None````。
 
     **为什么需要「没有就当没有」**：``get_runtime()`` 在图执行之外会抛
     ``RuntimeError``。节点必须能**被独立调用测试**（规格 §3.3 用户故事 31），
@@ -64,6 +79,31 @@ def _read_runtime_context() -> Any | None:
         return None
 
 
+def _read_configured_prompt() -> str | None:
+    """读取运行期下发的 system prompt —— **没有下发时返回 ``None````。
+
+    **通道**：``configurable``（LangGraph 的「用户自定义配置」通道）。
+    它在图执行期间**原样送达节点**（节点内用
+    :func:`langgraph.config.get_config` 读取），且不与框架自身的
+    checkpoint 配置键冲突 —— 本项目的键带 ``enterprise_agent.`` 前缀。
+
+    **不在图执行中时**：``get_config()`` 抛 ``RuntimeError`` —— 与
+    :func:`_read_runtime_context` 同理，捕获它（只捕获 ``RuntimeError``）
+    以支持节点的独立调用测试。
+    """
+    try:
+        config = get_config()
+    except RuntimeError:
+        return None
+    configurable = config.get("configurable")
+    if not isinstance(configurable, dict):
+        return None
+    value = configurable.get(SYSTEM_PROMPT_CONFIG_KEY)
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
 class NodeCallable(Protocol):
     """节点函数的类型 —— 接受状态，返回**自己更新的字段**。
 
@@ -80,14 +120,6 @@ class NodeCallable(Protocol):
         """执行节点。"""
         ...
 
-#: ``final_answer`` 的缺省兜底文案。
-#:
-#: **为什么需要兜底**：图正常结束但答复为空是**不应该发生**的
-#: （``format_answer`` 节点保证非空）。若真发生，返回一个固定的兜底文案
-#: 好过返回空串 —— 空答复会让下游（前端、SDK）无法区分「模型没话说」
-#: 与「执行有 bug」（规格 §10.5 第 4 步）。
-DEFAULT_FALLBACK_ANSWER = "（本次执行未产出有效答复）"
-
 
 def build_load_context(*, system_prompt: str) -> NodeCallable:
     """构造 ``load_context`` 节点。
@@ -97,20 +129,23 @@ def build_load_context(*, system_prompt: str) -> NodeCallable:
     身份字段由本节点**写一次**，之后只读 —— 基线 §3.3 要求可信身份在
     State 内且「LLM 不能修改可信身份字段」。
 
-    :param system_prompt: 系统提示词（构造期注入 —— 装配层决定）。
+    :param system_prompt: **构图期默认**的 system prompt（构造期注入）。
+        运行期若下发了覆盖值（:data:`SYSTEM_PROMPT_CONFIG_KEY`），
+        **覆盖优先**。
     :return: 节点函数。
     """
 
     async def load_context(state: EnterpriseAgentState) -> dict[str, Any]:
         """把服务端注入的身份与用户输入装配成模型消息。"""
         query = state["query"]
+        effective_prompt = _read_configured_prompt() or system_prompt
         return {
             "tenant_id": state["tenant_id"],
             "user_id": state["user_id"],
             "roles": list(state["roles"]),
             "query": query,
             "messages": [
-                SystemMessage(content=system_prompt),
+                SystemMessage(content=effective_prompt),
                 HumanMessage(content=query),
             ],
         }
@@ -143,16 +178,20 @@ def build_generate(
         context = getattr(runtime, "context", None)
         request_id = getattr(context, "request_id", "")
 
+        started_at = time.perf_counter()
         response = await chat_model.generate(
             messages=list(state["messages"]),
             model=model_name,
             timeout_seconds=timeout_seconds,
         )
+        elapsed_ms = int((time.perf_counter() - started_at) * 1000)
 
         logger.info(
-            "模型调用完成 request_id=%s model=%s 耗时后 token=%s",
+            "节点执行完成 node=generate request_id=%s model=%s 耗时毫秒=%s "
+            "token用量=%s 结果=成功",
             request_id,
             response.model,
+            elapsed_ms,
             None if response.usage is None else response.usage.total_tokens,
         )
 
@@ -199,6 +238,9 @@ def build_format_answer(*, fallback: str = DEFAULT_FALLBACK_ANSWER) -> NodeCalla
     **产出**：规整后的 ``final_answer`` —— **保证输出恒为非空字符串**。
 
     :param fallback: 答复缺失时的兜底文案。
+        **与 Agent Engine 的兜底文案是同一份常量**
+        （:data:`~enterprise_agent.harness.prompts.DEFAULT_FALLBACK_ANSWER`）——
+        两处各写一份字面量，任一侧改动即静默漂移。
     :return: 节点函数。
     """
 
@@ -212,7 +254,6 @@ def build_format_answer(*, fallback: str = DEFAULT_FALLBACK_ANSWER) -> NodeCalla
 
 
 __all__ = [
-    "DEFAULT_FALLBACK_ANSWER",
     "NodeCallable",
     "build_format_answer",
     "build_generate",

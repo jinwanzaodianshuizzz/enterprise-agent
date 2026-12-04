@@ -39,9 +39,28 @@
 >    但 Engine 本阶段**不直接调用**它（模型调用收敛在 `generate` 节点，
 >    规格 §3.5 用户故事 45）。保留该参数是为了让 Engine 的依赖集**完整**：
 >    将来接模型路由 / 工具时不必改构造签名。
+> 7. **§10.1 的 `prompt` 构造参数原为死参数** —— 装配层把它同时喂给
+>    Engine 与图构建器，而 Engine 那份**从未被读取**，「可注入覆盖」静默失效。
+>    处置：**Engine 每次执行经 `configurable` 通道下发** system prompt
+>    （`harness/graph/contracts.py::SYSTEM_PROMPT_CONFIG_KEY`），
+>    **运行期覆盖优先于构图期默认值**；两份文案常量合并到
+>    `harness/prompts.py`（**唯一一份定义**，图节点与 Engine 共用）。
+> 8. **§7.4 的迭代上限只约束「不小于 1」** —— 但本图**最少需要 4**
+>    （节点数 + 1），配得过小会让**每个请求**都立刻超限，且被误报为
+>    「调用方请简化请求」。处置：下界**上移到图拓扑**
+>    （`harness/graph/builder.py::MIN_RECURSION_LIMIT`），
+>    由**装配层在启动期校验** —— 配置不足 → **启动失败**。
+> 9. **§12.1 的「模型调用失败的统一出口」漏了 `httpx.InvalidURL`** ——
+>    它**不是** `TransportError` 的子类，畸形 `base_url` 会穿过
+>    Integration 层逃逸成 500。处置：Integration 层**显式捕获**并归一化为
+>    `LLMUpstreamError`（`reason=invalid_base_url`）→ 502。
+> 10. **§12.4 的日志纪律只记「诊断明细走 debug」** —— 运维在 INFO 级别
+>    **无法区分 401 / 429 / 500**。处置：Integration 层在**上游失败**时记
+>    一条 **warning**，只带归一化 `reason` 与 `status_code`，
+>    **不记报文、不记 URL、不记 API Key**。
 >
 > 上述偏差均**不改变**规格的对外契约（端点请求 / 响应、错误映射、
-> State 字段集、依赖边界），且已在 ADR-0026 中留痕。
+> State 字段集、依赖边界），且已在 ADR-0026 的「实施期偏差与追溯」中留痕。
 
 ---
 
@@ -123,7 +142,7 @@
 | HTTP 客户端共存 | `httpx2`（langsmith 依赖）与本仓库既有的 `httpx==0.29.0` **是不同发行包名，可共存**，互不覆盖 |
 | starlette 1.10 的 `TestClient` | 依赖 `httpx2`；`httpx2` 随 `langgraph` 进入依赖树后 `TestClient` 会变得可导入 —— **但本仓库继续不使用 `TestClient`**（CLAUDE.md §11 已定），测试继续用 `httpx` 的 `ASGITransport` |
 | 图构建 API | `StateGraph(S)` → `add_node` / `add_edge` / `compile()` → `ainvoke()` 可用 |
-| **节点必须异步** | 同步节点函数在 `ainvoke()` 下会抛 `TypeError: No synchronous function provided to "<node>"` —— **节点函数必须写成 `async def`** |
+| **节点必须异步** | 同步节点函数在 `ainvoke()` 下会抛 `TypeError: No synchronous function provided to "<node>"` —— **节点函数必须写成 `async def`**（**实测以偏差回填 #1 为准**：langgraph 1.2.25 会把同步节点卸载到线程池、`ainvoke()` 正常返回，抛 `TypeError` 的旧描述不成立；本项目**仍要求**节点写成 `async def` —— 属项目纪律，由节点单测与 AST 断言守住） |
 | 迭代上限 | `config={"recursion_limit": N}` 超限抛 `langgraph.errors.GraphRecursionError` |
 | 节点异常传播 | 节点内抛出的异常**原样透出**（不被包装）→ 可直接由上层映射为统一错误契约 |
 | 状态隔离 | 同一编译产物并发 `ainvoke()`，各请求的 `context` 与初始 state 互不干扰（实测 5 路并发） |
@@ -254,9 +273,10 @@
 | 图契约 | `harness/graph/contracts.py` | Harness | `GraphRunner` 窄接口（Engine 依赖它，不依赖 LangGraph） | 新增 |
 | 图构建 | `harness/graph/builder.py` | Harness | 定义节点与边，产出未编译图 | 新增 |
 | LangGraph Executor | `harness/graph/executor.py` | Harness | 编译、执行、迭代上限、结果转换 | 新增 |
+| 图执行异常 | `harness/graph/errors.py` | Harness | 图执行层异常（迭代超限 → 项目统一异常） | 新增 |
 | 图节点 | `harness/graph/nodes.py` | Harness | 三个节点函数（纯函数式） | 新增 |
 | Agent Engine | `harness/engine/agent_engine.py` | Harness | 编排 Executor + 模型调用，产出执行结果 | 新增 |
-| 默认提示词 | `harness/engine/prompts.py` | Harness | 内置最小 system prompt（可注入覆盖） | 新增 |
+| 内置文案常量 | `harness/prompts.py` | Harness | 内置最小 system prompt + 答复兜底文案（**唯一一份定义**，两侧共用） | 新增 |
 | LLM 接口 | `integration/llm/contracts.py` | Integration | `ChatModel` 协议 + `ChatResponse` / `TokenUsage` | 新增 |
 | LLM 实现 | `integration/llm/openai_compatible.py` | Integration | OpenAI-compatible `/chat/completions` 实现 | 新增 |
 | LLM 错误 | `integration/llm/errors.py` | Integration | 模型侧异常 → `ErrorCategory` 映射 | 新增 |
@@ -430,6 +450,7 @@ START ──▶ load_context ──▶ generate ──▶ format_answer ──�
 ### 7.2 节点契约
 
 - **必须是 `async def`**（实测：同步节点在 `ainvoke()` 下抛 `TypeError`）。
+  （**实测以偏差回填 #1 为准**：langgraph 1.2.25 会卸载到线程池、`ainvoke()` 正常返回，抛 `TypeError` 的旧描述不成立；本项目**仍要求**节点写成 `async def` —— 属项目纪律，由节点单测与 AST 断言守住。）
 - **纯函数式**：入参只有 `state`（+ 节点构造时注入的依赖），返回值只含**自己更新**的字段。
 - **不得持有请求级可变状态**：不得使用模块级可变容器、不得把请求数据写进闭包变量。图实例跨请求复用，节点里的任何可变状态都会造成串数据。
 - **异常原样抛出**：节点内抛出的异常不被 LangGraph 包装，直接透给调用方（实测确认）。
@@ -953,7 +974,7 @@ POST /api/v1/agent/execute
 |---|---|---|---|
 | `EA_MODEL_BASE_URL` | `str` | 空（未配置 → 模型不可用） | OpenAI-compatible 端点前缀 |
 | `EA_MODEL_NAME` | `str` | 空 | 默认模型标识 |
-| `EA_MODEL_API_KEY` | `SecretStr` | 空 | **机密**；脱敏为 `***` |
+| `EA_MODEL_API_KEY` | `SecretStr \| None` | 未配置（`None`） | **机密**；已配置时脱敏为 `***` |
 | `EA_MODEL_TIMEOUT_SECONDS` | `float` | 30.0 | 单次模型调用超时 |
 | `EA_AGENT_MAX_ITERATIONS` | `int` | 10 | LangGraph `recursion_limit` |
 | `EA_AGENT_EXECUTION_TIMEOUT_SECONDS` | `float` | 120.0 | 总执行超时 |
@@ -969,11 +990,13 @@ POST /api/v1/agent/execute
 > **这是一处需要显式提出的阶段性偏离**：`app.model_config` / `app.prompt_template` 的**表已存在**（ORM 已映射），但**无发布流程、无管理界面**。本阶段用进程级配置承载模型接入参数，属**临时形态**，Phase 6 落地时迁回 `app.*` 表。
 > **API Key 的处置同样是临时的**：CLAUDE.md §4 红线 11 要求「配置中只保存安全引用，由 Credential Resolver 解析」。本阶段没有 Credential Resolver（属工具系统，Phase 4），故 API Key 只能作为 `SecretStr` 进程环境变量承载 —— 它**不会**出现在日志、错误、State、模型请求体之外的任何地方。**Phase 4 落地 Credential Resolver 后，模型凭据也应改走凭据引用。**
 
+> **`EA_MODEL_API_KEY` 的类型是 `SecretStr | None`（未配置为 `None`），不是裸 `SecretStr`** —— 与既有的 `EA_DATABASE_URL` / `EA_REDIS_URL` **同构**（连接串类机密项一律「未配置 = `None`」）。差别只在**脱敏视图**：已配置时显示 `***`，未配置时显示 `None`（**不显示 `***`** —— 未配置不是机密值，掩码它反而会掩盖「Key 到底配没配」这个运维需要知道的事实）。
+
 ### 13.8 D8 — 关键实现约束速查（实施时必须遵守）
 
 | # | 约束 | 依据 |
 |---|---|---|
-| 1 | 节点函数**必须** `async def` | 实测：同步节点在 `ainvoke()` 下抛 `TypeError` |
+| 1 | 节点函数**必须** `async def` | 实测：同步节点在 `ainvoke()` 下抛 `TypeError`（**实测以偏差回填 #1 为准**：langgraph 1.2.25 会卸载到线程池、`ainvoke()` 正常返回；本项目仍要求节点写成 `async def`，属项目纪律，由节点单测与 AST 断言守住） |
 | 2 | `context` 必须作为 `ainvoke()` 的**关键字参数**传入 | 实测：放在 `config` 里不生效 |
 | 3 | 节点内读上下文用 `get_runtime().context` | 实测确认 |
 | 4 | 节点**不得**持有请求级可变状态 | 图实例跨请求复用 |
@@ -1192,7 +1215,7 @@ POST /api/v1/agent/execute
 |---|---|
 | `langgraph==1.2.25` / `langchain-core==1.9.0` 可解析且兼容 Python 3.11.15 | 隔离 venv 实际安装 |
 | `httpx2` 与既有 `httpx==0.29` 可共存 | 同一 venv 内同时导入成功 |
-| 节点必须是 `async def` | 同步节点在 `ainvoke()` 下复现 `TypeError` |
+| 节点必须是 `async def` | 同步节点在 `ainvoke()` 下复现 `TypeError`（**实测以偏差回填 #1 为准**：langgraph 1.2.25 会卸载到线程池、`ainvoke()` 正常返回，抛 `TypeError` 的旧结论不成立；本项目仍要求节点写成 `async def`，属项目纪律） |
 | `context` 是独立关键字参数 | `config` 内传参 → `get_runtime().context` 为 `None`；关键字参数传参 → 正确读到 |
 | 节点异常原样透出 | 自定义异常类型穿透 `ainvoke` |
 | `recursion_limit` 抛 `GraphRecursionError` | 复现并确认异常类型 |

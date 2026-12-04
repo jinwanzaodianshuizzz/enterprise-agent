@@ -710,6 +710,13 @@ class Settings(BaseSettings):
 
     # —— Agent 执行上限（Phase 1.0 · ADR-0026 D7）——
     #: LangGraph ``recursion_limit`` —— 图的最大迭代次数。
+    #:
+    #: **下界是 1** —— 本层不硬编码「图需要几次迭代」：那是**图拓扑**
+    #: 的属性（由 :data:`~enterprise_agent.harness.graph.builder.MIN_RECURSION_LIMIT`
+    #: 给出），属于 Harness 层的知识。**配置层只保证「正整数」**，
+    #: 「够不够跑完这张图」由**装配层**在启动期校验（见
+    #: ``application/api/app.py``）—— 配置不足时**启动失败**，
+    #: 而不是让每个请求都返回 400。
     agent_max_iterations: int = Field(default=10, ge=1)
     #: 单次 Agent 执行的总超时（秒）。
     agent_execution_timeout_seconds: float = Field(default=120.0, gt=0)

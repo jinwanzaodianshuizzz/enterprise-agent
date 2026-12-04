@@ -40,8 +40,8 @@ from enterprise_agent.harness.engine.errors import (
     AgentValidationError,
 )
 from enterprise_agent.harness.engine.limits import ExecutionLimits
-from enterprise_agent.harness.engine.prompts import DEFAULT_SYSTEM_PROMPT
-from enterprise_agent.harness.graph.contracts import GraphRunner
+from enterprise_agent.harness.graph.contracts import SYSTEM_PROMPT_CONFIG_KEY, GraphRunner
+from enterprise_agent.harness.prompts import DEFAULT_FALLBACK_ANSWER, DEFAULT_SYSTEM_PROMPT
 from enterprise_agent.harness.state.agent_state import (
     EnterpriseAgentState,
     read_run_metadata,
@@ -50,12 +50,6 @@ from enterprise_agent.integration.llm.contracts import ChatModel, TokenUsage
 from enterprise_agent.shared.execution_context import ExecutionContext
 
 logger = logging.getLogger(__name__)
-
-#: ``final_answer`` 缺失 / 为空时的兜底文案。
-#:
-#: 与图节点的兜底文案**同一份** —— 两处兜底是「双保险」：节点保证图内
-#: 非空，Engine 保证**对外**非空（节点可能被替换，契约不能因此破）。
-DEFAULT_FALLBACK_ANSWER = "（本次执行未产出有效答复）"
 
 
 @dataclass(frozen=True)
@@ -95,7 +89,10 @@ class AgentEngine:
             实现**（规格 §五已确认裁决 #2），Engine 暂不直接调用它 ——
             保留它是为了让 Engine 的依赖集**完整**：将来接模型路由 / 工具
             时，Engine 需要一个可替换的模型出口，而不必改构造签名。
-        :param prompt: system prompt —— **可注入覆盖**内置默认值。
+        :param prompt: system prompt —— **每次执行**经 ``configurable``
+            通道下发给图（:data:`SYSTEM_PROMPT_CONFIG_KEY`），
+            **覆盖**构图期的默认值。这是**运行期**生效的 —— 调用方
+            自定义 Engine 的 prompt 真的会出现在模型看到的 system 消息里。
         :param limits: 执行上限（由装配层从进程配置注入）。
         """
         self._graph_runner = graph_runner
@@ -107,6 +104,16 @@ class AgentEngine:
     def chat_model(self) -> ChatModel:
         """模型调用出口 —— 供将来接模型路由 / 工具时使用。"""
         return self._chat_model
+
+    @property
+    def graph_runner(self) -> GraphRunner:
+        """图执行窄接口 —— 供集成测试断言「编译产物跨请求复用」。
+
+        **为什么暴露它**：验收 A3 要求证明「每请求不重新编译」。
+        编译产物的**身份**不变即是证据（重新编译会产出新产物）；
+        而产物只经由图执行器可达。
+        """
+        return self._graph_runner
 
     @property
     def limits(self) -> ExecutionLimits:
@@ -146,7 +153,7 @@ class AgentEngine:
                 result = await self._graph_runner.invoke(
                     initial_state,
                     context=execution_context,
-                    config={"recursion_limit": self._limits.max_iterations},
+                    config=self._build_config(),
                 )
         except TimeoutError as exc:
             # **只翻译「总超时」**：``超时上下文.expired()`` 为真才说明
@@ -164,6 +171,24 @@ class AgentEngine:
             raise
 
         return self._to_result(result)
+
+    def _build_config(self) -> dict[str, Any]:
+        """构造本次执行的图配置。
+
+        **两件事**：
+
+        * ``recursion_limit`` —— 迭代上限（由 ``ExecutionLimits`` 注入）；
+        * ``configurable`` 里的 system prompt —— **运行期覆盖**构图期的
+          默认提示词（规格 §13.8 D8#1 补充）。
+
+        **为什么 prompt 走 ``configurable``**：它是 LangGraph 的
+        「用户自定义配置」通道，图执行期间**原样送达节点**，且不与框架
+        自身的 checkpoint 配置键冲突。
+        """
+        return {
+            "recursion_limit": self._limits.max_iterations,
+            "configurable": {SYSTEM_PROMPT_CONFIG_KEY: self._prompt},
+        }
 
     def _build_initial_state(
         self,
@@ -206,4 +231,4 @@ class AgentEngine:
         )
 
 
-__all__ = ["DEFAULT_FALLBACK_ANSWER", "AgentEngine", "AgentExecutionResult"]
+__all__ = ["AgentEngine", "AgentExecutionResult"]
