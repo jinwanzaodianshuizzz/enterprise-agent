@@ -53,23 +53,14 @@
 
 ## 裁决记录
 
-2026-12-02，项目负责人裁决「都取推荐」，本 ADR 全部 13 项裁决项（P1–P7、K1–K6）均按推荐方案采纳：
+2026-12-02，项目负责人裁决「都取推荐」，本 ADR 全部 13 项裁决项
+（`approval` 域 P1–P7、`knowledge` 域 K1–K6）均按推荐方案采纳。
 
-| # | 裁决项 | 结论 |
-|---|---|---|
-| P1 | `approval_request` 唯一约束 | 不设 `(tool_call_id)` 唯一约束 |
-| P2 | `approver_count` | 默认 `1`；第一阶段不做多级会签 |
-| P3 | 多策略命中规则 | 按 `priority` 降序取第一条 |
-| P4 | `timeout_action` 取值 | `REJECT` / `CANCEL`，**不含 `AUTO_APPROVE`** |
-| P5 | `approval_event.seq` 作用域 | 审批请求内单调递增 |
-| P6 | 事件流是否合并 | 保持分离（基线 §13.4 / §13.5 分列） |
-| P7 | `parameter_hash` 计算范围 | 规范化后的调用参数，不含凭据与超时等非业务字段 |
-| K1 | `parsed_content` 是否落库 | **不落库**，改为 `parsed_object_key` 指向对象存储 |
-| K2 | 状态取值 | `index_task` = `QUEUED`/`RUNNING`/`SUCCEEDED`/`FAILED`；`pipeline_run` 另加 `CANCELLED` |
-| K3 | `task_type` 取值 | `PARSE`/`CHUNK`/`EMBED`/`INDEX`/`DELETE` |
-| K4 | `access_level` 取值 | `READ`/`WRITE`/`ADMIN` |
-| K5 | `chunk.content` 是否落库 | **存库** —— 引用溯源与原文回显需要 |
-| K6 | `vector_id` 类型与生成方 | `varchar(255)`，由本平台生成并作为 Milvus 主键写入 |
+**这 13 项的逐条结论不在本 ADR 重复列出** —— 权威清单是
+[`docs/database/database-design.md`](../database/database-design.md) 的
+§2.9「`approval` Schema 裁决项汇总」与 §2.11「`knowledge` Schema 裁决项汇总」；
+`P` / `K` 两套编号由那两张汇总表拥有（ADR-0031 D3：编号空间按文档隔离）。
+本 ADR 保留的是**这些裁决的理由与上下文**（上文 §一 ~ §三）。
 
 ## 影响
 

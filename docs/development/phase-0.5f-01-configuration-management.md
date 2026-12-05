@@ -517,10 +517,18 @@ Phase 0.4B 落地了进程级 `Settings`，Phase 0.5D 在其上补了 Redis 配�
    格式正确）。内容为**全量脱敏视图** —— 脱敏视图是保证不含明文的安全出口，
    全量打出去排障时什么都看得到，不必维护「关键字段清单」。
 7. **ADR-0024 D5-3 修订**（实施后**代码评审**发现）—— ADR 仍称错误经
-   `sanitize_validation_error()` 重建（已改为内部原语 `_redacted_details()` /
-   `_aggregate_validation_error()`），且新增的「错误消息补环境变量名」未落 ADR。
-   已在该 ADR 的**修订**栏与 D5-3 条目中显式记录（`CLAUDE.md` §5.8：
-   与既有 ADR 的偏离必须显式提出，不得静默覆盖）。
+   `sanitize_validation_error()` 重建，且新增的「错误消息补环境变量名」未落 ADR。
+   修订的**四条**具体内容：
+   ① 重建实现改为内部原语 `_redacted_details()`（字段级脱敏）与
+   `_aggregate_validation_error()`（字段级 + 模型级错误**合并**）——
+   `sanitize_validation_error()` 保留为**公开的字段级脱敏入口**；
+   ② 机密判定按**类型**驱动、路径可下钻嵌套模型（见 ADR-0024 D5-7）；
+   ③ 模型级规则搬出 pydantic 校验器、集中为 `MODEL_LEVEL_RULES` 纯函数求值，
+   以便「字段级错误 + 模型级错误」在一条 `ValidationError` 中**共存**；
+   ④ 顶层字段的错误消息追加「（环境变量 `EA_XXX`）」，使错误**可定位到具体环境变量**。
+   该 ADR 的 D5-3 条目已改为指向本条（`CLAUDE.md` §5.8：与既有 ADR 的偏离必须
+   显式提出，不得静默覆盖）—— **按 ADR-0031 D2，实施期的实现细节记在本规格，
+   ADR 只留契约与指针**。
 
 ### 未落地 / 仍挂账
 

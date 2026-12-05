@@ -93,14 +93,14 @@ UNIQUE (tenant_id, config_type, name) WHERE tenant_id IS NOT NULL
 
 ### 七、其余取值集合
 
-| 项 | 取值 |
-|---|---|
-| `config_type` | `AGENT_RUNTIME` / `MODEL` / `PROMPT` / `TOOL` / `KNOWLEDGE` / `CONTEXT_POLICY` / `RISK_POLICY` / `CONCURRENCY_POLICY`（对应基线 §12.1 行 1373–1384） |
-| `config_revision.status` / `tool_revision.status` / `agent_config.status` | `DRAFT` / `PUBLISHED` / `ARCHIVED` |
-| `tool_permission.permission_level` | `USE` / `APPROVE` / `ADMIN` |
-| `knowledge_permission.access_level` | `READ` / `WRITE` / `ADMIN` |
-| `provider_type` | `OPENAI` / `ANTHROPIC` / `OLLAMA` / `QWEN` / `AZURE` / `OTHER` |
-| `api_style` | `OPENAI_COMPATIBLE` / `ANTHROPIC` / `OLLAMA` |
+本组**取值集合**的权威落点是
+[`docs/database/database-design.md`](../database/database-design.md)：
+`config_type` 见其 §2.5 `app.agent_config` 小节（对应基线 §12.1 行 1373–1384 的后 8 类）、
+`provider_type` / `api_style` 见其 §2.5 `app.model_provider` 小节、
+版本化类表的 `status` 与授权级别取值见其 §2.6 裁决项汇总 A3 / A4。
+
+**本节不重复列出这些取值** —— 枚举清单是**索引**，不是决策；
+两处各列一份必然漂移（ADR-0031 D2）。
 
 ## 落地动作
 

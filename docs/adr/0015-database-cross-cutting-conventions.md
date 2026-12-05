@@ -69,20 +69,30 @@
 
 ## 同时默认采用的横切约定
 
-以下 10 项在同轮核对中按推荐方案默认采用，一并记录在案，可随时提出修订：
+以下 10 项在同轮核对中按推荐方案默认采用，一并记录在案，可随时提出修订。
 
-| # | 约定 | 内容 |
+**本表只承载「哪一项被采纳」与「它的权威细则在哪里」** ——
+各项的**具体内容**（列定义、CHECK 取值域、索引清单、脚本职责边界等）
+统一落在 [`docs/database/database-design.md`](../database/database-design.md) 第一部分，
+本表是那份文档的**索引**，不重复其结论（ADR-0031 D2：副本即删除）。
+
+| # | 约定 | 权威位置 |
 |---|---|---|
-| 1 | 公共列规范 | `created_at` / `updated_at` 为 `timestamptz NOT NULL DEFAULT now()`，由应用层显式更新，不使用数据库触发器；`created_by` 可空，引用 `iam.user.id` |
-| 2 | 删除语义 | 统一用状态位表达删除，不引入 `deleted_at` 软删除标记（`knowledge.document` 已有 `DELETED` 状态） |
-| 3 | 枚举载体 | 统一 `text` + `CHECK` 约束，不使用 PostgreSQL 原生 `ENUM`（基线状态集合标注为「建议状态」且可演进） |
-| 4 | `thread_id` 落表 | `runtime.agent_session.thread_id` 独立列，`UNIQUE NOT NULL`，与 `session_id` 一一对应 |
-| 5 | 跨 Schema 外键 | 启用。PostgreSQL 同库内跨 Schema FK 完全支持，`approval` → `runtime`、`knowledge` → `app` 的引用是硬约束 |
-| 6 | 级联删除语义 | 全部 `ON DELETE RESTRICT`（默认 `NO ACTION`）。审计类数据不随主体消失；级联需求改由应用层显式执行 |
-| 7 | 外键列索引 | 所有 FK 列建索引（PostgreSQL 不自动为 FK 建索引） |
-| 8 | `init_db.sql` 职责 | 入口 + 幂等模式；DDL 承载于 `scripts/sql/VNNNN__*.sql`。破坏性重置脚本单独放 `scripts/dev_reset_db.sql` |
-| 9 | Checkpointer 归属 | **排除**在 `init_db.sql` 之外；由 LangGraph Checkpointer 自行管理，本仓库不建不改（基线 §13.1 行 1432、§13.8 行 1546） |
-| 10 | `runtime.worker` 的 `tenant_id` | **不携带** —— Worker 是平台级资源，非租户业务数据 |
+| 1 | 公共列规范 | `docs/database/database-design.md` §2 |
+| 2 | 删除语义 | 同上 §2 |
+| 3 | 枚举载体 | 同上 §3 |
+| 4 | `thread_id` 落表 | 同上 §4 |
+| 5 | 跨 Schema 外键 | 同上 §5 |
+| 6 | 级联删除语义 | 同上 §5 |
+| 7 | 外键列索引 | 同上 §5 |
+| 8 | `init_db.sql` 职责 | 同上 §6 |
+| 9 | Checkpointer 归属 | 同上 §7 |
+| 10 | `runtime.worker` 的 `tenant_id` | 同上 §2「`tenant_id` 逐表归属」 |
+
+> **编号说明**：这 10 项的**编号由本 ADR 拥有**（`database-design.md` 各节标题
+> 以「【已裁决 · ADR-0015 默认采用项 N】」反向引用本表）；
+> 表级裁决项的编号（`R` / `I` / `A` / `P` / `K`）则由
+> `database-design.md` 的裁决项汇总表拥有 —— 两套编号互不重叠（ADR-0031 D3）。
 
 ## 落地动作
 
