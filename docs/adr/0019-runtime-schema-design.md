@@ -53,20 +53,13 @@ UNIQUE (session_id) WHERE released_at IS NULL
 
 ### 六、逐表裁决项（全部采纳推荐）
 
-| # | 裁决项 | 结论 |
-|---|---|---|
-| R1 | `agent_message.role` 取值 | `user` / `assistant` / `system` / `tool` —— 面向业务语义命名，应用层负责与 LangGraph 的 `human`/`ai`/`tool`/`system` 映射 |
-| R2 | `agent_message.seq` 作用域 | **Session 内**单调递增；唯一约束 `(session_id, seq)` |
-| R3 | `agent_message.task_id` / `run_id` 可空性 | 均为可空；助手消息必须有 `task_id`，由应用层保证 |
-| R4 | `agent_task_context` 与 `agent_task` 的关系 | **1:N** —— 同一 Task 可有多个不同 `context_type` 的上下文条目 |
-| R6 | `agent_task` / `agent_run` 错误字段形态 | `error_code` 取统一错误分类枚举（含 `INTERNAL_ERROR`）；`error_message` 为面向用户的说明 |
-| R7 | `worker.status` 取值 | `IDLE` / `BUSY` / `DRAINING` / `LOST` |
-| R9 | `outbox_event.status` 是否保留 | **保留** —— `PENDING` / `PUBLISHED` / `FAILED`，用于区分永久失败与待重试 |
-| R10 | `tool_execution.tool_revision_id` 是否需要 | **保留** —— 记录执行时实际使用的工具修订 |
-| R11 | `tool_execution.status` 取值 | `PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `TIMEOUT` / `REJECTED`（审批拒绝） |
-| R12 | `error_details` 存储范围 | 存储，经脱敏器过滤；**不存完整堆栈** |
-| R13 | `(task_id, seq)` 规范强度 | 以基线 §11.2 行 1337 的硬性表述为准；**已回写基线 §13.7** 统一为正式约束 |
-| R14 | `agent_session` 归档 / 软删除字段 | **不新增** —— 删除语义统一用状态位表达；会话清理走维护任务 |
+`runtime` 域的逐表裁决项（编号 R1 ~ R14）**全部采纳推荐方案**，逐条结论的
+权威清单是 [`docs/database/database-design.md`](../database/database-design.md)
+§2.2「`runtime` Schema 裁决项汇总」。
+
+**本 ADR 不重复该表** —— `R` 编号由那张汇总表拥有
+（ADR-0031 D3：编号空间按文档隔离）；本 ADR 保留的是上文 §一 ~ §五 的
+**理由与上下文**，以及 §七 ~ §八 的补充约定。
 
 ### 七、`runtime.worker` 不携带 `tenant_id`
 

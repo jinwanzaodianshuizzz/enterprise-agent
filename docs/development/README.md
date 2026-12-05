@@ -143,6 +143,8 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 | Phase 0.5A（公共基础能力现状分析） | [ADR-0022](../adr/0022-database-access-foundation.md) |
 | Phase 0.3（本地基础设施栈） | `deploy/compose/` |
 | CI 门禁流水线 | [ADR-0028](../adr/0028-ci-gate-and-doc-consistency-guard.md) + `.github/workflows/ci.yml` |
+| `CLAUDE.md` §7 职责边界裁决 | [ADR-0030](../adr/0030-claude-md-section-7-boundary.md)（纯文档裁决；含两条新增文档一致性守护） |
+| ADR 粒度阶梯裁决与存量回溯重构 | [ADR-0031](../adr/0031-adr-granularity-ladder-and-retrofit.md)（纯文档裁决；含两条新增文档一致性守护；含 30 份存量 ADR 的逐份重构） |
 
 ---
 
@@ -178,8 +180,8 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 
 | 议题 | 性质 | 出处 |
 |---|---|---|
-| `CLAUDE.md` §7 随阶段线性膨胀（**§7 已占 CLAUDE.md 的 49%**，428/869 行；11 个「已落地」段落） | 需先定「CLAUDE.md 承载什么」的职责边界 | ADR-0027 D4 |
-| ADR 粒度漂移（架构分叉 → 逐表裁决 → 阶段实施期副本） | ADR 机制自身的尺度问题 | ADR-0027 D4 |
+| ~~`CLAUDE.md` §7 随阶段线性膨胀~~ | ✅ 已由 [ADR-0030](../adr/0030-claude-md-section-7-boundary.md) 裁决：§7 只承载常青结构与现状快照，阶段实施记录归 `docs/development/`；新增两条文档一致性守护防复发 | ADR-0030 |
+| ~~ADR 粒度漂移（架构分叉 → 逐表裁决 → 阶段实施期副本）~~ | ✅ 已由 [ADR-0031](../adr/0031-adr-granularity-ladder-and-retrofit.md) 裁决：一份 ADR = 一个决策主题；三类内容各有其家（ADR / 专题文档 / `docs/development/`）；条款编号按文档隔离、ADR 内连续、跨文档引用必须带限定符；30 份存量 ADR 逐份处置；新增两条文档一致性守护（规则七 / 规则八）| ADR-0031 |
 | ~~缺 CI~~ | ✅ 已由 [ADR-0028](../adr/0028-ci-gate-and-doc-consistency-guard.md) 落地 | ADR-0028 |
 | Phase 2 无规格文档 | ⬜ **下一步主战场** —— 切片规划已定（见 §一），待写切片 A 规格 | 整体计划复核 |
 | ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射） | 随切片 A 补 `session_lock`；其余按需 | 整体计划复核 |

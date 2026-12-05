@@ -3,7 +3,7 @@
 - **状态**：**已实施**（Phase 0.5C-01，2026-12-03）—— 落地范围见
   [ADR-0023](</docs/adr/0023-orm-mapping-and-repository.md>) 与
   [工单拆分索引](./phase-0.5c-01-tickets.md)；本规格保留原决策文本，
-  实施中的偏离与细化记在 ADR-0023 的「实施口径」小节。
+  实施中的偏离与细化记在本规格的「实施细化」小节。
 - **关联 ADR**：[ADR-0023](</docs/adr/0023-orm-mapping-and-repository.md>)、[ADR-0022](</docs/adr/0022-database-access-foundation.md>)、[ADR-0015](</docs/adr/0015-database-cross-cutting-conventions.md>)、[ADR-0016](</docs/adr/0016-iam-schema-design.md>)、[ADR-0019](</docs/adr/0019-runtime-schema-design.md>)、[ADR-0006](</docs/adr/0006-alembic-migration-policy.md>)
 - **前序阶段**：Phase 0.5B（数据库访问基础层，已完成）
 - **后继阶段**：Phase 1（Runtime 状态表接入）
@@ -348,6 +348,105 @@ backend/tests/
 
 ---
 
+
+## 实施细化（Phase 0.5C-01）
+
+以下七项是既有裁决的**实施细化**，**不是新的架构决策**，因此不新增 ADR 编号
+（ADR-0014 编号约定）。它们此前记在 ADR-0023 的「实施口径」小节，
+按 ADR-0031 D1 的判据归本规格 —— **本节是这七项的唯一权威位置**。
+
+（ADR-0014 编号约定）。
+
+### 1. 守卫的**混合比对口径**
+
+一致性守卫采用「**约束名逐字 + 取值域 / 类型语义归一化**」的混合口径
+（见 D6）。归一化规则**独立单测** —— 守卫的正确性不能由守卫自己证明：
+归一化函数若是错的，守卫会「一致地报错」。因此归一化函数是**纯函数**，
+由 `tests/unit/test_orm_guard.py` 单独覆盖。
+
+### 2. 模型装配入口采用**显式导入清单**
+
+基础设施层只提供 `Base` / `MetaData`，**不负责**发现业务模型模块 ——
+基础设施层不能知道业务模块的存在。
+
+因此新增 `application/orm_registry.py` 作为**装配入口**，以
+**显式 import 清单**登记首批 13 张表：
+
+- **不采用** `importlib` 扫描式自动发现：自动发现让「哪些表被映射了」变成
+  运行时事实，评审时看不到、误删一个 import 就静默少登记一张表。
+- 显式清单让「映射了哪些表」**可评审、可 diff**。
+- 放在 **Application 层**（而非基础设施层）：Application 层是业务表的
+  **全集持有者**，向下依赖 Runtime 是合法方向；反之不成立。
+
+**代价**（如实记录）：首批 13 张表构成**闭合的外键引用集合**，因此这份清单
+必须**整组登记** —— 只导入要用的那一个模型模块**不够**，因为跨 Schema 字符串
+外键的目标表必须已登记在同一份 `MetaData` 中，否则 `flush` 抛
+`NoReferencedTableError`。后续每新增一张表都要往清单里加一行。
+
+### 3. Worker 侧只提供**组合层装配辅助**，不新建进程入口
+
+`apps/assembly.py` 提供 `DatabaseSessionProvider`：把
+「装配 `DatabaseResource` → 取得会话工厂 → 进程退出时释放」抽成**可复用单元**，
+供未来各 Worker 进程入口直接调用。
+
+- **为什么在组合层**：Worker 是**跨层边界上的宿主进程**（`CLAUDE.md` §5.9），
+  装配**发生在组合层**，Runtime 与 Harness 都不感知「连接池从哪来」。
+- **本阶段不提供调用它的进程入口** —— `apps/agent_worker/` 等入口属 Phase 1
+  「Agent Worker 是宿主进程」的落地范围。此处只提供可复用的装配能力。
+- **会话只作为方法参数在调用链上流动**：会话工厂经**构造注入**交给 Runtime 侧，
+  不进入 `ExecutionContext` / `RuntimeExecutionContext` 等跨层契约对象。
+
+### 4. **夹具先于 Repository** 的落地顺序
+
+规格给出的顺序理由（原文）：守卫依赖模型与夹具；Repository 依赖模型；
+夹具的快路径验证若失败会触发 D5 的退回分支，必须在 Repository 大量落地
+**之前**确认。
+
+实施口径：**T03（夹具）→ T04（一致性守卫）→ T05 ~ T07（Repository）**。
+Repository 大量落地前，快路径的 savepoint 组合已先行验证通过。
+
+### 5. 拆出 `CreatedAtMixin` —— **工单原文与 DDL 事实冲突的裁决**
+
+工单 #18 第 8 条原文：「DDL 无 `updated_at` 的 6 张表**只混**
+`CommonColumnsMixin`」。但 DDL 事实是：**首批 13 张表全部有 `created_at`** ——
+只混 `CommonColumnsMixin` 会**缺 `created_at` 列**，与工单自己要求的
+「列集合完全一致」（D6）直接冲突。
+
+**裁决**：把 `created_at` 从 `CommonColumnsMixin` 里**拆出来**，
+单独成为 `CreatedAtMixin`；`TimestampedMixin` 继承它并追加 `updated_at`。
+那 6 张没有 `updated_at` 的表（事件、租约、Checkpoint 引用、Outbox 事件、
+配置修订、配置快照）改为混 `CommonColumnsMixin + CreatedAtMixin`。
+
+**理由**：「有创建时间」是全部业务表的共性，「有更新时间」才是可选项 ——
+按 DDL 事实分成两个 Mixin，而不是按工单原文硬套一个。
+
+### 6. **租户作用域是查询条件，不是可选参数**
+
+面向**用户 / Task** 这类带 `tenant_id` 的业务对象的写入口
+（`UserRepository.update_status` / `record_login`、
+`TaskRepository.claim_queued` / `update_status`）**强制带 `tenant_id`**，
+并把它写进 `UPDATE ... WHERE` 条件。
+
+**理由**：CLAUDE.md §6.2「租户业务数据带 `tenant_id`」要求租户隔离
+**在数据层强制执行**，而不是依赖调用方自觉 —— 少传一个参数就跨租户写，
+正是这类守卫要挡住的事。
+
+**例外**：按**全局唯一 id** 更新的平台内部对象（Run、Outbox 事件、
+Worker 租约、Checkpoint 引用）**不强制** `tenant_id` ——
+它们的 id 本身全局唯一，租户作用域由上游 Session / Task 链路保证；
+强行加参数只会制造无意义的调用负担。
+
+### 7. Repository 基类与几处**边界口径**
+
+| 项 | 裁决 | 理由 |
+|---|---|---|
+| **通用 `Repository[M, D]` 基类**落位 `infrastructure/database/repository.py` | **采纳** | 它只提供「按主键取一条 / 不存在抛 `ResourceNotFoundError` / 受影响行数」这类**不含业务语义**的技术骨架；具体表的转换函数与查询条件由业务仓储自带 | 
+| **`fencing_token` 取号（`next_fencing_token`）放在 Worker 仓储** | **采纳** | DDL 事实：`fencing_token` **无 `server_default`**，只能显式取号；序列取号是**数据访问**，放业务层会让业务层直接写 SQL，反而破坏分层 |
+| **`renew` / `release` / `heartbeat` 只做条件更新** | **采纳** | 本阶段只提供**数据访问**：带 `fencing_token` 校验的 `UPDATE` + 受影响行数判定。**租约是否过期、失联如何判定**属 Lease / Heartbeat 业务逻辑，留给 Phase 2 的 Runtime 实现 |
+| **`EventRepository.next_seq` 是读-改-写** | **保留并标注** | 事件序号语义是「同一 Task 的事件由单一写入方顺序追加」；并发场景由 `(task_id, seq)` 唯一约束**兜底失败**，而不是靠读-改-写保证 —— 方法 docstring 已写明该前提 |
+| **两层各有 `ResourceNotFoundError`** | **保留** | `shared/` 的那份**不带协议概念**（跨层业务异常，Repository 的 `get_by_id` 抛出）；`application/api/` 的那份**带 HTTP 状态码**（错误信封用）。两者 docstring 互相标注，**不得混用** |
+| **`standalone_session_factory` 第三个测试夹具** | **保留** | 快路径（共享库 + savepoint）、独立库路径之外，另需一个**能跨事务边界**的会话工厂（测 Outbox 原子性：先独立提交前置数据，再在单独事务里观察回滚）。命名按「独立于快慢路径的独立会话」取 |
+
 ## Testing Decisions
 
 ### 测什么：只测外部可观察行为
@@ -476,8 +575,8 @@ backend/tests/
 - **D12 快路径验证结论**：savepoint 组合在 psycopg 3 异步下**可用**，
   未触发「每用例显式清理目标表」的退回分支；但引擎须**按用例创建**、
   用例结束即 `dispose`（连接池与 event loop 绑定，event loop 作用域为用例级）。
-  详见 ADR-0023 D12 与「实施口径」第 4 条。
-- **规格与实施的三处偏离**（均已记入 ADR-0023「实施口径」，不改变裁决本身）：
+  详见 ADR-0023 D5 与「实施细化」第 4 条。
+- **规格与实施的三处偏离**（均已记入本规格「实施细化」，不改变裁决本身）：
   1. **守卫混合比对口径** —— 约束名逐字 + 取值域 / 类型语义归一化；
   2. **模型装配入口采用显式导入清单**（`application/orm_registry.py`），
      不采用 `importlib` 自动发现；
@@ -487,12 +586,12 @@ backend/tests/
   「DDL 无 `updated_at` 的 6 张表**只混** `CommonColumnsMixin`」与 DDL 事实
   （13 张表**全部**有 `created_at`）及 D13「列集合完全一致」冲突 ——
   拆出 `CreatedAtMixin`（仅 `created_at`），`TimestampedMixin` 继承并追加
-  `updated_at`。**已收录进 ADR-0023「实施口径」第 5 条。**
-- **租户作用域口径**（ADR-0023「实施口径」第 6 条）：面向用户 / Task 的
+  `updated_at`。**已收录进本规格「实施细化」第 5 条。**
+- **租户作用域口径**（「实施细化」第 6 条）：面向用户 / Task 的
   写入口**强制带 `tenant_id`** 并写进 `UPDATE ... WHERE` 条件；
   按全局唯一 id 更新的平台内部对象（Run / Outbox / 租约 / Checkpoint 引用）
   不强制。
-- **Repository 边界口径**（ADR-0023「实施口径」第 7 条）：通用 `Repository[M, D]`
+- **Repository 边界口径**（「实施细化」第 7 条）：通用 `Repository[M, D]`
   基类落位基础设施层；`fencing_token` 取号在 Worker 仓储；
   `renew` / `release` / `heartbeat` **只做条件更新**（Lease 判定属 Phase 2）；
   `EventRepository.next_seq` 是读-改-写（靠 `(task_id, seq)` 唯一约束兜底）；

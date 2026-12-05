@@ -105,4 +105,4 @@ Repository（第 3 步）依赖模型；夹具的快路径验证（第 5 步）�
 | 编号 | 冲突 | 裁决 | 留痕位置 |
 |---|---|---|---|
 | `EA-05C01-T01` | 规格 D2 / D11 称「公共列 Mixin」，实现中 `CommonColumnsMixin` 实为「标识列 Mixin」（只含 `id`） | 沿用 T01 已落地命名，不改名（改名波及 T01 产物与测试）；语义在 `orm.py` docstring 中澄清 | `orm.py` · `CommonColumnsMixin` |
-| `EA-05C01-T02` | 工单 #18 第 8 条「DDL 无 `updated_at` 的 6 张表**只混** `CommonColumnsMixin`」与 DDL 事实（13 张表**全部**有 `created_at`）及规格 D13「列集合完全一致」冲突 | 拆出 `CreatedAtMixin`（仅 `created_at`），`TimestampedMixin` 继承并追加 `updated_at`；那 6 张表改混 `CommonColumnsMixin + CreatedAtMixin` | `orm.py` · `CreatedAtMixin` ·「裁决记录」段；待 ADR-0023 收录 |
+| `EA-05C01-T02` | 工单 #18 第 8 条「DDL 无 `updated_at` 的 6 张表**只混** `CommonColumnsMixin`」与 DDL 事实（13 张表**全部**有 `created_at`）及规格 D13「列集合完全一致」冲突 | 拆出 `CreatedAtMixin`（仅 `created_at`），`TimestampedMixin` 继承并追加 `updated_at`；那 6 张表改混 `CommonColumnsMixin + CreatedAtMixin` | `orm.py` · `CreatedAtMixin` ·规格「实施细化」第 5 条（已收录） |
