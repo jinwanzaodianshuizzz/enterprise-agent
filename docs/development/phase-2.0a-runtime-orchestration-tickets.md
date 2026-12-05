@@ -24,8 +24,8 @@
 | `EA-2A0-T05` | `RuntimeExecutionContext` 落地 `shared/` | 无（可立即开始） | 跨层基础类型 | ✅ 已实施 |
 | `EA-2A0-T06` | Session / Task / Run 三个 Manager | T03、T04、T05 | Runtime | ✅ 已实施 |
 | `EA-2A0-T07` | Runtime Ports 协议与 DTO | 无（可立即开始） | Runtime | ✅ 已实施 |
-| `EA-2A0-T08` | Checkpoint Coordinator（引用维护与查询） | T07 | Runtime | ⬜ 待实施 |
-| `EA-2A0-T09` | 文档回填（ADR-0032 / `CLAUDE.md` §7.2 / 台账 / ADR-0029 勘误） | T01 ~ T08 全部 | 文档 | ⬜ 待实施 |
+| `EA-2A0-T08` | Checkpoint Coordinator（引用维护与查询） | T07 | Runtime | ✅ 已实施（2026-12-06） |
+| `EA-2A0-T09` | 文档回填（ADR-0032 / `CLAUDE.md` §7.2 / 台账 / ADR-0029 勘误） | T01 ~ T08 全部 | 文档 | ✅ 已实施（2026-12-06） |
 
 > **不新增票的三项**（规格已明确，避免票据冗余）：
 > - `EventPort` 只有协议、无实现体 → 随 **T07** 落地，不单独占票；
@@ -762,11 +762,34 @@ T07（`CheckpointRefPort` 协议）。
 
 **7. 验收标准**
 
-- [ ] `CheckpointCoordinator` 实现 `CheckpointRefPort`。
-- [ ] 引用登记与查询可用。
-- [ ] `thread_id` 不一致时拒绝登记。
-- [ ] `tenant_id` / `session_id` 由 `task_id` 反查得出，**不接受调用方传入**。
-- [ ] 零 Checkpointer 依赖、零 Graph State 字段。
+- [x] `CheckpointCoordinator` 实现 `CheckpointRefPort`。
+- [x] 引用登记与查询可用。
+- [x] `thread_id` 不一致时拒绝登记。
+- [x] `tenant_id` / `session_id` 由 `task_id` 反查得出，**不接受调用方传入**。
+- [x] 零 Checkpointer 依赖、零 Graph State 字段。
+
+**8. 实施口径补记（2026-12-06 · 实施期追加）**
+
+票据与规格 §13 都**没有**回答一个实现期必然遇到的问题：
+**`CheckpointRefPort` 的签名里没有数据库会话，Coordinator 的会话从哪来？**
+
+* **约束回顾** —— 边界文档 §5.1「跨层上下文**不传递数据库 Session**」；
+  Ports 是 Harness ↔ Runtime 的唯一通道，而 Harness 手里没有会话
+  （会话属 Worker 进程）。三个 Manager 之所以能「接收外部传入的
+  `AsyncSession`」，是因为它们**只被 Worker（Runtime 侧）调用**；
+  而 `CheckpointCoordinator` 是**被 Harness 经 Ports 调用**的。
+* **取定** —— Coordinator **构造时注入两个「会话作用域」**
+  （`write_scope` / `read_scope`），作用域是一个
+  `Callable[[], AbstractAsyncContextManager[AsyncSession]]`；
+  **组合层**（`apps/assembly.py`）用基础设施层的 `transaction()` /
+  `read_session()` 构造这两个作用域并注入。
+* **为什么读写两个作用域** —— ADR-0022 D4：读路径**结构上就没有提交能力**
+  （`read_session` 绝不隐式提交）。一个作用域会让读路径也跑在写事务里。
+* **为什么协调器自己不调 `begin` / `commit`** —— 事务边界由**注入方**决定，
+  与三个 Manager「不开事务」的纪律同源；协调器源码里**零**事务控制调用
+  （单元测试以 AST 断言守护）。
+* **落点** —— 该口径是**可逆的实现细节**，按 ADR-0031 D1 **不进 ADR**；
+  记录在本票据（本页）与切片 A 规格 §13.5。
 
 ---
 
@@ -826,12 +849,22 @@ T01 ~ T08 全部。
 
 **7. 验收标准**
 
-- [ ] ADR-0032 存在，条款编号连续，跨文档引用带限定符。
-- [ ] `docs/adr/README.md` 索引已补录 `0032`。
-- [ ] ADR-0029 与台账的「17 个」**已勘误**，且真实清单与规格 §2.4 一致。
-- [ ] `CLAUDE.md` §7.2 的 ORM 覆盖口径为 **14 张**。
-- [ ] 台账阶段映射表含 Phase 2.0a 行。
-- [ ] `tests/unit/test_docs_consistency.py` 全绿。
+- [x] ADR-0032 存在，条款编号连续，跨文档引用带限定符。
+- [x] `docs/adr/README.md` 索引已补录 `0032`。
+- [x] ADR-0029 与台账的「17 个」**已勘误**，且真实清单与规格 §2.4 一致。
+- [x] `CLAUDE.md` §7.2 的 ORM 覆盖口径为 **14 张**。
+- [x] 台账阶段映射表含 Phase 2.0a 行。
+- [x] `tests/unit/test_docs_consistency.py` 全绿。
+
+**8. 实施口径补记（2026-12-06 · 实施期追加）**
+
+* ADR-0032 与 `docs/adr/README.md` 的索引条目在**规格阶段已随 ADR 落地**
+  （提交 `23e4611`）—— 本票的 T09 实施内容是**其余各处的回填**：
+  台账阶段映射表（Phase 2.0a 行 + 状态「已落地」）、阶段文档清单状态、
+  §五 待办表（ORM 覆盖口径行闭环）、`CLAUDE.md` §7.2（13 → **14 张**）
+  与 §7.3 阶段索引表（Phase 2.0a 行）、根 README 阶段表。
+* 「17 个」的勘误（ADR-0029 修订块 + 台账引注）在**规格阶段**已写入，
+  本票只复核其与规格 §2.4 的口径一致（**28 个自有方法** / **29 个原子原语**）。
 
 ---
 

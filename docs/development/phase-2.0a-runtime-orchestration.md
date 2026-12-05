@@ -726,6 +726,31 @@ CLAUDE.md §5.3 定 Checkpoint Coordinator 的职责是三件：**引用维护**
 
 `CheckpointCoordinator` 在登记引用时**校验这一点**：`thread_id` 必须能对上 `task_id → session_id → agent_session.thread_id` 的链路。**本切片不校验 Checkpointer 侧是否真有这个 checkpoint** —— 那需要 Checkpointer（切片 C）。
 
+### 13.5 会话来源与事务边界（实施口径 · 2026-12-06 追加）
+
+§11.3 的 Ports 方法集里**没有数据库会话**，而 §11.3.1 明确 Ports **不传**
+租户 / 会话 / 执行权令牌 —— 那么 `CheckpointCoordinator` 的会话从哪来？
+
+* **边界文档 §5.1**：跨层上下文**不传递数据库 Session**。Harness 手里没有
+  会话（会话属 Worker 进程），因此 **Ports 通道不可能带会话**。
+* **三个 Manager 为什么能「收外部会话」** —— 它们**只被 Worker（Runtime 侧）**
+  调用，调用方手里有会话；`CheckpointCoordinator` 是**被 Harness 经 Ports
+  调用**的，调用方手里没有。
+* **取定**：协调器**构造时注入两个「会话作用域」**（`write_scope` /
+  `read_scope`），类型是
+  `Callable[[], AbstractAsyncContextManager[AsyncSession]]`；
+  **组合层**（`apps/assembly.py`）用基础设施层的 `transaction()` /
+  `read_session()` 构造并注入。
+* **读写分两个作用域** —— ADR-0022 D4：读路径**结构上就没有提交能力**。
+* **协调器自己不调 `begin` / `commit`** —— 事务边界由注入方决定，
+  与三个 Manager「不开事务」的纪律同源。
+* **装配入口签名随之变化** —— `assemble_runtime_components(session_factory)`
+  由「无参」改为「给定会话工厂」（§9.4「给定一个 `AsyncSession` 工厂，
+  产出四个组件」）。
+
+> 本节是**可逆的实现细节**，按 ADR-0031 D1 **不进 ADR**；实施记录见
+> 票据 `EA-2A0-T08` 的「实施口径补记」。
+
 ---
 
 ## 14. 实施决策清单

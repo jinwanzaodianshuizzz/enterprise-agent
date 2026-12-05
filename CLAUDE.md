@@ -409,10 +409,10 @@ Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
 `EA_CORS_ALLOW_CREDENTIALS=true` 同时出现，**禁止**显式开启 OpenAPI 文档。
 
 **ORM 覆盖口径**：`scripts/init_db.sql` 落库 **41 张表**（DDL 设计 42 张，
-`app.skill_definition` 有意延后至 Phase 4），**ORM 只映射 13 张**
-（`runtime/` 8 张 + `application/iam/` 2 张 + `application/config/` 3 张）。
-其余 28 张按需映射 —— 其中 **`runtime.session_lock`**（Session 互斥的关键表）
-随 Phase 2 切片 A 补。逐表口径见
+`app.skill_definition` 有意延后至 Phase 4），**ORM 只映射 14 张**
+（`runtime/` 9 张 + `application/iam/` 2 张 + `application/config/` 3 张）。
+其余 27 张按需映射 —— **`runtime.session_lock`**（Session 互斥的关键表）
+已随 Phase 2 切片 A 补齐。逐表口径见
 [`docs/database/database-design.md`](docs/database/database-design.md)。
 
 **依赖现状**：生产依赖为 `uuid6` / `fastapi` / `uvicorn[standard]` / `pydantic` /
@@ -430,7 +430,7 @@ Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
 （ADR-0027 D1）—— 本表只是指针，不复述实施内容。
 
 下表混合了两类条目：**有阶段编号的实施子阶段**（对应 `docs/development/` 的阶段文档）
-与 **纯文档裁决**（ADR-0027 ~ 0031 —— 它们修订或规划阶段体系与文档机制，
+与 **纯文档裁决**（ADR-0027 ~ 0032 —— 它们修订或规划阶段体系与文档机制，
 本身不构成实施子阶段，阶段号一栏记 `—`）。
 
 | 阶段 | 内容 | 权威文档 |
@@ -447,6 +447,7 @@ Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
 | Phase 0.6-01 | 基础设施资源生命周期 | `docs/development/phase-0.6-01-infrastructure-lifecycle.md` |
 | Phase 0.7-01 | 健康检查与就绪状态 | [ADR-0025](docs/adr/0025-health-check-readiness-model.md) |
 | Phase 1.0 | Agent 核心执行运行时 | [ADR-0026](docs/adr/0026-agent-core-runtime-phase-1.0.md) |
+| Phase 2.0a | Phase 2 切片 A（Runtime 编排内核） | [`docs/development/phase-2.0a-runtime-orchestration.md`](docs/development/phase-2.0a-runtime-orchestration.md) · [ADR-0032](docs/adr/0032-runtime-orchestration-state-and-concurrency-contract.md) |
 | — | 阶段编号映射与 Phase 1 验收裁剪 | [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) |
 | — | CI 门禁与文档一致性守护 | [ADR-0028](docs/adr/0028-ci-gate-and-doc-consistency-guard.md) |
 | — | Phase 2 切片规划与技术选型 | [ADR-0029](docs/adr/0029-phase-2-slicing-and-key-choices.md) |

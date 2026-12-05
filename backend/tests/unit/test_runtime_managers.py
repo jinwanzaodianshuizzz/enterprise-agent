@@ -34,7 +34,9 @@ from pathlib import Path
 from typing import Any, get_type_hints
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
 from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.session.manager import SessionManager
 from enterprise_agent.runtime.task.manager import TaskManager
@@ -365,16 +367,18 @@ def test_mark_lost的目标状态是LOST() -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_装配入口产出三个Manager() -> None:
-    """``apps/assembly.py`` 的 Runtime 装配入口产出前三个 Manager。
+def test_装配入口产出四个组件() -> None:
+    """``apps/assembly.py`` 的 Runtime 装配入口产出**四个**组件。
 
-    **CheckpointCoordinator 不在此列** —— 它属 T08（本票只装前三个）。
+    三个 Manager + ``CheckpointCoordinator``（规格 §9.4 / 验收 A22）。
+    协调器持有的是**会话作用域**而非会话 —— 装配本身不建连。
     """
     from apps.assembly import RuntimeComponents, assemble_runtime_components
 
-    组件 = assemble_runtime_components()
+    组件 = assemble_runtime_components(async_sessionmaker())
 
     assert isinstance(组件, RuntimeComponents)
     assert isinstance(组件.session_manager, SessionManager)
     assert isinstance(组件.task_manager, TaskManager)
     assert isinstance(组件.run_manager, RunManager)
+    assert isinstance(组件.checkpoint_coordinator, CheckpointCoordinator)

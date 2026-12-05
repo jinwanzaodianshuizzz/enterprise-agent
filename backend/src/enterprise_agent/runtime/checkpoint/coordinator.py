@@ -1,0 +1,269 @@
+"""Checkpoint 引用的受控入口（Phase 2.0A · EA-2A0-T08 · 规格 §13）。
+
+**这个组件是什么** —— 把「Run ↔ Checkpoint 引用」这件事收进一个受控组件：
+调用方（Harness 经 ``CheckpointRefPort``）**不直接摸**
+``runtime.execution_checkpoint_ref``，而是经这里登记与查询。
+
+**它只做三件事**（规格 §13.3）：
+
+1. **DTO ↔ Record 的转换收在一处** —— ports 层的 ``CheckpointRefInfo``
+   与 Runtime 内部的 ``CheckpointRefRecord`` 之间的映射只存在于本模块，
+   仓储形状演进时不会外溢到 Harness；
+2. **校验 ``thread_id`` 与 ``agent_session.thread_id`` 的一致性**
+   （链路：``task_id → session_id → agent_session.thread_id``，规格 §13.4）；
+3. **提供受控入口** —— 租户归属由 ``task_id`` 反查（见下）。
+
+**为什么租户归属由数据反查**（规格 §11.3.1）：``execution_checkpoint_ref``
+的 ``tenant_id`` 在 DDL 里是 ``NOT NULL``，而 ``CheckpointRefPort`` 的签名
+**不含** ``tenant_id`` —— 这是有意的落位。CLAUDE.md §4 红线 6 要求可信身份
+由服务端注入；若租户身份是调用方能填的字段，填错即跨租户写入。由
+``task_id`` 反查，租户归属被**钉死在数据本身**，调用方无从干预。
+**同理不接受调用方传入 ``session_id``** —— 会话由 Task 行反查。
+
+**本切片不校验 Checkpointer 侧是否真有该 checkpoint** —— 那需要读
+Checkpointer 的实际状态，而 Checkpointer 是切片 C 才引入的依赖
+（规格 §13.1）。同理**不校验** ``fencing_token``（切片 A 没有 Worker 与
+Lease，令牌无生产者；校验随切片 B 的执行权接入落地）。
+
+**不存 Graph State** —— 引用表只记录引用与执行元数据（CLAUDE.md §5.3）；
+本模块的 DTO 字段集里**没有任何**承载状态快照的字段。
+
+**会话从哪来** —— Ports 通道**不传数据库 Session**（边界文档 §5.1：
+跨层上下文不携带数据库 Session），Harness 手里也没有会话。因此协调器
+**自己取会话**：构造时注入两个「会话作用域」（``write_scope`` /
+``read_scope``），作用域返回一个异步上下文管理器，产出 ``AsyncSession``。
+
+* **事务边界由注入方决定** —— 组合层用基础设施层的 ``transaction()`` /
+  ``read_session()`` 构造作用域；协调器自身**不调用** ``begin`` /
+  ``commit`` / ``rollback``（与三个 Manager 同一纪律）。
+* **读写分两个作用域** —— 读路径在结构上就没有提交能力
+  （ADR-0022 D4：``read_session`` 绝不隐式提交）。
+
+**依赖方向** —— 本模块只依赖 Runtime 内部模块与 ``shared/``，**零**
+``harness`` import、**零** Checkpointer 依赖（Runtime 不反向依赖 Harness，
+CLAUDE.md §3 / §5.9）。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from enterprise_agent.runtime.checkpoint.repository import (
+    CheckpointRefRecord,
+    CheckpointRefRepository,
+)
+from enterprise_agent.runtime.errors import CheckpointReferenceError
+from enterprise_agent.runtime.ports.checkpoint_port import CheckpointRefInfo
+from enterprise_agent.runtime.session.repository import SessionRecord, SessionRepository
+from enterprise_agent.runtime.task.repository import TaskRepository
+from enterprise_agent.shared.exceptions import ResourceNotFoundError
+
+__all__ = ["CheckpointCoordinator", "SessionScope"]
+
+#: 会话作用域 —— 返回一个异步上下文管理器，产出一个 ``AsyncSession``。
+#:
+#: **事务边界不在这里** —— 作用域由**组合层**用基础设施层的
+#: ``transaction()`` / ``read_session()`` 构造，协调器只负责「进入作用域、
+#: 用完退出」。
+SessionScope = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+
+def _parse_uuid(value: str, field: str) -> uuid.UUID:
+    """把 Ports 通道传来的字符串标识符解析为 UUID。
+
+    :param value: 标识符字符串。
+    :param field: 字段名 —— 出现在诊断信息里。
+    :return: 解析出的 UUID。
+    :raises CheckpointReferenceError: 标识符不是合法 UUID。
+    """
+    try:
+        return uuid.UUID(value)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise CheckpointReferenceError(
+            reason="INVALID_IDENTIFIER",
+            message=f"{field} 不是合法的标识符",
+            details={"field": field, "value": str(value)},
+        ) from exc
+
+
+def _to_info(record: CheckpointRefRecord) -> CheckpointRefInfo:
+    """仓储记录 → ports 层视图。
+
+    **逐字段转换收在这一处**（规格 §13.3）—— ports 层不暴露
+    ``*Record``，Runtime 内部的记录形状演进时不会外溢到 Harness。
+
+    :param record: 仓储记录。
+    :return: 引用视图。
+    """
+    return CheckpointRefInfo(
+        id=str(record.id),
+        task_id=str(record.task_id),
+        run_id=str(record.run_id),
+        thread_id=str(record.thread_id),
+        checkpoint_id=record.checkpoint_id,
+        checkpoint_ns=record.checkpoint_ns,
+        # 复制一份 —— 视图是不可变的，不该与仓储侧共用同一个可变对象。
+        metadata=None if record.checkpoint_metadata is None else dict(record.checkpoint_metadata),
+    )
+
+
+class CheckpointCoordinator:
+    """Checkpoint 引用协调器 —— 引用维护 + 查询（恢复协调属切片 C）。
+
+    **实现** :class:`~enterprise_agent.runtime.ports.checkpoint_port.CheckpointRefPort`
+    —— Harness 经 Ports 通道调用它，Runtime 侧提供实现。
+
+    :param write_scope: 写路径的会话作用域（登记引用）。
+    :param read_scope: 读路径的会话作用域（查询引用）；``None`` 时复用
+        ``write_scope``。
+    :param refs: 引用仓储；``None`` 时自建。
+    :param tasks: 任务仓储；``None`` 时自建。
+    :param agent_sessions: 会话仓储；``None`` 时自建。
+    """
+
+    def __init__(
+        self,
+        *,
+        write_scope: SessionScope,
+        read_scope: SessionScope | None = None,
+        refs: CheckpointRefRepository | None = None,
+        tasks: TaskRepository | None = None,
+        agent_sessions: SessionRepository | None = None,
+    ) -> None:
+        """构造协调器（**不建立连接** —— 仓储本身无状态）。
+
+        :param write_scope: 写路径的会话作用域。
+        :param read_scope: 读路径的会话作用域；``None`` 时复用 ``write_scope``。
+        :param refs: 引用仓储；``None`` 时自建。
+        :param tasks: 任务仓储；``None`` 时自建。
+        :param agent_sessions: 会话仓储；``None`` 时自建。
+        """
+        self._write_scope = write_scope
+        self._read_scope = read_scope if read_scope is not None else write_scope
+        self._refs = refs if refs is not None else CheckpointRefRepository()
+        self._tasks = tasks if tasks is not None else TaskRepository()
+        self._agent_sessions = (
+            agent_sessions if agent_sessions is not None else SessionRepository()
+        )
+
+    async def register_reference(
+        self,
+        task_id: str,
+        run_id: str,
+        thread_id: str,
+        checkpoint_id: str,
+        checkpoint_ns: str | None,
+        metadata: dict[str, Any] | None,
+    ) -> CheckpointRefInfo:
+        """登记一条 Run ↔ Checkpoint 引用，返回登记后的引用视图。
+
+        **租户归属由 ``task_id`` 反查** —— 调用方**不能**指定租户
+        （规格 §11.3.1）。会话与线程的一致性在登记前校验
+        （规格 §13.4）。
+
+        :param task_id: 任务标识。
+        :param run_id: 执行尝试标识。
+        :param thread_id: 与 LangGraph Checkpointer 关联的线程标识。
+        :param checkpoint_id: Checkpointer 侧的 checkpoint 标识。
+        :param checkpoint_ns: Checkpointer 侧的命名空间（可为空）。
+        :param metadata: **执行元数据**（不是状态快照）。
+        :return: 登记后的引用视图。
+        :raises ResourceNotFoundError: 任务或会话不存在。
+        :raises CheckpointReferenceError: 标识符非法；或线程与会话不一致。
+        """
+        task_uuid = _parse_uuid(task_id, "task_id")
+        run_uuid = _parse_uuid(run_id, "run_id")
+        thread_uuid = _parse_uuid(thread_id, "thread_id")
+
+        async with self._write_scope() as session:
+            task = await self._tasks.find_by_id(session, task_uuid)
+            if task is None:
+                raise ResourceNotFoundError(
+                    "任务不存在", details={"task_id": task_id}
+                )
+
+            agent_session = await self._agent_sessions.find_by_id(session, task.session_id)
+            if agent_session is None:
+                raise ResourceNotFoundError(
+                    "会话不存在", details={"session_id": str(task.session_id)}
+                )
+
+            self._assert_thread_matches(agent_session, thread_uuid, thread_id)
+
+            record = await self._refs.create(
+                session,
+                # 租户由 Task 行反查 —— 调用方无从干预（规格 §11.3.1）。
+                tenant_id=task.tenant_id,
+                task_id=task_uuid,
+                run_id=run_uuid,
+                thread_id=thread_uuid,
+                checkpoint_id=checkpoint_id,
+                checkpoint_ns=checkpoint_ns,
+                checkpoint_metadata=metadata,
+            )
+
+        return _to_info(record)
+
+    async def list_by_run(self, run_id: str) -> Sequence[CheckpointRefInfo]:
+        """列出某个 Run 的全部引用（按创建时间排序）。
+
+        **实际可用的状态以 Checkpointer 为准**（CLAUDE.md §5.3）——
+        本切片只返回引用与执行元数据。
+
+        :param run_id: 执行尝试标识。
+        :return: 引用视图序列。
+        :raises CheckpointReferenceError: 标识符不是合法 UUID。
+        """
+        run_uuid = _parse_uuid(run_id, "run_id")
+
+        async with self._read_scope() as session:
+            records = await self._refs.list_by_run(session, run_uuid)
+
+        return [_to_info(record) for record in records]
+
+    async def find_by_checkpoint(
+        self, thread_id: str, checkpoint_id: str
+    ) -> CheckpointRefInfo | None:
+        """按 ``(thread_id, checkpoint_id)`` 查找引用；不存在时返回 ``None``。
+
+        :param thread_id: 与 LangGraph Checkpointer 关联的线程标识。
+        :param checkpoint_id: Checkpointer 侧的 checkpoint 标识。
+        :return: 引用视图；不存在时返回 ``None``。
+        :raises CheckpointReferenceError: 标识符不是合法 UUID。
+        """
+        thread_uuid = _parse_uuid(thread_id, "thread_id")
+
+        async with self._read_scope() as session:
+            record = await self._refs.find_by_checkpoint(session, thread_uuid, checkpoint_id)
+
+        return None if record is None else _to_info(record)
+
+    @staticmethod
+    def _assert_thread_matches(
+        agent_session: SessionRecord, thread_uuid: uuid.UUID, thread_id: str
+    ) -> None:
+        """校验 ``thread_id`` 与 ``agent_session.thread_id`` 一致（规格 §13.4）。
+
+        **不一致意味着引用指向了另一个会话的 Checkpoint** —— 恢复时会串。
+
+        :param agent_session: 任务所属的会话记录。
+        :param thread_uuid: 待登记的线程标识。
+        :param thread_id: 待登记的线程标识（原始字符串，用于诊断）。
+        :raises CheckpointReferenceError: 两者不一致。
+        """
+        if agent_session.thread_id == thread_uuid:
+            return
+        raise CheckpointReferenceError(
+            reason="THREAD_MISMATCH",
+            message="Checkpoint 引用的线程与会话不一致",
+            details={
+                "task_session_id": str(agent_session.id),
+                "expected_thread_id": str(agent_session.thread_id),
+                "given_thread_id": thread_id,
+            },
+        )

@@ -30,7 +30,7 @@ from typing import Any, Literal
 from enterprise_agent.shared.enums import ErrorCategory
 from enterprise_agent.shared.exceptions import EnterpriseAgentError
 
-__all__ = ["InvalidStateTransitionError", "SessionLockedError"]
+__all__ = ["CheckpointReferenceError", "InvalidStateTransitionError", "SessionLockedError"]
 
 #: 受状态机管辖的实体类型。
 #:
@@ -130,3 +130,44 @@ class SessionLockedError(EnterpriseAgentError):
             message if message is not None else "会话已被占用，存在未释放的运行锁",
             details=merged_details,
         )
+
+
+class CheckpointReferenceError(EnterpriseAgentError):
+    """Checkpoint 引用登记被拒 —— 引用本身不合法或不指向本会话。
+
+    **何时抛**（规格 §13.4 / §11.3.1）：
+
+    * ``thread_id`` 与 ``agent_session.thread_id`` 不一致 —— 引用指向了
+      另一个会话的 Checkpoint，恢复时会串；
+    * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
+      明确失败而不是落库一个坏引用。
+
+    **诊断字段**：``reason`` —— 取值 ``"INVALID_IDENTIFIER"`` /
+    ``"THREAD_MISMATCH"``，供调用方分支判断；其余信息进 ``details``
+    （**只写日志，不返回给调用方**）。
+
+    **为什么 ``category`` 是 ``VALIDATION_ERROR``** —— 与同模块另两个异常
+    同一口径（见模块 docstring）：细分语义由 ``code`` 与 ``reason`` 承载，
+    不改共享的 9 值错误分类。
+    """
+
+    code = "CHECKPOINT_REFERENCE_INVALID"
+    category = ErrorCategory.VALIDATION_ERROR
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造 Checkpoint 引用异常。
+
+        :param reason: 稳定的拒绝原因（供分支判断）。
+        :param message: 面向调用方的安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        # 必填字段最后写入 —— 附加诊断信息不得覆盖它。
+        merged_details.update({"reason": reason})
+        super().__init__(message, details=merged_details)
