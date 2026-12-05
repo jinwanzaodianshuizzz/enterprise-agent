@@ -513,7 +513,8 @@ Coordinator 时新增 `CheckpointReferenceError`（`code =
 CHECKPOINT_REFERENCE_INVALID`，`category = VALIDATION_ERROR`），用 `reason`
 区分拒绝原因：`INVALID_IDENTIFIER`（入参不是合法 UUID）/
 `THREAD_MISMATCH`（线程与会话不一致）/ `RUN_TASK_MISMATCH`（执行尝试不属于
-该任务）/ `DUPLICATE_REFERENCE`（重复登记撞唯一约束）。
+该任务）/ `DUPLICATE_REFERENCE`（**同一幂等键指向另一个执行尝试** ——
+2026-12-06 D3 修订后语义收窄；**普通的重复登记是幂等命中，不抛这个异常**）。
 **为什么不复用既有两类** —— 非法状态迁移与锁冲突是**另两个语义**
 （不同调用点、不同可分支判断），复用会让 `code` 失去区分力；**为什么不用
 `ResourceNotFoundError`** —— 「找不到 Task / Run」与「引用不合法」是两类
@@ -751,6 +752,27 @@ CLAUDE.md §5.3 定 Checkpoint Coordinator 的职责是三件：**引用维护**
 与 B 租户的 run 关联起来 —— 落库行的 `tenant_id` 取自 task、`run_id` 却指向
 别的租户，「租户归属被钉死在数据本身」（§11.3.1）就只钉了一半。
 
+**实施期加固（2026-12-06 · 二次 · code-review Spec 轴提出，项目负责人裁决后落地）**
+—— 登记**幂等**：同一 `(thread_id, checkpoint_id)` 重复登记**返回既有行**，
+不报错。
+
+* **幂等键 = `(thread_id, checkpoint_id)`** —— 就是表上那条唯一约束，
+  **不新增列**（§14 D2 不变）；
+* **手法与 §10.2 的 `ensure_run` 同一** —— 先查（命中即返回）+ SAVEPOINT 内
+  插入 + 撞约束读回；SAVEPOINT 是**正确性前提**（PostgreSQL 撞唯一约束会把
+  整个事务置为 failed），它开的是**保存点**不是事务边界；
+* **读回的行必须指向同一 Task 与同一 Run** —— 否则是**冲突**
+  （`DUPLICATE_REFERENCE`），不是幂等命中；
+* **读不回就翻译成领域异常** —— 撞的正是那条唯一约束却读不回既有行时，
+  抛 `DUPLICATE_REFERENCE`（原始 `IntegrityError` 以 `from` 链保留）——
+  **裸 `IntegrityError` 不得穿出 Ports 边界**（ADR-0033 D3）；
+* **首次写入优先** —— 幂等命中时不覆盖已落库的 `checkpoint_ns` /
+  `checkpoint_metadata`。
+
+> **完整规则以 ADR-0033 为准** —— 见
+> [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+> 「修订」段（2026-12-06 · D3 修订）；本页只留实施记录。
+
 ### 13.5 会话来源与事务边界（实施口径 · 2026-12-06 追加）
 
 §11.3 的 Ports 方法集里**没有数据库会话**，而 §11.3.1 明确 Ports **不传**
@@ -842,6 +864,8 @@ CLAUDE.md §5.3 定 Checkpoint Coordinator 的职责是三件：**引用维护**
 | A18 | 同一 `(task_id, attempt)` 重复 `ensure_run` **只产生一条 Run**，且**返回既有 Run 而非抛错** | 集成测试（顺序） |
 | A19 | **真并发**下同一 `(task_id, attempt)` 重复 `ensure_run` **只产生一条 Run** | 集成测试（两个独立 `AsyncSession`） |
 | A20 | `CheckpointCoordinator` 的引用登记与查询可用；**不触碰 Graph State** | 集成测试 + 代码审查 |
+| A21 | 引用登记**幂等** —— 重复登记同一 `(thread_id, checkpoint_id)` **返回既有行**、只落一行；**真并发**下同样只落一行 | 集成测试（顺序 + 真并发） |
+| A22 | 同一幂等键指向**另一个执行尝试** → 领域异常（`DUPLICATE_REFERENCE`）；裸 `IntegrityError` 不穿出 Ports 边界 | 集成测试 + 单元测试 |
 | A21 | `RuntimeExecutionContext` 字段集**恰为四个**且不可变 | 单测 |
 | A22 | 装配入口能产出四个 Runtime 组件 | 单测 |
 | A23 | 并发断言**全部**使用两个独立 `AsyncSession`；**无**单 session 顺序调用模拟 | 代码审查 |

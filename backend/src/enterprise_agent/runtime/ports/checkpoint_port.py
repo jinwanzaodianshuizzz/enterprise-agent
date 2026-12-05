@@ -116,6 +116,10 @@ class CheckpointRefPort(Protocol):
     ) -> CheckpointRefInfo:
         """登记一条 Run ↔ Checkpoint 引用，返回登记后的引用视图。
 
+        **幂等** —— 同一 ``(thread_id, checkpoint_id)`` 重复登记**返回既有行**
+        而不是报错（ADR-0033 D3 修订）。幂等键就是那条唯一约束，
+        **不新增任何列**。
+
         :param task_id: 任务标识。
         :param run_id: 执行尝试标识。
         :param thread_id: 与 LangGraph Checkpointer 关联的线程标识。
@@ -148,7 +152,10 @@ class CheckpointReferenceError(EnterpriseAgentError):
       另一个会话的 Checkpoint，恢复时会串；
     * ``run_id`` 不属于该 Task（或与其不同租户）—— 落库行的租户取自 Task，
       ``run_id`` 却指向别的租户会让「租户归属钉死在数据本身」只钉了一半；
-    * 同一 ``(thread_id, checkpoint_id)`` 重复登记 —— 撞唯一约束；
+    * 同一 ``(thread_id, checkpoint_id)`` **已被登记到另一个执行尝试** ——
+      那不是幂等重放，而是两条不同登记撞了同一个键
+      （**普通的重复登记不抛这个异常**：登记是幂等的，重复调用返回既有行，
+      见 :meth:`CheckpointRefPort.register_reference`）；
     * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
       明确失败而不是落库一个坏引用。
 

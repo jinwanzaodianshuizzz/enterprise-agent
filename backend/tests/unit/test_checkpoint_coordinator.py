@@ -62,6 +62,32 @@ def _作用域(会话: Any = None) -> Any:
     return _进入
 
 
+class 假会话:
+    """写路径会话的最小替身 —— 只提供 ``begin_nested()``（SAVEPOINT）。
+
+    **为什么需要它** —— 幂等登记必须在 **SAVEPOINT** 里插入：PostgreSQL
+    撞唯一约束会把整个事务置为 failed，回滚到保存点才能在**同一事务**里
+    读回既有行。协调器只用到 ``begin_nested()`` 这一个会话能力
+    （外层事务由注入方划定）。
+    """
+
+    def __init__(self) -> None:
+        self.保存点深度 = 0
+
+    def begin_nested(self) -> Any:
+        """开一个保存点（替身不做真实回滚 —— 单测只关心控制流）。"""
+
+        @asynccontextmanager
+        async def _进入() -> Any:
+            self.保存点深度 += 1
+            try:
+                yield self
+            finally:
+                self.保存点深度 -= 1
+
+        return _进入()
+
+
 class 假Task仓储:
     """``TaskRepository`` 的最小替身 —— 只实现协调器用到的那一个方法。"""
 
@@ -128,6 +154,13 @@ class 假引用仓储:
         self.按Run: list[CheckpointRefRecord] = []
         self.按Checkpoint: CheckpointRefRecord | None = None
         self.撞约束: str | None = None
+        #: **第一次** ``find_by_checkpoint`` 返回 ``None`` —— 模拟并发窗口：
+        #: 先查未命中 → 插入 → 撞唯一约束 → 再查命中。
+        self.先查未命中 = False
+        self.已查过 = False
+        #: 每次 ``create`` 发生时的**保存点深度** —— 用来断言 INSERT
+        #: 确实发生在 SAVEPOINT **内**（深度 1）。
+        self.保存点深度: list[int] = []
 
     async def create(
         self,
@@ -141,6 +174,7 @@ class 假引用仓储:
         checkpoint_ns: str | None = None,
         checkpoint_metadata: dict[str, Any] | None = None,
     ) -> CheckpointRefRecord:
+        self.保存点深度.append(getattr(session, "保存点深度", 0))
         self.创建参数.append(
             {
                 "tenant_id": tenant_id,
@@ -174,6 +208,9 @@ class 假引用仓储:
     async def find_by_checkpoint(
         self, session: Any, thread_id: uuid.UUID, checkpoint_id: str
     ) -> CheckpointRefRecord | None:
+        if self.先查未命中 and not self.已查过:
+            self.已查过 = True
+            return None
         记录 = self.按Checkpoint
         if 记录 is None:
             return None
@@ -286,8 +323,8 @@ def _造协调器(
     if run is None and task is not None:
         run = _造Run记录(task=task)
     协调器 = CheckpointCoordinator(
-        write_scope=_作用域(),
-        read_scope=_作用域(),
+        write_scope=_作用域(假会话()),
+        read_scope=_作用域(假会话()),
         # 替身与真实仓储**鸭子类型兼容**（只用协调器真正调用的那几个方法），
         # 这里用 cast 表达「类型上按仓储对待」—— 生产代码的类型标注与三个
         # Manager 保持一致（收具体仓储类型，不为测试另开 Protocol）。
@@ -545,17 +582,167 @@ async def test_run不属于该租户时拒绝登记() -> None:
 
 
 @pytest.mark.asyncio
-async def test_重复登记撞唯一约束时抛领域异常() -> None:
-    """重复登记撞 ``(thread_id, checkpoint_id)`` 唯一约束 → 领域异常。
+async def test_重复登记先查命中返回既有行() -> None:
+    """重复登记（同 Task 同 Run）→ **返回既有行**，不报错、不再插入。
+
+    幂等登记的第一级保护：**先查** ``(thread_id, checkpoint_id)``，
+    命中即返回既有行（覆盖绝大多数重试，无异常开销）。
+    """
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    既有 = _造引用记录(
+        tenant_id=任务.tenant_id,
+        task_id=任务.id,
+        run_id=run.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+    )
+    引用仓储.按Checkpoint = 既有
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    视图 = await 协调器.register_reference(
+        task_id=str(任务.id),
+        run_id=str(run.id),
+        thread_id=str(会话.thread_id),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+
+    assert 视图.id == str(既有.id)
+    assert 引用仓储.创建参数 == [], "先查命中时不得再插入"
+
+
+@pytest.mark.asyncio
+async def test_撞唯一约束后读回既有行() -> None:
+    """并发窗口：插入撞唯一约束 → 回滚到 SAVEPOINT → 同事务内读回既有行。
+
+    幂等登记的第二级保护：**撞约束读回**（规格 §10.2 同一手法）——
+    撞约束**不是错误**，是「已经有人建过了」的正常结果。
+
+    **替身必须是有状态的** —— 先查**未命中**（模拟并发窗口里另一个请求
+    刚建过），插入才真的发生、才真的撞约束、再查才命中；
+    否则「先查」会抢先命中，这条路径**一次都没跑到**（假绿）。
+    """
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    引用仓储.先查未命中 = True
+    引用仓储.撞约束 = "execution_checkpoint_ref_thread_id_checkpoint_id_key"
+    既有 = _造引用记录(
+        tenant_id=任务.tenant_id,
+        task_id=任务.id,
+        run_id=run.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+    )
+    引用仓储.按Checkpoint = 既有
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    视图 = await 协调器.register_reference(
+        task_id=str(任务.id),
+        run_id=str(run.id),
+        thread_id=str(会话.thread_id),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+
+    assert 视图.id == str(既有.id), "撞约束后必须读回既有行，而不是报错"
+    assert len(引用仓储.创建参数) == 1, "先查未命中时必须真的插入一次"
+    assert 引用仓储.保存点深度 == [1], (
+        f"INSERT 必须发生在 SAVEPOINT 内（深度应为 1）：{引用仓储.保存点深度}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_幂等键撞到另一个执行尝试时抛领域异常() -> None:
+    """同一 ``(thread_id, checkpoint_id)`` 已登记到**别的 Run** → 领域异常。
+
+    那不是「同一个请求重放」，而是两条不同登记撞了同一个键 ——
+    恢复流程按 ``run_id`` 取引用时会指向错误的执行尝试。
+    """
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    别的run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    引用仓储.按Checkpoint = _造引用记录(
+        tenant_id=任务.tenant_id,
+        task_id=任务.id,
+        run_id=别的run.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+    )
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    with pytest.raises(CheckpointReferenceError) as 异常信息:
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 异常信息.value.details["reason"] == "DUPLICATE_REFERENCE"
+
+
+@pytest.mark.asyncio
+async def test_撞约束但读不回既有行时抛领域异常() -> None:
+    """撞唯一约束却**读不回**既有行 → 领域异常（不是裸 ``IntegrityError``）。
 
     裸 ``IntegrityError`` 穿出 Ports 边界 = Harness 拿到基础设施层的异常
-    类型，既不属于领域错误契约，也无法按语义分支。
+    类型（ADR-0033 D3）—— 原始异常以 ``from`` 链保留在日志里。
     """
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
     run = _造Run记录(task=任务)
     引用仓储 = 假引用仓储()
     引用仓储.撞约束 = "execution_checkpoint_ref_thread_id_checkpoint_id_key"
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    with pytest.raises(CheckpointReferenceError) as 异常信息:
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 异常信息.value.details["reason"] == "DUPLICATE_REFERENCE"
+    assert isinstance(异常信息.value.__cause__, IntegrityError), (
+        "原始 IntegrityError 必须以 __cause__ 保留（诊断链不得丢）"
+    )
+
+
+@pytest.mark.asyncio
+async def test_读回的行指向另一个执行尝试时抛领域异常() -> None:
+    """**读回路径**上的跨 Run 冲突 → 领域异常（不是幂等命中）。
+
+    与「先查命中」路径的冲突判定是**两处**调用点 —— 读回路径同样要挡住
+    「同一幂等键指向另一个执行尝试」。
+    """
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    别的run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    引用仓储.先查未命中 = True
+    引用仓储.撞约束 = "execution_checkpoint_ref_thread_id_checkpoint_id_key"
+    引用仓储.按Checkpoint = _造引用记录(
+        tenant_id=任务.tenant_id,
+        task_id=任务.id,
+        run_id=别的run.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+    )
     协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
 
     with pytest.raises(CheckpointReferenceError) as 异常信息:
@@ -724,6 +911,10 @@ def test_不调用事务控制方法() -> None:
 
     事务边界由**注入的会话作用域**决定（组合层用基础设施层的
     ``transaction`` / ``read_session`` 构造），协调器自身不划事务。
+
+    **``begin_nested()`` 不在此列** —— 它开的是**保存点**（SAVEPOINT），
+    不是事务边界：外层事务仍由注入方划定。幂等登记**必须**用它 ——
+    见 :func:`test_幂等登记在保存点内插入`。
     """
     命中 = [
         节点.func.attr
@@ -734,6 +925,23 @@ def test_不调用事务控制方法() -> None:
     ]
 
     assert 命中 == [], f"协调器不得调用事务控制方法：{sorted(set(命中))}"
+
+
+def test_幂等登记在保存点内插入() -> None:
+    """幂等登记必须在 **SAVEPOINT** 里插入 —— 否则读不回既有行。
+
+    PostgreSQL 撞唯一约束会把整个事务置为 failed；不回滚到保存点就
+    无法在**同一事务**里继续「再查一次」（规格 §10.2）。
+    """
+    命中 = [
+        节点.func.attr
+        for 节点 in ast.walk(ast.parse(协调器源码.read_text(encoding="utf-8")))
+        if isinstance(节点, ast.Call)
+        and isinstance(节点.func, ast.Attribute)
+        and 节点.func.attr == "begin_nested"
+    ]
+
+    assert 命中, "协调器必须在保存点内插入 —— 没有保存点就没有「撞约束读回」"
 
 
 def test_不依赖harness与application() -> None:

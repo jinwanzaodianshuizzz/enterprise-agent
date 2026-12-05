@@ -769,6 +769,15 @@ T07（`CheckpointRefPort` 协议）。
   约束时，翻译成通道的领域异常（`reason = DUPLICATE_REFERENCE`），
   **不得**让裸 `IntegrityError` 穿出 Ports 边界；**其它**完整性故障
   （外键违规等）原样抛出，不掩盖真实故障。
+  —— **本条已被下条取代**（同一日二次加固，项目负责人裁决）。
+- **实施期加固（2026-12-06 · 二次 · code-review Spec 轴提出，项目负责人裁决）**：
+  登记**幂等** —— 同一 `(thread_id, checkpoint_id)` 重复登记**返回既有行**，
+  不抛异常。
+  **完整规则以 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+  D3 修订为准**（幂等键 = 既有唯一约束不新增列 / 两级保护：先查 + SAVEPOINT
+  内插入撞约束读回 / 读回的行必须同 Task 同 Run 否则 `DUPLICATE_REFERENCE` /
+  读不回则翻译成 `DUPLICATE_REFERENCE`、裸 `IntegrityError` 不穿出通道 /
+  首次写入优先），本页只留实施记录。
 
 **6. 测试要求**
 
@@ -790,6 +799,12 @@ T07（`CheckpointRefPort` 协议）。
   （外键只保证「run 存在」，不保证「run 属于这个 task」）。
 - [x] **实施期加固**：重复登记撞唯一约束 → 领域异常（`DUPLICATE_REFERENCE`），
   裸 `IntegrityError` 不穿出 Ports 边界（ADR-0033 D3）。
+  —— **已被下一条取代**。
+- [x] **实施期加固（二次）**：登记**幂等** —— 重复登记返回**既有行**，
+  表里只落一行（ADR-0033 D3 修订）；同一幂等键指向**另一个**执行尝试
+  → 领域异常（`DUPLICATE_REFERENCE`）；撞唯一约束却读不回既有行 → 同样
+  翻译成领域异常（**裸 `IntegrityError` 不穿出 Ports 边界**）；
+  撞**其它**完整性故障（外键违规等）→ 原样重抛。
 
 **8. 实施口径补记（2026-12-06 · 实施期追加）**
 
@@ -811,6 +826,9 @@ T07（`CheckpointRefPort` 协议）。
 * **为什么协调器自己不调 `begin` / `commit`** —— 事务边界由**注入方**决定，
   与三个 Manager「不开事务」的纪律同源；协调器源码里**零**事务控制调用
   （单元测试以 AST 断言守护）。
+  —— **例外（2026-12-06 二次加固）**：幂等登记用 `session.begin_nested()`
+  开 **SAVEPOINT**，它开的是**保存点**不是事务边界（外层事务仍由注入方
+  划定）；单元测试的 AST 断言**只禁** `begin` / `commit` / `rollback`。
 * **落点** —— **已进 ADR-0033 D1**（2026-12-06 复审判定：ADR-0031 D1 的三条
   必要条件**齐备** —— 对所有未来的 Ports 实现都成立、无上下文令人意外、
   存在真实权衡，且改动要动所有 Ports 实现与装配层，不属「可逆的实现细节」）：
@@ -824,6 +842,23 @@ T07（`CheckpointRefPort` 协议）。
   边界文档 §3.3。判别字段 `reason` **枚举化**（`CheckpointReferenceReason`），
   与 `InvalidStateTransitionError` 的 `entity_type` 同一口径。
   见 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D2。
+
+* **登记幂等（复审追加 · 2026-12-06 · code-review Spec 轴提出，项目负责人裁决）**
+  —— 「重复登记 → 领域异常」这条裁决被**撤销**，改为**幂等**：同一
+  `(thread_id, checkpoint_id)` 重复登记**返回既有行**。理由：「登记引用」会被
+  **重放**（同一次执行里，Worker 写入引用后未确认即崩溃、重投同一登记请求），
+  幂等化后**重放与首次登记的返回值完全一致**，调用方不需要区分。
+  - **落点** —— [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+    D3 修订（撤销原否决项「登记做成幂等」，并给出完整规则）。
+  - **实现手法** —— 与 `RunManager.ensure_run`（规格 §10.2）**同一手法**：
+    先查 + SAVEPOINT 内插入 + 撞约束读回。
+  - **失败契约收窄** —— `DUPLICATE_REFERENCE` 不再表示「重复登记」，
+    只表示「同一幂等键指向了**另一个**执行尝试」或「撞了唯一约束却读不回
+    既有行」；**裸 `IntegrityError` 不穿出 Ports 边界**。
+  - **覆盖范围的边界** —— 幂等覆盖「**同一次执行**的重复登记」；
+    **跨 Run** 复用同一个 checkpoint id（恢复走新 Run 却登记旧 Run 的
+    checkpoint）属于**冲突**，仍抛 `DUPLICATE_REFERENCE` —— 该场景是否另开
+    语义属**独立裁决**，本票不预设。
 
 ---
 

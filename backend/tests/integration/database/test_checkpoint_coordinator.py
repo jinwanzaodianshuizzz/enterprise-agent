@@ -22,7 +22,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -32,10 +34,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 # 导入即把全部映射模型登记进共享 MetaData —— 跨 Schema 外键的目标表
 # 必须已登记，否则 flush 时抛 NoReferencedTableError。
 import enterprise_agent.application.orm_registry  # noqa: F401
+from enterprise_agent.application.iam.models import Tenant
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
 from enterprise_agent.runtime.checkpoint.models import ExecutionCheckpointRef
+from enterprise_agent.runtime.checkpoint.repository import (
+    CheckpointRefRecord,
+    CheckpointRefRepository,
+)
 from enterprise_agent.runtime.ports.checkpoint_port import CheckpointReferenceError
+from enterprise_agent.runtime.task.models import AgentTask
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
 
 from .repo_helpers import (
@@ -128,10 +136,59 @@ async def test_按Run列出未命中时为空(
 
 
 @pytest.mark.asyncio
-async def test_重复登记抛领域异常(
-    协调器: CheckpointCoordinator, 上下文: dict[str, uuid.UUID]
+async def test_重复登记返回既有行(
+    协调器: CheckpointCoordinator,
+    上下文: dict[str, uuid.UUID],
+    standalone_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """重复登记同一 ``(thread_id, checkpoint_id)`` → 领域异常（不是裸 IntegrityError）。"""
+    """重复登记同一 ``(thread_id, checkpoint_id)`` → 返回**同一条**引用，不报错。
+
+    **登记是幂等的**（ADR-0033 D3 修订）：幂等键就是那条唯一约束，
+    **不新增列**。重复调用**不是错误**，是「已经登记过了」的正常结果。
+    """
+    第一次 = await 协调器.register_reference(
+        task_id=str(上下文["task_id"]),
+        run_id=str(上下文["run_id"]),
+        thread_id=str(上下文["thread_id"]),
+        checkpoint_id="cp-1",
+        checkpoint_ns="ns-首次",
+        metadata={"attempt": 1},
+    )
+    # 第二次**故意传不同的 ns / metadata** —— 用来区分「首次写入优先」
+    # 与「后写覆盖」：幂等命中时**不得**覆盖已落库的内容。
+    第二次 = await 协调器.register_reference(
+        task_id=str(上下文["task_id"]),
+        run_id=str(上下文["run_id"]),
+        thread_id=str(上下文["thread_id"]),
+        checkpoint_id="cp-1",
+        checkpoint_ns="ns-第二次",
+        metadata={"attempt": 999},
+    )
+
+    assert 第一次.id == 第二次.id, "重复登记必须返回既有引用（幂等）"
+    assert 第二次.checkpoint_ns == "ns-首次", "幂等命中不得覆盖已落库的 checkpoint_ns"
+    assert 第二次.metadata == {"attempt": 1}, "幂等命中不得覆盖已落库的 metadata"
+
+    async with read_session(standalone_session_factory) as 会话:
+        行们 = (
+            await 会话.execute(select(ExecutionCheckpointRef))
+        ).scalars().all()
+
+    assert len(行们) == 1, f"重复登记不得落第二行：{[行.id for 行 in 行们]}"
+    assert 行们[0].checkpoint_ns == "ns-首次"
+
+
+@pytest.mark.asyncio
+async def test_幂等键撞到另一个执行尝试时抛领域异常(
+    协调器: CheckpointCoordinator,
+    上下文: dict[str, uuid.UUID],
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """同一 ``(thread_id, checkpoint_id)`` 登记到**另一个 Run** → 领域异常。
+
+    那不是「同一个请求重放」，而是两条不同登记撞了同一个键 ——
+    恢复流程按 ``run_id`` 取引用时会指向错误的执行尝试。
+    """
     await 协调器.register_reference(
         task_id=str(上下文["task_id"]),
         run_id=str(上下文["run_id"]),
@@ -141,10 +198,19 @@ async def test_重复登记抛领域异常(
         metadata=None,
     )
 
+    # 同一个 Task 的**另一个** Run（attempt=2）。
+    async with standalone_session_factory() as 会话:
+        tenant = await 会话.get(Tenant, 上下文["tenant_id"])
+        task = await 会话.get(AgentTask, 上下文["task_id"])
+        assert tenant is not None and task is not None
+        另一个run = await seed_run(会话, tenant, task=task, attempt=2)
+        await 会话.commit()
+        另一个run_id = 另一个run.id
+
     with pytest.raises(CheckpointReferenceError) as 异常信息:
         await 协调器.register_reference(
             task_id=str(上下文["task_id"]),
-            run_id=str(上下文["run_id"]),
+            run_id=str(另一个run_id),
             thread_id=str(上下文["thread_id"]),
             checkpoint_id="cp-1",
             checkpoint_ns=None,
@@ -268,3 +334,71 @@ async def test_run不属于该任务时拒绝登记(
         ).scalars().all()
 
     assert 行们 == []
+
+
+# --------------------------------------------------------------------------------------
+# 组 4 · 幂等登记的真并发窗口
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_并发登记同一幂等键只产生一行(
+    上下文: dict[str, uuid.UUID],
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """**真并发**下登记同一 ``(thread_id, checkpoint_id)`` → 只落一行，两次都成功。
+
+    **为什么要设同步点** —— 不设时两个协程常常是「甲先查→甲插入→甲提交→
+    乙再查（已命中）」的**顺序**时序，**后到者的 INSERT 根本没发生**，
+    于是「撞约束读回」这条路径一次都没跑到，把 SAVEPOINT 去掉测试照样全绿
+    —— 那正是要防的「假并发」（与 ``test_runtime_managers`` 的并发用例
+    同一手法）。
+
+    **提交时序** —— 唯一索引冲突是「阻塞等待」：成功方**先提交**，
+    失败方才真正撞到约束并走「撞约束读回」；不设计时序，失败方会一直
+    阻塞、用例挂死到超时。
+
+    **两次调用各自开自己的会话** —— 协调器**自己取会话**（写作用域 = 
+    ``transaction``），两个并发调用因此天然是两个独立连接与两个独立事务。
+    """
+    起跑 = asyncio.Barrier(2)
+
+    class _同步插入仓储(CheckpointRefRepository):
+        """在真正 INSERT 之前等双方到齐的仓储。"""
+
+        async def create(self, session: AsyncSession, **kwargs: Any) -> CheckpointRefRecord:
+            await 起跑.wait()
+            return await super().create(session, **kwargs)
+
+    协调器 = CheckpointCoordinator(
+        write_scope=lambda: transaction(standalone_session_factory),
+        read_scope=lambda: read_session(standalone_session_factory),
+        refs=_同步插入仓储(),
+    )
+
+    async def _登记() -> str:
+        视图 = await 协调器.register_reference(
+            task_id=str(上下文["task_id"]),
+            run_id=str(上下文["run_id"]),
+            thread_id=str(上下文["thread_id"]),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+        return 视图.id
+
+    结果甲, 结果乙 = await asyncio.wait_for(
+        asyncio.gather(_登记(), _登记()),
+        timeout=30,  # 挂死兜底 —— 唯一索引冲突是「阻塞等待」，时序不当会一直等
+    )
+
+    assert 结果甲 == 结果乙, (
+        f"两个并发登记必须拿到同一条引用：甲={结果甲} 乙={结果乙}"
+    )
+
+    async with read_session(standalone_session_factory) as 会话:
+        行们 = (
+            await 会话.execute(select(ExecutionCheckpointRef))
+        ).scalars().all()
+
+    assert len(行们) == 1, f"并发登记只应落一行：{[行.id for 行 in 行们]}"

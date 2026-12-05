@@ -41,6 +41,30 @@ Lease，令牌无生产者；校验随切片 B 的执行权接入落地）。
   ``commit`` / ``rollback``（与三个 Manager 同一纪律）。
 * **读写分两个作用域** —— 读路径在结构上就没有提交能力
   （ADR-0022 D4：``read_session`` 绝不隐式提交）。
+* **SAVEPOINT 例外** —— 协调器只在 ``session.begin_nested()`` 里做**单条
+  INSERT**（幂等登记的撞约束读回，见下）；那是**保存点**而不是事务边界，
+  外层事务仍由注入方划定（与 ``RunManager.ensure_run`` 同一手法）。
+
+**登记是幂等的**（ADR-0033 D3 修订 · 规格 §10.2 同一手法）——
+同一 ``(thread_id, checkpoint_id)`` 重复登记**返回既有行**，不报错：
+
+* **幂等键 = ``(thread_id, checkpoint_id)``** —— 就是表上那条唯一约束，
+  **不新增任何列**（本切片不改 Schema，规格 §14 D2）；
+* **两级保护** —— ①**先查**（命中即返回，覆盖绝大多数重试，无异常开销）；
+  ②**撞约束读回**（未命中则插入；撞唯一约束说明并发窗口里另一个请求
+  刚建过 → 回滚到 SAVEPOINT → 在同一事务里**再查一次**）；
+* **SAVEPOINT 是必需的** —— PostgreSQL 撞唯一约束会把整个事务置为
+  failed，不回滚到 SAVEPOINT 就无法在同一事务里读回；
+* **读回的行必须指向同一个 task 与同一个 run** —— 否则那不是幂等重放，
+  而是**冲突**（同一 checkpoint 被登记到另一个执行尝试），
+  抛 ``CheckpointReferenceError(reason="DUPLICATE_REFERENCE")``；
+* **读不回就翻译成领域异常** —— 撞的是**正是那条**唯一约束却读不回
+  既有行（并发方在冲突后回滚等），仍不得让裸 ``IntegrityError`` 穿出
+  Ports 边界（ADR-0033 D3）；原始异常以 ``from`` 链保留在日志里；
+* **别的完整性故障原样抛出** —— 外键违规、NOT NULL 违规等一律翻译会
+  **掩盖真实故障**（ADR-0033 D3）；
+* **首次写入优先** —— 幂等命中时返回既有行，**不覆盖**已落库的
+  ``checkpoint_ns`` / ``checkpoint_metadata``。
 
 **依赖方向** —— 本模块只依赖 Runtime 内部模块与 ``shared/``，**零**
 ``harness`` import、**零** Checkpointer 依赖（Runtime 不反向依赖 Harness，
@@ -195,6 +219,10 @@ class CheckpointCoordinator:
         （规格 §11.3.1）。会话与线程的一致性、Run 与 Task 的归属关系
         都在登记前校验（规格 §13.4）。
 
+        **登记是幂等的** —— 同一 ``(thread_id, checkpoint_id)`` 重复登记
+        **返回既有行**而不是报错（ADR-0033 D3 修订）：
+        幂等键就是表上那条唯一约束，**不新增列**。
+
         :param task_id: 任务标识。
         :param run_id: 执行尝试标识。
         :param thread_id: 与 LangGraph Checkpointer 关联的线程标识。
@@ -204,7 +232,8 @@ class CheckpointCoordinator:
         :return: 登记后的引用视图。
         :raises ResourceNotFoundError: 任务、会话或执行尝试不存在。
         :raises CheckpointReferenceError: 标识符非法；或线程与会话不一致；
-            或执行尝试不属于该任务。
+            或执行尝试不属于该任务；或同一 ``(thread_id, checkpoint_id)``
+            已被登记到**另一个**执行尝试。
         """
         task_uuid = _parse_uuid(task_id, "task_id")
         run_uuid = _parse_uuid(run_id, "run_id")
@@ -227,7 +256,7 @@ class CheckpointCoordinator:
 
             await self._assert_run_belongs_to_task(session, run_uuid, task)
 
-            record = await self._create_reference(
+            record = await self._register_reference(
                 session,
                 task=task,
                 run_uuid=run_uuid,
@@ -273,7 +302,7 @@ class CheckpointCoordinator:
 
         return None if record is None else _to_info(record)
 
-    async def _create_reference(
+    async def _register_reference(
         self,
         session: AsyncSession,
         *,
@@ -284,16 +313,23 @@ class CheckpointCoordinator:
         checkpoint_ns: str | None,
         metadata: dict[str, Any] | None,
     ) -> CheckpointRefRecord:
-        """落库一条引用记录，并把**唯一约束冲突**翻译成领域异常。
+        """**幂等**落库一条引用记录（ADR-0033 D3 修订）。
 
-        **为什么翻译** —— 重复登记（同一 ``(thread_id, checkpoint_id)``）撞的是
-        数据库唯一约束；若让裸 ``IntegrityError`` 穿出 Ports 边界，Harness
-        侧拿到的是一个**基础设施层**的异常类型（既不属于领域错误契约，
-        也无法按语义分支）。
+        **两级保护**（与 ``RunManager.ensure_run`` 同一手法，规格 §10.2）：
+
+        1. **先查** ``(thread_id, checkpoint_id)`` —— 命中即返回既有行
+           （覆盖绝大多数重试，无异常开销）；
+        2. **撞约束读回** —— 未命中则插入；撞唯一约束（并发窗口里另一个
+           请求刚建过）→ 回滚到 SAVEPOINT → 在同一事务里**再查一次**。
+
+        **为什么 SAVEPOINT 是必需的** —— PostgreSQL 撞唯一约束会把整个
+        事务置为 failed；不回滚到保存点就无法在同一事务里继续读回。
+        ``begin_nested()`` 开的是**保存点**，不是事务边界 ——
+        外层事务仍由注入的会话作用域划定。
 
         **只翻译「正是那条唯一约束」的冲突** —— 外键违规、NOT NULL 违规等
         别的完整性故障**原样抛出** —— 翻译它们会掩盖真实故障
-        （与 RunManager「读不回就重抛原始异常」同一口径）。
+        （与 RunManager「读不回就重抛原始异常」同一口径，ADR-0033 D3）。
 
         :param session: 当前会话。
         :param task: 任务记录（租户归属的来源）。
@@ -302,32 +338,99 @@ class CheckpointCoordinator:
         :param checkpoint_id: Checkpointer 侧的 checkpoint 标识。
         :param checkpoint_ns: Checkpointer 侧的命名空间。
         :param metadata: 执行元数据。
-        :return: 落库后的引用记录。
-        :raises CheckpointReferenceError: 重复登记（撞唯一约束）。
+        :return: 落库后的引用记录（新建或既有）。
+        :raises CheckpointReferenceError: 同一幂等键已被登记到**另一个**
+            执行尝试；或撞了唯一约束却读不回既有行。
         """
-        try:
-            return await self._refs.create(
-                session,
-                # 租户由 Task 行反查 —— 调用方无从干预（规格 §11.3.1）。
-                tenant_id=task.tenant_id,
-                task_id=task.id,
-                run_id=run_uuid,
-                thread_id=thread_uuid,
-                checkpoint_id=checkpoint_id,
-                checkpoint_ns=checkpoint_ns,
-                checkpoint_metadata=metadata,
+        existing = await self._refs.find_by_checkpoint(session, thread_uuid, checkpoint_id)
+        if existing is not None:
+            return self._assert_same_registration(
+                existing, task=task, run_uuid=run_uuid, checkpoint_id=checkpoint_id
             )
+
+        conflict: IntegrityError | None = None
+        try:
+            # SAVEPOINT：撞唯一约束后 PostgreSQL 会把整个事务置为 failed，
+            # 回滚到 SAVEPOINT 才能在同一事务里继续「再查一次」。
+            async with session.begin_nested():
+                return await self._refs.create(
+                    session,
+                    # 租户由 Task 行反查 —— 调用方无从干预（规格 §11.3.1）。
+                    tenant_id=task.tenant_id,
+                    task_id=task.id,
+                    run_id=run_uuid,
+                    thread_id=thread_uuid,
+                    checkpoint_id=checkpoint_id,
+                    checkpoint_ns=checkpoint_ns,
+                    checkpoint_metadata=metadata,
+                )
         except IntegrityError as exc:
             if not _is_unique_violation(exc, _UNIQUE_CONSTRAINT_NAME):
+                # 撞的是**别的**完整性故障（外键违规等）—— 原样抛出。
                 raise
+            # **原始异常在 except 块结束时被 Python 删除** —— 需要留到块外
+            # 抛出，故先存进变量（与 RunManager 同一手法）。
+            conflict = exc
+
+        # 撞约束读回：唯一约束保证读到的就是**同一条**引用。
+        existing = await self._refs.find_by_checkpoint(session, thread_uuid, checkpoint_id)
+        if existing is None:
+            # 撞的**正是**那条唯一约束，却读不回既有行（并发方在冲突后
+            # 回滚，或本会话的快照看不到那一条）。**仍翻译成领域异常** ——
+            # 裸 ``IntegrityError`` 不得穿出 Ports 边界（ADR-0033 D3）；
+            # 原始异常以 ``from`` 链保留，日志里仍能看到它。
+            assert conflict is not None
             raise CheckpointReferenceError(
                 reason="DUPLICATE_REFERENCE",
-                message="该 Checkpoint 引用已存在",
+                message="该 Checkpoint 引用已存在但无法读回",
                 details={
                     "thread_id": str(thread_uuid),
                     "checkpoint_id": checkpoint_id,
                 },
-            ) from exc
+            ) from conflict
+        return self._assert_same_registration(
+            existing, task=task, run_uuid=run_uuid, checkpoint_id=checkpoint_id
+        )
+
+    @staticmethod
+    def _assert_same_registration(
+        existing: CheckpointRefRecord,
+        *,
+        task: TaskRecord,
+        run_uuid: uuid.UUID,
+        checkpoint_id: str,
+    ) -> CheckpointRefRecord:
+        """幂等读回的既有行必须**指向同一个 Task 与同一个 Run**。
+
+        **为什么这不是幂等命中而是冲突** —— 同一个
+        ``(thread_id, checkpoint_id)`` 被登记到**另一个**执行尝试，
+        不是「同一个请求重放」，而是两条**不同**的登记撞了同一个键；
+        恢复流程按 ``run_id`` 取引用时会指向错误的执行尝试。
+
+        :param existing: 读回的既有引用记录。
+        :param task: 本次登记的 Task 记录。
+        :param run_uuid: 本次登记的 Run 标识。
+        :param checkpoint_id: Checkpointer 侧的 checkpoint 标识。
+        :return: 既有引用记录（幂等命中）。
+        :raises CheckpointReferenceError: 既有行指向别的 Task / Run。
+        """
+        if (
+            existing.task_id == task.id
+            and existing.run_id == run_uuid
+            and existing.tenant_id == task.tenant_id
+        ):
+            return existing
+        raise CheckpointReferenceError(
+            reason="DUPLICATE_REFERENCE",
+            message="该 Checkpoint 引用已被登记到其它执行尝试",
+            details={
+                "checkpoint_id": checkpoint_id,
+                "existing_task_id": str(existing.task_id),
+                "existing_run_id": str(existing.run_id),
+                "given_task_id": str(task.id),
+                "given_run_id": str(run_uuid),
+            },
+        )
 
     async def _assert_run_belongs_to_task(
         self, session: AsyncSession, run_uuid: uuid.UUID, task: TaskRecord
