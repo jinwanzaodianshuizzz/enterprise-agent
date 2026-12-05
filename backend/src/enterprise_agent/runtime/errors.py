@@ -15,6 +15,12 @@
 进 ``shared/`` 的理由是它被 Runtime 与 Application 的 IAM 仓储**共同使用**；
 状态迁移异常与锁异常**只有 Runtime 产生**，不跨层。
 
+**跨层传播的领域异常不在本模块** —— 走 Runtime Ports 通道的失败契约
+（如 Checkpoint 引用登记被拒）定义在**该通道自己的模块**
+（``runtime/ports/checkpoint_port.py``）：它会**穿过 Ports 边界**向上传播，
+Harness 必须能 import 到它并按类型分支，而本模块是 Runtime **实现模块**，
+Harness import 它即违反边界文档 §3.3（ADR-0033 D2）。
+
 **消息与诊断分离** —— ``message`` 面向调用方，**不得**含数据库连接串、内部
 路径或堆栈；诊断信息只走 ``details``（``EnterpriseAgentError`` 既有契约，
 ``details`` **只写日志、不返回给调用方**）。
@@ -30,7 +36,7 @@ from typing import Any, Literal
 from enterprise_agent.shared.enums import ErrorCategory
 from enterprise_agent.shared.exceptions import EnterpriseAgentError
 
-__all__ = ["CheckpointReferenceError", "InvalidStateTransitionError", "SessionLockedError"]
+__all__ = ["InvalidStateTransitionError", "SessionLockedError"]
 
 #: 受状态机管辖的实体类型。
 #:
@@ -130,46 +136,3 @@ class SessionLockedError(EnterpriseAgentError):
             message if message is not None else "会话已被占用，存在未释放的运行锁",
             details=merged_details,
         )
-
-
-class CheckpointReferenceError(EnterpriseAgentError):
-    """Checkpoint 引用登记被拒 —— 引用本身不合法或不指向本会话。
-
-    **何时抛**（规格 §13.4 / §11.3.1）：
-
-    * ``thread_id`` 与 ``agent_session.thread_id`` 不一致 —— 引用指向了
-      另一个会话的 Checkpoint，恢复时会串；
-    * ``run_id`` 不属于该 Task（或与其不同租户）—— 落库行的租户取自 Task，
-      而 ``run_id`` 指向别的租户会让「租户归属钉死在数据本身」只钉了一半；
-    * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
-      明确失败而不是落库一个坏引用。
-
-    **诊断字段**：``reason`` —— 取值 ``"INVALID_IDENTIFIER"`` /
-    ``"THREAD_MISMATCH"`` / ``"RUN_TASK_MISMATCH"``，供调用方分支判断；
-    其余信息进 ``details``（**只写日志，不返回给调用方**）。
-
-    **为什么 ``category`` 是 ``VALIDATION_ERROR``** —— 与同模块另两个异常
-    同一口径（见模块 docstring）：细分语义由 ``code`` 与 ``reason`` 承载，
-    不改共享的 9 值错误分类。
-    """
-
-    code = "CHECKPOINT_REFERENCE_INVALID"
-    category = ErrorCategory.VALIDATION_ERROR
-
-    def __init__(
-        self,
-        *,
-        reason: str,
-        message: str,
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        """构造 Checkpoint 引用异常。
-
-        :param reason: 稳定的拒绝原因（供分支判断）。
-        :param message: 面向调用方的安全描述。
-        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
-        """
-        merged_details: dict[str, Any] = dict(details or {})
-        # 必填字段最后写入 —— 附加诊断信息不得覆盖它。
-        merged_details.update({"reason": reason})
-        super().__init__(message, details=merged_details)

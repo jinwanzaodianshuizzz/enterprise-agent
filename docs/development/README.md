@@ -65,12 +65,15 @@ Runtime Ports 协议与 DTO、Runtime 领域异常、Task / Run 状态机、
 `runtime.session_lock` ORM 与仓储、`RuntimeExecutionContext`、
 Session / Task / Run 三个 Manager、Checkpoint Coordinator，
 以及 `apps/assembly.py` 的**四组件**装配。架构裁决见
-[ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md)，
+[ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md)、
+[ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)（Ports 通道的会话与失败契约），
 实施契约见
 [`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md)
 与同目录票据。
 
 **切片 A 是唯一无外部依赖的切片**，且 `runtime/` 已有 **28 个**数据层原子原语
+（口径：**28 个 Repository 自有 public async 方法** + 模块级序列取值函数
+`next_fencing_token` 1 个 = **29 个原子原语**，见规格 §2.4）
 （`claim_queued` / `heartbeat` / `renew` / `release` / `next_seq` /
 `mark_published` 等）可直接复用 —— 是**在其上建编排层**，不是从零写数据访问。
 
@@ -153,7 +156,7 @@ Session / Task / Run 三个 Manager、Checkpoint Coordinator，
 | `phase-0.7-01-health-check-and-readiness.md` | 规格 | 已实施 | `phase-0.7-01-tickets.md` | ADR-0025 |
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
-| `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 |
+| `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
 
 **没有独立阶段文档的子阶段**（以产出物作为阶段产物，追溯链不断裂）：
 
@@ -203,7 +206,7 @@ Session / Task / Run 三个 Manager、Checkpoint Coordinator，
 | ~~`CLAUDE.md` §7 随阶段线性膨胀~~ | ✅ 已由 [ADR-0030](../adr/0030-claude-md-section-7-boundary.md) 裁决：§7 只承载常青结构与现状快照，阶段实施记录归 `docs/development/`；新增两条文档一致性守护防复发 | ADR-0030 |
 | ~~ADR 粒度漂移（架构分叉 → 逐表裁决 → 阶段实施期副本）~~ | ✅ 已由 [ADR-0031](../adr/0031-adr-granularity-ladder-and-retrofit.md) 裁决：一份 ADR = 一个决策主题；三类内容各有其家（ADR / 专题文档 / `docs/development/`）；条款编号按文档隔离、ADR 内连续、跨文档引用必须带限定符；30 份存量 ADR 逐份处置；新增两条文档一致性守护（规则七 / 规则八）| ADR-0031 |
 | ~~缺 CI~~ | ✅ 已由 [ADR-0028](../adr/0028-ci-gate-and-doc-consistency-guard.md) 落地 | ADR-0028 |
-| ~~Phase 2 无规格文档~~ | ✅ 切片 A 规格已就绪并**已实施**：[`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md)（含实施决策 D1 ~ D19）+ 票据（EA-2A0-T01 ~ T09）+ [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md)；**切片 B ~ D 的规格**待各自启动前产出 | 整体计划复核 |
+| ~~Phase 2 无规格文档~~ | ✅ 切片 A 规格已就绪并**已实施**：[`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md)（含实施决策 D1 ~ D19）+ 票据（EA-2A0-T01 ~ T09）+ [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md) + [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)；**切片 B ~ D 的规格**待各自启动前产出 | 整体计划复核 |
 | ~~ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射）~~ | ✅ `runtime.session_lock` 随切片 A 落地 → 覆盖口径 **13 → 14 张**；其余 27 张按需映射 | 整体计划复核 |
 | CI **尚未在 GitHub Actions 上真实运行过** | ✅ 已由 PR #77 触发：③ 段首次失败于 psql 版本断言（runner 预装 18.7，非 16，已修），**第二次运行全绿**（③ 段真实跑出 1199 passed / 0 跳过） | ADR-0028 Further Notes |
 | 覆盖率无基线、无阈值 | Skill §12.2：需先建立基线再防下降 | ADR-0028 D5 |

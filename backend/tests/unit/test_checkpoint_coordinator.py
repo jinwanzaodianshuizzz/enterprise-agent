@@ -28,14 +28,18 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
 from enterprise_agent.runtime.checkpoint.repository import (
     CheckpointRefRecord,
     CheckpointRefRepository,
 )
-from enterprise_agent.runtime.errors import CheckpointReferenceError
-from enterprise_agent.runtime.ports.checkpoint_port import CheckpointRefInfo, CheckpointRefPort
+from enterprise_agent.runtime.ports.checkpoint_port import (
+    CheckpointReferenceError,
+    CheckpointRefInfo,
+    CheckpointRefPort,
+)
 from enterprise_agent.runtime.run.repository import RunRecord, RunRepository
 from enterprise_agent.runtime.session.repository import SessionRecord, SessionRepository
 from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
@@ -82,6 +86,21 @@ class 假Session仓储:
         return self.记录
 
 
+class _假诊断:
+    """模拟 psycopg 的 ``diag`` —— 只带 ``constraint_name``。"""
+
+    def __init__(self, constraint_name: str) -> None:
+        self.constraint_name = constraint_name
+
+
+class _假驱动异常(Exception):
+    """模拟 psycopg 的驱动异常 —— 带 ``diag.constraint_name``。"""
+
+    def __init__(self, constraint_name: str) -> None:
+        super().__init__(constraint_name)
+        self.diag = _假诊断(constraint_name)
+
+
 class 假Run仓储:
     """``RunRepository`` 的最小替身。"""
 
@@ -97,13 +116,18 @@ class 假Run仓储:
 
 
 class 假引用仓储:
-    """``CheckpointRefRepository`` 的最小替身 —— 记录落库参数。"""
+    """``CheckpointRefRepository`` 的最小替身 —— 记录落库参数。
+
+    ``撞约束`` 非空时，``create`` 抛 ``IntegrityError``（模拟重复登记撞
+    ``(thread_id, checkpoint_id)`` 唯一约束）。
+    """
 
     def __init__(self) -> None:
         self.创建参数: list[dict[str, Any]] = []
         self.已创建: list[CheckpointRefRecord] = []
         self.按Run: list[CheckpointRefRecord] = []
         self.按Checkpoint: CheckpointRefRecord | None = None
+        self.撞约束: str | None = None
 
     async def create(
         self,
@@ -128,6 +152,10 @@ class 假引用仓储:
                 "checkpoint_metadata": checkpoint_metadata,
             }
         )
+        if self.撞约束 is not None:
+            raise IntegrityError(
+                "INSERT", {}, _假驱动异常(self.撞约束)
+            )
         记录 = _造引用记录(
             tenant_id=tenant_id,
             task_id=task_id,
@@ -514,6 +542,57 @@ async def test_run不属于该租户时拒绝登记() -> None:
         )
 
     assert 引用.创建参数 == []
+
+
+@pytest.mark.asyncio
+async def test_重复登记撞唯一约束时抛领域异常() -> None:
+    """重复登记撞 ``(thread_id, checkpoint_id)`` 唯一约束 → 领域异常。
+
+    裸 ``IntegrityError`` 穿出 Ports 边界 = Harness 拿到基础设施层的异常
+    类型，既不属于领域错误契约，也无法按语义分支。
+    """
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    引用仓储.撞约束 = "execution_checkpoint_ref_thread_id_checkpoint_id_key"
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    with pytest.raises(CheckpointReferenceError) as 异常信息:
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 异常信息.value.details["reason"] == "DUPLICATE_REFERENCE"
+
+
+@pytest.mark.asyncio
+async def test_撞其它完整性约束时原样抛出() -> None:
+    """撞**别的**完整性故障（外键违规等）→ 原样抛 ``IntegrityError``。
+
+    把所有完整性故障一律翻译成「重复登记」会**掩盖真实故障**。
+    """
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    引用仓储.撞约束 = "execution_checkpoint_ref_task_id_fkey"
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    with pytest.raises(IntegrityError):
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
 
 
 @pytest.mark.asyncio

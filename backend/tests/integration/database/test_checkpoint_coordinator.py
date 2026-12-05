@@ -35,7 +35,7 @@ import enterprise_agent.application.orm_registry  # noqa: F401
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
 from enterprise_agent.runtime.checkpoint.models import ExecutionCheckpointRef
-from enterprise_agent.runtime.errors import CheckpointReferenceError
+from enterprise_agent.runtime.ports.checkpoint_port import CheckpointReferenceError
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
 
 from .repo_helpers import (
@@ -125,6 +125,33 @@ async def test_按Run列出未命中时为空(
     列表 = await 协调器.list_by_run(run_id=str(上下文["run_id"]))
 
     assert list(列表) == []
+
+
+@pytest.mark.asyncio
+async def test_重复登记抛领域异常(
+    协调器: CheckpointCoordinator, 上下文: dict[str, uuid.UUID]
+) -> None:
+    """重复登记同一 ``(thread_id, checkpoint_id)`` → 领域异常（不是裸 IntegrityError）。"""
+    await 协调器.register_reference(
+        task_id=str(上下文["task_id"]),
+        run_id=str(上下文["run_id"]),
+        thread_id=str(上下文["thread_id"]),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+
+    with pytest.raises(CheckpointReferenceError) as 异常信息:
+        await 协调器.register_reference(
+            task_id=str(上下文["task_id"]),
+            run_id=str(上下文["run_id"]),
+            thread_id=str(上下文["thread_id"]),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 异常信息.value.details["reason"] == "DUPLICATE_REFERENCE"
 
 
 # --------------------------------------------------------------------------------------

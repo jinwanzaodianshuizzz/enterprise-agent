@@ -724,10 +724,13 @@ Checkpointer 实际状态，而 Checkpointer 是切片 C 才引入的）。
 
 - 新增：`backend/src/enterprise_agent/runtime/checkpoint/coordinator.py`
 - **实施期回填（2026-12-06，实际改动清单）**：
-  - 新增：`backend/tests/unit/test_checkpoint_coordinator.py`、
+  - 新增：`backend/src/enterprise_agent/runtime/scopes.py`（会话作用域类型的中立落位）、
+    `backend/tests/unit/test_checkpoint_coordinator.py`、
     `backend/tests/integration/database/test_checkpoint_coordinator.py`；
-  - 修改：`backend/src/enterprise_agent/runtime/errors.py`
-    （新增 `CheckpointReferenceError`）、`backend/apps/assembly.py`
+  - 修改：`backend/src/enterprise_agent/runtime/ports/checkpoint_port.py`
+    （通道的失败契约 `CheckpointReferenceError` / `CheckpointReferenceReason`）、
+    `backend/src/enterprise_agent/runtime/errors.py`（落位判据补一句说明）、
+    `backend/apps/assembly.py`
     （四组件装配 + 会话作用域注入）、`backend/src/enterprise_agent/runtime/checkpoint/__init__.py`
     （包边界说明）、`backend/tests/unit/test_runtime_managers.py`
     （装配断言由三个组件改为四个）。
@@ -761,7 +764,11 @@ T07（`CheckpointRefPort` 协议）。
 - **实施期加固（2026-12-06）**：登记时**同时校验 `run_id` 属于该 Task 且与其
   同租户** —— 外键只保证「这个 run 存在」，不保证「属于这个 task」；不校验
   的话落库行的租户取自 task、`run_id` 却可能指向别的租户，
-  「租户归属钉死在数据本身」只钉了一半。
+  「租户归属钉死在数据本身」只钉了一半；
+- **实施期加固（2026-12-06）**：重复登记撞 `(thread_id, checkpoint_id)` 唯一
+  约束时，翻译成通道的领域异常（`reason = DUPLICATE_REFERENCE`），
+  **不得**让裸 `IntegrityError` 穿出 Ports 边界；**其它**完整性故障
+  （外键违规等）原样抛出，不掩盖真实故障。
 
 **6. 测试要求**
 
@@ -781,6 +788,8 @@ T07（`CheckpointRefPort` 协议）。
 - [x] 零 Checkpointer 依赖、零 Graph State 字段。
 - [x] **实施期加固**：`run_id` 不属于该 Task（或不同租户）时拒绝登记
   （外键只保证「run 存在」，不保证「run 属于这个 task」）。
+- [x] **实施期加固**：重复登记撞唯一约束 → 领域异常（`DUPLICATE_REFERENCE`），
+  裸 `IntegrityError` 不穿出 Ports 边界（ADR-0033 D3）。
 
 **8. 实施口径补记（2026-12-06 · 实施期追加）**
 
@@ -802,8 +811,19 @@ T07（`CheckpointRefPort` 协议）。
 * **为什么协调器自己不调 `begin` / `commit`** —— 事务边界由**注入方**决定，
   与三个 Manager「不开事务」的纪律同源；协调器源码里**零**事务控制调用
   （单元测试以 AST 断言守护）。
-* **落点** —— 该口径是**可逆的实现细节**，按 ADR-0031 D1 **不进 ADR**；
-  记录在本票据（本页）与切片 A 规格 §13.5。
+* **落点** —— **已进 ADR-0033 D1**（2026-12-06 复审判定：ADR-0031 D1 的三条
+  必要条件**齐备** —— 对所有未来的 Ports 实现都成立、无上下文令人意外、
+  存在真实权衡，且改动要动所有 Ports 实现与装配层，不属「可逆的实现细节」）：
+  [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)。
+  本页与切片 A 规格 §13.5 保留**实施记录**。
+* **失败契约的落位（复审追加）** —— `CheckpointReferenceError` **不放在**
+  `runtime/errors.py`，而放在**通道自己的模块**
+  `runtime/ports/checkpoint_port.py`：它会**穿过 Ports 边界**向上传播，
+  Harness 要按 `reason` 分支就得 import 得到它 ——
+  `runtime/errors.py` 是 Runtime **实现模块**，Harness import 它即违反
+  边界文档 §3.3。判别字段 `reason` **枚举化**（`CheckpointReferenceReason`），
+  与 `InvalidStateTransitionError` 的 `entity_type` 同一口径。
+  见 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D2。
 
 ---
 

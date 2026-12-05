@@ -50,31 +50,51 @@ CLAUDE.md §3 / §5.9）。
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Sequence
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from enterprise_agent.infrastructure.database.orm import unique_constraint_name
 from enterprise_agent.runtime.checkpoint.repository import (
     CheckpointRefRecord,
     CheckpointRefRepository,
 )
-from enterprise_agent.runtime.errors import CheckpointReferenceError
-from enterprise_agent.runtime.ports.checkpoint_port import CheckpointRefInfo
+from enterprise_agent.runtime.ports.checkpoint_port import (
+    CheckpointReferenceError,
+    CheckpointRefInfo,
+)
 from enterprise_agent.runtime.run.repository import RunRepository
+from enterprise_agent.runtime.scopes import SessionScope
 from enterprise_agent.runtime.session.repository import SessionRecord, SessionRepository
 from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
 
 __all__ = ["CheckpointCoordinator", "SessionScope"]
 
-#: 会话作用域 —— 返回一个异步上下文管理器，产出一个 ``AsyncSession``。
+#: ``(thread_id, checkpoint_id)`` 的唯一约束名 —— 撞它才算「重复登记」。
 #:
-#: **事务边界不在这里** —— 作用域由**组合层**用基础设施层的
-#: ``transaction()`` / ``read_session()`` 构造，协调器只负责「进入作用域、
-#: 用完退出」。
-SessionScope = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+#: **由 ORM 的命名函数拼出**，不写死字符串 —— 约束名是 DDL 与 ORM 的共同
+#: 事实，改名要两边一起改（ADR-0023 D6 的「约束名逐字对齐」）。
+_UNIQUE_CONSTRAINT_NAME = unique_constraint_name(
+    "execution_checkpoint_ref", "thread_id", "checkpoint_id"
+)
+
+
+def _is_unique_violation(exc: IntegrityError, constraint_name: str) -> bool:
+    """判断异常是否**正是**撞上了指定的那条唯一约束。
+
+    **为什么要这么挑** —— ``IntegrityError`` 还可能是外键违规、NOT NULL 违规
+    等**别的**故障；把它们一律翻译成「重复登记」会**掩盖真实故障**
+    （与 RunManager「读不回就重抛原始异常」同一口径）。
+
+    :param exc: SQLAlchemy 的完整性异常。
+    :param constraint_name: 期望的唯一约束名。
+    :return: 撞的正是该约束时返回 ``True``。
+    """
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == constraint_name
 
 
 def _parse_uuid(value: str, field: str) -> uuid.UUID:
@@ -207,16 +227,14 @@ class CheckpointCoordinator:
 
             await self._assert_run_belongs_to_task(session, run_uuid, task)
 
-            record = await self._refs.create(
+            record = await self._create_reference(
                 session,
-                # 租户由 Task 行反查 —— 调用方无从干预（规格 §11.3.1）。
-                tenant_id=task.tenant_id,
-                task_id=task_uuid,
-                run_id=run_uuid,
-                thread_id=thread_uuid,
+                task=task,
+                run_uuid=run_uuid,
+                thread_uuid=thread_uuid,
                 checkpoint_id=checkpoint_id,
                 checkpoint_ns=checkpoint_ns,
-                checkpoint_metadata=metadata,
+                metadata=metadata,
             )
 
         return _to_info(record)
@@ -254,6 +272,62 @@ class CheckpointCoordinator:
             record = await self._refs.find_by_checkpoint(session, thread_uuid, checkpoint_id)
 
         return None if record is None else _to_info(record)
+
+    async def _create_reference(
+        self,
+        session: AsyncSession,
+        *,
+        task: TaskRecord,
+        run_uuid: uuid.UUID,
+        thread_uuid: uuid.UUID,
+        checkpoint_id: str,
+        checkpoint_ns: str | None,
+        metadata: dict[str, Any] | None,
+    ) -> CheckpointRefRecord:
+        """落库一条引用记录，并把**唯一约束冲突**翻译成领域异常。
+
+        **为什么翻译** —— 重复登记（同一 ``(thread_id, checkpoint_id)``）撞的是
+        数据库唯一约束；若让裸 ``IntegrityError`` 穿出 Ports 边界，Harness
+        侧拿到的是一个**基础设施层**的异常类型（既不属于领域错误契约，
+        也无法按语义分支）。
+
+        **只翻译「正是那条唯一约束」的冲突** —— 外键违规、NOT NULL 违规等
+        别的完整性故障**原样抛出** —— 翻译它们会掩盖真实故障
+        （与 RunManager「读不回就重抛原始异常」同一口径）。
+
+        :param session: 当前会话。
+        :param task: 任务记录（租户归属的来源）。
+        :param run_uuid: 执行尝试标识。
+        :param thread_uuid: 线程标识。
+        :param checkpoint_id: Checkpointer 侧的 checkpoint 标识。
+        :param checkpoint_ns: Checkpointer 侧的命名空间。
+        :param metadata: 执行元数据。
+        :return: 落库后的引用记录。
+        :raises CheckpointReferenceError: 重复登记（撞唯一约束）。
+        """
+        try:
+            return await self._refs.create(
+                session,
+                # 租户由 Task 行反查 —— 调用方无从干预（规格 §11.3.1）。
+                tenant_id=task.tenant_id,
+                task_id=task.id,
+                run_id=run_uuid,
+                thread_id=thread_uuid,
+                checkpoint_id=checkpoint_id,
+                checkpoint_ns=checkpoint_ns,
+                checkpoint_metadata=metadata,
+            )
+        except IntegrityError as exc:
+            if not _is_unique_violation(exc, _UNIQUE_CONSTRAINT_NAME):
+                raise
+            raise CheckpointReferenceError(
+                reason="DUPLICATE_REFERENCE",
+                message="该 Checkpoint 引用已存在",
+                details={
+                    "thread_id": str(thread_uuid),
+                    "checkpoint_id": checkpoint_id,
+                },
+            ) from exc
 
     async def _assert_run_belongs_to_task(
         self, session: AsyncSession, run_uuid: uuid.UUID, task: TaskRecord

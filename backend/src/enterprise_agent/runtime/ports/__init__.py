@@ -12,6 +12,8 @@ recovery / checkpoint / event）。
 """
 
 from enterprise_agent.runtime.ports.checkpoint_port import (
+    CheckpointReferenceError,
+    CheckpointReferenceReason,
     CheckpointRefInfo,
     CheckpointRefPort,
 )
@@ -20,6 +22,8 @@ from enterprise_agent.runtime.ports.event_port import EventInfo, EventPort
 __all__ = [
     "CheckpointRefInfo",
     "CheckpointRefPort",
+    "CheckpointReferenceError",
+    "CheckpointReferenceReason",
     "EventInfo",
     "EventPort",
 ]

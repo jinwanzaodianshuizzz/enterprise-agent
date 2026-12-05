@@ -511,13 +511,21 @@ ADR-0023 D3 已定「Repository 接收外部传入的会话，自身不开事务
 **实施期追加第三个类（2026-12-06 · EA-2A0-T08）** —— 实现 Checkpoint
 Coordinator 时新增 `CheckpointReferenceError`（`code =
 CHECKPOINT_REFERENCE_INVALID`，`category = VALIDATION_ERROR`），用 `reason`
-区分三种拒绝原因：`INVALID_IDENTIFIER`（入参不是合法 UUID）/
+区分拒绝原因：`INVALID_IDENTIFIER`（入参不是合法 UUID）/
 `THREAD_MISMATCH`（线程与会话不一致）/ `RUN_TASK_MISMATCH`（执行尝试不属于
-该任务）。**为什么不复用既有两类** —— 非法状态迁移与锁冲突是**另两个语义**
+该任务）/ `DUPLICATE_REFERENCE`（重复登记撞唯一约束）。
+**为什么不复用既有两类** —— 非法状态迁移与锁冲突是**另两个语义**
 （不同调用点、不同可分支判断），复用会让 `code` 失去区分力；**为什么不用
 `ResourceNotFoundError`** —— 「找不到 Task / Run」与「引用不合法」是两类
-语义，前者才是资源不存在。**为什么不放 `shared/`** —— 它**只有 Runtime
-产生**，不跨层（同上）。
+语义，前者才是资源不存在。
+
+**落位修正（2026-12-06 · 复审）** —— 该异常**最终不落在
+`runtime/errors.py`**，而是定义在**它所属的通道模块**
+`runtime/ports/checkpoint_port.py`：它会**穿过 Ports 边界**向上传播，
+Harness 要按 `reason` 分支就得 import 得到它 —— 而 `runtime/errors.py` 是
+Runtime **实现模块**，Harness import 它即违反边界文档 §3.3。
+「只由 Runtime 内部消费、不跨层」的异常（状态迁移、锁冲突）继续留在
+`runtime/errors.py`。见 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D2。
 
 ---
 
@@ -765,8 +773,12 @@ CLAUDE.md §5.3 定 Checkpoint Coordinator 的职责是三件：**引用维护**
   由「无参」改为「给定会话工厂」（§9.4「给定一个 `AsyncSession` 工厂，
   产出四个组件」）。
 
-> 本节是**可逆的实现细节**，按 ADR-0031 D1 **不进 ADR**；实施记录见
-> 票据 `EA-2A0-T08` 的「实施口径补记」。
+> **本节已被 ADR-0033 D1 承接** —— 2026-12-06 复审判定：这条约定**对所有
+> 未来的 Ports 实现都成立**（切片 C 的 Event Manager 必然继承）、**无上下文
+> 令人意外**（后来者一定会问「Ports 实现怎么拿会话」）、**存在真实权衡**
+> （ADR-0031 D1 三条件齐备），且改动要动**所有** Ports 实现与装配层 ——
+> 不属「可逆的实现细节」，**必须进 ADR**。见
+> [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D1。
 
 ---
 

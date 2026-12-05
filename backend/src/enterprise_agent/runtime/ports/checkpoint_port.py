@@ -25,17 +25,48 @@ Runtime 内部的 ``*Record`` 值对象（如 ``CheckpointRefRecord``）。若 P
 * 本模块**零** ``harness`` import（无循环）；
 * 本模块**不得** import Runtime 实现模块（``runtime.session`` / ``runtime.task``
   等）—— 协议与实现分离；
-* 本模块**不依赖** ``shared/`` —— 跨层数据契约随协议通道一起放在
-  ``runtime/ports/`` 内，不落 ``shared/``（``CLAUDE.md`` §5.9）。
+* 本模块**不依赖** ``shared/`` 的**数据契约** —— 跨层数据契约随协议通道
+  一起放在 ``runtime/ports/`` 内，不落 ``shared/``（``CLAUDE.md`` §5.9）。
+  （**例外**：本模块的**失败契约** —— :class:`CheckpointReferenceError` ——
+  继承 ``shared/exceptions`` 的异常基类，因为它是**跨层传播**的领域异常，
+  Harness 必须能按类型分支，见下。）
+
+**失败契约随通道走** —— :class:`CheckpointReferenceError` 定义在**本模块**
+而不是 ``runtime/errors.py``：它由 Ports 通道的实现体抛出、**穿过 Ports 边界
+向上传播**，Harness 若要按 ``reason`` 分支就必须能 import 到它 ——
+而 ``runtime/errors.py`` 是 Runtime **实现模块**，Harness import 它即违反
+边界文档 §3.3「Harness 不得 import Runtime 实现模块」。
+``runtime/errors.py`` 里那两类异常（状态迁移、锁冲突）只被 Worker
+（Runtime 侧）消费、不跨层，留在那里。
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
-__all__ = ["CheckpointRefInfo", "CheckpointRefPort"]
+from enterprise_agent.shared.enums import ErrorCategory
+from enterprise_agent.shared.exceptions import EnterpriseAgentError
+
+__all__ = [
+    "CheckpointRefInfo",
+    "CheckpointRefPort",
+    "CheckpointReferenceError",
+    "CheckpointReferenceReason",
+]
+
+#: Checkpoint 引用被拒的**稳定原因** —— 供调用方分支判断。
+#:
+#: **枚举化而非裸字符串** —— 与 ``runtime/errors.py`` 里
+#: ``InvalidStateTransitionError`` 的 ``entity_type`` 同一口径：
+#: 跨层可分支字段必须取自**封闭集合**，否则拼错只有运行期才炸。
+CheckpointReferenceReason = Literal[
+    "INVALID_IDENTIFIER",
+    "THREAD_MISMATCH",
+    "RUN_TASK_MISMATCH",
+    "DUPLICATE_REFERENCE",
+]
 
 
 @dataclass(frozen=True)
@@ -106,3 +137,46 @@ class CheckpointRefPort(Protocol):
     ) -> CheckpointRefInfo | None:
         """按 ``(thread_id, checkpoint_id)`` 查找引用；不存在时返回 ``None``。"""
         ...
+
+
+class CheckpointReferenceError(EnterpriseAgentError):
+    """Checkpoint 引用登记被拒 —— 引用本身不合法或不指向本会话 / 本任务。
+
+    **何时抛**：
+
+    * ``thread_id`` 与 ``agent_session.thread_id`` 不一致 —— 引用指向了
+      另一个会话的 Checkpoint，恢复时会串；
+    * ``run_id`` 不属于该 Task（或与其不同租户）—— 落库行的租户取自 Task，
+      ``run_id`` 却指向别的租户会让「租户归属钉死在数据本身」只钉了一半；
+    * 同一 ``(thread_id, checkpoint_id)`` 重复登记 —— 撞唯一约束；
+    * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
+      明确失败而不是落库一个坏引用。
+
+    **诊断字段**：``reason`` —— 取值见 :data:`CheckpointReferenceReason`，
+    供调用方分支判断；其余信息进 ``details``
+    （**只写日志，不返回给调用方**）。
+
+    **消息与诊断分离** —— ``message`` 面向调用方，**不得**含连接串、
+    内部路径或堆栈（``CLAUDE.md`` §4 红线 14）。
+    """
+
+    code = "CHECKPOINT_REFERENCE_INVALID"
+    category = ErrorCategory.VALIDATION_ERROR
+
+    def __init__(
+        self,
+        *,
+        reason: CheckpointReferenceReason,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造 Checkpoint 引用异常。
+
+        :param reason: 稳定的拒绝原因（供分支判断）。
+        :param message: 面向调用方的安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        # 必填字段最后写入 —— 附加诊断信息不得覆盖它。
+        merged_details.update({"reason": reason})
+        super().__init__(message, details=merged_details)
