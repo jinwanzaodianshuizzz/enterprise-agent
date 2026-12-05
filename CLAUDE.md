@@ -495,6 +495,20 @@ Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
 | `/diagnosing-bugs` | 系统性定位 Bug 根因 |
 | `/handoff` | 交接上下文 |
 
+### 项目专属 Skill（`.agents/skills/`）
+
+仓库自带 5 个项目专属 Skill，**随仓库分发**（不在全局 `~/.claude/skills`）：
+
+| Skill | 适用 |
+|---|---|
+| `enterprise-architecture` | 判断功能该放哪一层、模块边界与依赖方向、选型与架构变更风险 |
+| `enterprise-backend-testing` | 测试分层与 marker 体系、Mock 纪律、集成测试隔离、「改动 → 必跑测试集」映射、CI 门禁 |
+| `agent-runtime-development` | Session/Task/Run 状态流转、Worker Pool、Lease/Heartbeat/Fencing Token、Checkpoint 引用、Outbox、恢复扫描 |
+| `enterprise-tool-security` | Tool 定义与执行分离、三层权限校验、审批协作、凭据管理、幂等与 ToolResult 契约 |
+| `enterprise-rag-development` | 文档解析与切分、Embedding、Milvus 混合检索与 RRF 融合、检索权限隔离、RAG Worker |
+
+这些 Skill 内的规范与本文冲突时，以**架构基线**与**本文**为准。
+
 **不要为形式给每个简单任务强制跑完整工作流。** 简单修改直接做；只有在需求本身含糊、涉及架构决策、或用户明确要求时才启动对应工作流。
 
 Issue 统一记录在 GitHub Issues（`jinwanzaodianshuizzz/enterprise-agent`，通过 `gh` CLI 操作），标签使用 `needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。详见 `docs/agents/`。
