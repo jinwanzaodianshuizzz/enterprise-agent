@@ -123,6 +123,11 @@ async def test_任务抢占按受影响行数判定(db_session: AsyncSession) ->
     """**同一个 Task 只能被抢到一次** —— 判定依据是受影响行数。
 
     第二次抢占时状态已不是 ``QUEUED``，受影响行数为 ``0`` → 返回 ``False``。
+
+    .. note::
+       **本用例是顺序调用**（同一个 session 连调两次），断言的是**条件更新的幂等语义** ——
+       它**不能证伪并发竞态**。真并发断言（两个独立 ``AsyncSession`` 各持独立连接）
+       见 Phase 2.0a 票据 ``EA-2A0-T01`` / ``EA-2A0-T06``。
     """
     repo = TaskRepository()
     tenant = await seed_tenant(db_session)
@@ -150,7 +155,12 @@ async def test_任务抢占按受影响行数判定(db_session: AsyncSession) ->
 
 @pytest.mark.asyncio
 async def test_任务状态更新按受影响行数判定(db_session: AsyncSession) -> None:
-    """源状态不匹配时条件更新不生效，返回 ``False``。"""
+    """源状态不匹配时条件更新不生效，返回 ``False``。
+
+    .. note::
+       **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
+       **不能证伪并发竞态**。真并发断言见 Phase 2.0a 票据 ``EA-2A0-T01``。
+    """
     repo = TaskRepository()
     tenant = await seed_tenant(db_session)
     user = await seed_user(db_session, tenant)
@@ -219,7 +229,12 @@ async def test_运行仓储按attempt列出且重试递增(db_session: AsyncSess
 
 @pytest.mark.asyncio
 async def test_运行状态更新按受影响行数判定(db_session: AsyncSession) -> None:
-    """Run 的状态迁移同样由受影响行数判定。"""
+    """Run 的状态迁移同样由受影响行数判定。
+
+    .. note::
+       **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
+       **不能证伪并发竞态**。真并发断言见 Phase 2.0a 票据 ``EA-2A0-T01``。
+    """
     repo = RunRepository()
     tenant = await seed_tenant(db_session)
     user = await seed_user(db_session, tenant)
