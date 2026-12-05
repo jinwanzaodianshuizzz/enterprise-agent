@@ -22,7 +22,7 @@
 | `EA-2A0-T03` | Task / Run 状态机（迁移表 + 状态转换服务） | T02 | Runtime | ✅ 已实施 |
 | `EA-2A0-T04` | `runtime.session_lock` ORM 映射与 Repository | T01 | Runtime | ✅ 已实施 |
 | `EA-2A0-T05` | `RuntimeExecutionContext` 落地 `shared/` | 无（可立即开始） | 跨层基础类型 | ✅ 已实施 |
-| `EA-2A0-T06` | Session / Task / Run 三个 Manager | T03、T04、T05 | Runtime | ⬜ 待实施 |
+| `EA-2A0-T06` | Session / Task / Run 三个 Manager | T03、T04、T05 | Runtime | ✅ 已实施 |
 | `EA-2A0-T07` | Runtime Ports 协议与 DTO | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2A0-T08` | Checkpoint Coordinator（引用维护与查询） | T07 | Runtime | ⬜ 待实施 |
 | `EA-2A0-T09` | 文档回填（ADR-0032 / `CLAUDE.md` §7.2 / 台账 / ADR-0029 勘误） | T01 ~ T08 全部 | 文档 | ⬜ 待实施 |
@@ -568,6 +568,28 @@ T03（状态机）、T04（锁仓储）、T05（`RuntimeExecutionContext`）。
   用例会挂死到超时。断言「两次返回同一个 `id`」必须在**两次都拿到结果之后**做。
 - 集成测试：`transition_*` 遇非法迁移抛 `InvalidStateTransitionError`；
 - 集成测试：跨租户 `transition_run` 被拒。
+
+**实施期发现（2026-12-06 · 记入票面以免后续切片重蹈）**：
+
+1. **并发用例必须设「同步插入点」** —— 不设时，两个协程常呈
+   「甲先查→甲插入→甲提交→乙再查（已命中）」的**顺序**时序，
+   **后到者的 INSERT 根本没发生**，「撞约束读回」这条路径**一次都没跑到** ——
+   把 SAVEPOINT 去掉测试**照样全绿**。那正是本票据要防的「假并发」。
+   **正确做法**：注入一个在真正 INSERT 前 `await asyncio.Barrier(2)` 的仓储，
+   强制两个协程同时发起 INSERT。
+2. **并发用例的数据必须在并发夹具自己的库里造** ——
+   ``concurrent_sessions`` 走**用例级独立临时库**，与 ``db_session`` 的
+   会话级共享库**不是同一个库**；用 ``db_session`` 造的数据在并发库里
+   不存在（外键直接失败）。
+3. **`Repository.find_by_id` 基座存在潜伏 bug** —— 共享基座的
+   ``find_by_id`` 用 ``session.get(model, id)``（默认形态），UPDATE 之后
+   返回的是**过期实例**（服务端默认值列 ``updated_at`` 过期），
+   DTO 转换触发惰性加载 → **``MissingGreenlet``**。
+   触发需**三个条件同时成立**：① 先 ``find_by_id`` 一次（把实例加载进
+   identity map）；② 再 UPDATE 且**中间不 commit**；③ 读的是**服务端默认值列**。
+   Manager 层状态推进（读当前 → 条件更新 → 再读）**正是这个形状**。
+   **已修复**（基座改用 ``populate_existing=True``）并补回归哨兵
+   ``tests/integration/database/test_repository_base_find_by_id.py``。
 
 **7. 验收标准**
 

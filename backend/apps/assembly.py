@@ -20,12 +20,23 @@ Runtime 与 Harness 都不感知「连接池从哪来」。
 **本阶段不提供调用它的进程入口** —— ``apps/agent_worker/`` 等入口属 Phase 1
 「Agent Worker 是宿主进程」的落地范围，此处只提供可复用的装配能力。
 
+**Phase 2.0A 增补 Runtime 组件装配** —— 规格 §9.4：组合层提供产出 Runtime
+组件的入口（``SessionManager`` / ``TaskManager`` / ``RunManager`` /
+``CheckpointCoordinator``）。**本票只装配前三个**（Coordinator 属 T08）。
+
+**Manager 不持有会话** —— 三个 Manager 一律**接收外部传入**的
+``AsyncSession``（不开事务，规格 §9.3）。因此本装配入口产出的是
+**无状态**的 Manager 实例：会话由调用方在每次调用时传入，
+装配层**不**替调用方决定事务边界。
+
 **会话只作为方法参数在调用链上流动**：会话工厂经**构造注入**交给 Runtime 侧，
 不进入 ``ExecutionContext`` / ``RuntimeExecutionContext`` 等跨层契约对象
 （Spec D7 约束）。
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -36,8 +47,11 @@ from enterprise_agent.infrastructure.resource_sets import (
     build_resources,
     find_database_resource,
 )
+from enterprise_agent.runtime.run.manager import RunManager
+from enterprise_agent.runtime.session.manager import SessionManager
+from enterprise_agent.runtime.task.manager import TaskManager
 
-__all__ = ["DatabaseSessionProvider"]
+__all__ = ["DatabaseSessionProvider", "RuntimeComponents", "assemble_runtime_components"]
 
 
 class DatabaseSessionProvider:
@@ -88,3 +102,45 @@ class DatabaseSessionProvider:
     async def stop(self) -> None:
         """释放资源。**幂等** —— 重复调用不抛异常。"""
         await self._manager.stop_all()
+
+
+@dataclass(frozen=True)
+class RuntimeComponents:
+    """Runtime 层组件的**装配产物**（组合层）。
+
+    **只有 Manager、没有会话** —— 三个 Manager 一律接收**外部传入**的
+    ``AsyncSession``，自身不开事务（规格 §9.3 / ADR-0023 D3）。
+    因此本产物是**无状态**的：会话由调用方在每次调用时传入，
+    装配层不替调用方决定事务边界。
+
+    **为什么用 frozen dataclass 而不是三个独立的返回值** —— 四个组件
+    （含切片 B 要加的 ``CheckpointCoordinator``）总是一起被 Worker 装配，
+    捆成一个产物比让调用方记住四个装配函数更不易漏。
+
+    :param session_manager: 会话编排器。
+    :param task_manager: 任务编排器。
+    :param run_manager: 执行尝试编排器。
+    """
+
+    session_manager: SessionManager
+    task_manager: TaskManager
+    run_manager: RunManager
+
+
+def assemble_runtime_components() -> RuntimeComponents:
+    """装配 Runtime 层的三个 Manager（组合层入口）。
+
+    **不建立连接** —— Manager 及其仓储都是**无状态**的；
+    仓储默认自建（见各 Manager 的构造签名），调用方也可注入自定义仓储
+    以便替换实现。
+
+    **本票只装配前三个**（规格 §9.4）—— ``CheckpointCoordinator`` 属
+    T08，本阶段**不引入**。
+
+    :return: Runtime 组件的装配产物。
+    """
+    return RuntimeComponents(
+        session_manager=SessionManager(),
+        task_manager=TaskManager(),
+        run_manager=RunManager(),
+    )
