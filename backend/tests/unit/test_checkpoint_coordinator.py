@@ -36,6 +36,7 @@ from enterprise_agent.runtime.checkpoint.repository import (
 )
 from enterprise_agent.runtime.errors import CheckpointReferenceError
 from enterprise_agent.runtime.ports.checkpoint_port import CheckpointRefInfo, CheckpointRefPort
+from enterprise_agent.runtime.run.repository import RunRecord, RunRepository
 from enterprise_agent.runtime.session.repository import SessionRecord, SessionRepository
 from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
@@ -81,11 +82,26 @@ class 假Session仓储:
         return self.记录
 
 
+class 假Run仓储:
+    """``RunRepository`` 的最小替身。"""
+
+    def __init__(self, 记录: RunRecord | None) -> None:
+        self.记录 = 记录
+        self.查询: list[uuid.UUID] = []
+
+    async def find_by_id(self, session: Any, entity_id: uuid.UUID) -> RunRecord | None:
+        self.查询.append(entity_id)
+        if self.记录 is None or self.记录.id != entity_id:
+            return None
+        return self.记录
+
+
 class 假引用仓储:
     """``CheckpointRefRepository`` 的最小替身 —— 记录落库参数。"""
 
     def __init__(self) -> None:
         self.创建参数: list[dict[str, Any]] = []
+        self.已创建: list[CheckpointRefRecord] = []
         self.按Run: list[CheckpointRefRecord] = []
         self.按Checkpoint: CheckpointRefRecord | None = None
 
@@ -112,7 +128,7 @@ class 假引用仓储:
                 "checkpoint_metadata": checkpoint_metadata,
             }
         )
-        return _造引用记录(
+        记录 = _造引用记录(
             tenant_id=tenant_id,
             task_id=task_id,
             run_id=run_id,
@@ -121,6 +137,8 @@ class 假引用仓储:
             checkpoint_ns=checkpoint_ns,
             checkpoint_metadata=checkpoint_metadata,
         )
+        self.已创建.append(记录)
+        return 记录
 
     async def list_by_run(self, session: Any, run_id: uuid.UUID) -> list[CheckpointRefRecord]:
         return list(self.按Run)
@@ -174,6 +192,31 @@ def _造Session记录(*, 会话标识: uuid.UUID, 线程标识: uuid.UUID) -> Se
     )
 
 
+def _造Run记录(
+    *,
+    task: TaskRecord,
+    run_id: uuid.UUID | None = None,
+    租户标识: uuid.UUID | None = None,
+) -> RunRecord:
+    """造一条 Run 记录（默认**属于**给定的 Task 且同租户）。"""
+    时刻 = datetime.now(UTC)
+    return RunRecord(
+        id=run_id or uuid.uuid4(),
+        tenant_id=租户标识 or task.tenant_id,
+        task_id=task.id,
+        attempt=1,
+        status="PENDING",
+        worker_id=None,
+        config_revision_id=None,
+        error_code=None,
+        error_message=None,
+        started_at=None,
+        finished_at=None,
+        created_at=时刻,
+        updated_at=时刻,
+    )
+
+
 def _造引用记录(
     *,
     tenant_id: uuid.UUID,
@@ -202,10 +245,18 @@ def _造协调器(
     *,
     task: TaskRecord | None,
     会话: SessionRecord | None,
+    run: RunRecord | None = None,
     引用仓储: 假引用仓储 | None = None,
 ) -> tuple[CheckpointCoordinator, 假引用仓储]:
-    """装配一个协调器（注入替身仓储）。"""
+    """装配一个协调器（注入替身仓储）。
+
+    ``run`` 缺省时**按 task 造一条合法 Run**（同租户、同 task）——
+    协调器会校验 Run 与 Task 的归属关系，默认给合法的那些，用例需要
+    越界时显式传入自己的 Run。
+    """
     引用 = 引用仓储 or 假引用仓储()
+    if run is None and task is not None:
+        run = _造Run记录(task=task)
     协调器 = CheckpointCoordinator(
         write_scope=_作用域(),
         read_scope=_作用域(),
@@ -215,6 +266,7 @@ def _造协调器(
         refs=cast(CheckpointRefRepository, 引用),
         tasks=cast(TaskRepository, 假Task仓储(task)),
         agent_sessions=cast(SessionRepository, 假Session仓储(会话)),
+        runs=cast(RunRepository, 假Run仓储(run)),
     )
     return 协调器, 引用
 
@@ -256,15 +308,15 @@ def test_方法签名与Port一致(方法名: str) -> None:
 
 @pytest.mark.asyncio
 async def test_登记引用返回引用视图() -> None:
-    """登记成功后返回**不可变**的引用视图，字段与落库内容一致。"""
+    """登记成功后返回**不可变**的引用视图，**逐字段**与落库内容一致。"""
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
-    协调器, 引用 = _造协调器(task=任务, 会话=会话)
-    运行标识 = uuid.uuid4()
+    run = _造Run记录(task=任务)
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
 
     视图 = await 协调器.register_reference(
         task_id=str(任务.id),
-        run_id=str(运行标识),
+        run_id=str(run.id),
         thread_id=str(会话.thread_id),
         checkpoint_id="cp-1",
         checkpoint_ns="ns",
@@ -272,8 +324,11 @@ async def test_登记引用返回引用视图() -> None:
     )
 
     assert isinstance(视图, CheckpointRefInfo)
+    # 逐字段断言（DTO ↔ Record 转换字段无遗漏）—— 含 ``id``。
+    assert len(引用.已创建) == 1
+    assert 视图.id == str(引用.已创建[0].id)
     assert 视图.task_id == str(任务.id)
-    assert 视图.run_id == str(运行标识)
+    assert 视图.run_id == str(run.id)
     assert 视图.thread_id == str(会话.thread_id)
     assert 视图.checkpoint_id == "cp-1"
     assert 视图.checkpoint_ns == "ns"
@@ -281,43 +336,57 @@ async def test_登记引用返回引用视图() -> None:
     # 落库内容与视图一致 —— 视图不是「另一份真相」。
     assert len(引用.创建参数) == 1
     assert 引用.创建参数[0]["checkpoint_id"] == "cp-1"
+    assert 引用.创建参数[0]["checkpoint_ns"] == "ns"
+    assert 引用.创建参数[0]["checkpoint_metadata"] == {"attempt": 1}
+    assert 引用.创建参数[0]["thread_id"] == 会话.thread_id
 
 
 @pytest.mark.asyncio
 async def test_按Run列出引用() -> None:
-    """按 ``run_id`` 列出引用，返回 ports 层视图。"""
+    """按 ``run_id`` 列出引用，返回 ports 层视图（逐字段）。"""
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
-    协调器, 引用 = _造协调器(task=任务, 会话=会话)
-    运行标识 = uuid.uuid4()
-    引用.按Run = [
-        _造引用记录(
-            tenant_id=任务.tenant_id,
-            task_id=任务.id,
-            run_id=运行标识,
-            thread_id=会话.thread_id,
-            checkpoint_id="cp-1",
-        )
-    ]
+    run = _造Run记录(task=任务)
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
+    记录 = _造引用记录(
+        tenant_id=任务.tenant_id,
+        task_id=任务.id,
+        run_id=run.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+        checkpoint_ns="ns",
+        checkpoint_metadata={"attempt": 1},
+    )
+    引用.按Run = [记录]
 
-    视图们 = await 协调器.list_by_run(run_id=str(运行标识))
+    视图们 = await 协调器.list_by_run(run_id=str(run.id))
 
-    assert [视图.checkpoint_id for 视图 in 视图们] == ["cp-1"]
+    assert len(视图们) == 1
+    视图 = 视图们[0]
+    assert 视图.id == str(记录.id)
+    assert 视图.task_id == str(记录.task_id)
+    assert 视图.run_id == str(记录.run_id)
+    assert 视图.thread_id == str(记录.thread_id)
+    assert 视图.checkpoint_id == "cp-1"
+    assert 视图.checkpoint_ns == "ns"
+    assert 视图.metadata == {"attempt": 1}
 
 
 @pytest.mark.asyncio
 async def test_按Checkpoint查找引用命中与未命中() -> None:
-    """按 ``(thread_id, checkpoint_id)`` 查找 —— 命中返回视图，未命中返回 ``None``。"""
+    """按 ``(thread_id, checkpoint_id)`` 查找 —— 命中返回视图（逐字段），未命中返回 ``None``。"""
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
-    协调器, 引用 = _造协调器(task=任务, 会话=会话)
-    引用.按Checkpoint = _造引用记录(
+    run = _造Run记录(task=任务)
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
+    记录 = _造引用记录(
         tenant_id=任务.tenant_id,
         task_id=任务.id,
-        run_id=uuid.uuid4(),
+        run_id=run.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
     )
+    引用.按Checkpoint = 记录
 
     命中 = await 协调器.find_by_checkpoint(
         thread_id=str(会话.thread_id), checkpoint_id="cp-1"
@@ -327,7 +396,13 @@ async def test_按Checkpoint查找引用命中与未命中() -> None:
     )
 
     assert 命中 is not None
+    assert 命中.id == str(记录.id)
+    assert 命中.task_id == str(记录.task_id)
+    assert 命中.run_id == str(记录.run_id)
+    assert 命中.thread_id == str(记录.thread_id)
     assert 命中.checkpoint_id == "cp-1"
+    assert 命中.checkpoint_ns == 记录.checkpoint_ns
+    assert 命中.metadata == 记录.checkpoint_metadata
     assert 未命中 is None
 
 
@@ -341,11 +416,12 @@ async def test_租户归属由task_id反查() -> None:
     """落库用的 ``tenant_id`` 来自 Task 行 —— 调用方无从干预。"""
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
-    协调器, 引用 = _造协调器(task=任务, 会话=会话)
+    run = _造Run记录(task=任务)
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
 
     await 协调器.register_reference(
         task_id=str(任务.id),
-        run_id=str(uuid.uuid4()),
+        run_id=str(run.id),
         thread_id=str(会话.thread_id),
         checkpoint_id="cp-1",
         checkpoint_ns=None,
@@ -373,12 +449,13 @@ async def test_thread_id与会话不一致时拒绝登记() -> None:
     """``thread_id`` 与 ``agent_session.thread_id`` 不一致 → 拒绝登记且不落库。"""
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
-    协调器, 引用 = _造协调器(task=任务, 会话=会话)
+    run = _造Run记录(task=任务)
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
 
     with pytest.raises(CheckpointReferenceError) as 异常信息:
         await 协调器.register_reference(
             task_id=str(任务.id),
-            run_id=str(uuid.uuid4()),
+            run_id=str(run.id),
             thread_id=str(uuid.uuid4()),  # 另一个会话的线程
             checkpoint_id="cp-1",
             checkpoint_ns=None,
@@ -386,7 +463,78 @@ async def test_thread_id与会话不一致时拒绝登记() -> None:
         )
 
     assert 异常信息.value.code == "CHECKPOINT_REFERENCE_INVALID"
+    assert 异常信息.value.details["reason"] == "THREAD_MISMATCH"
     assert 引用.创建参数 == [], "校验失败时不得落库"
+
+
+@pytest.mark.asyncio
+async def test_run不属于该任务时拒绝登记() -> None:
+    """``run_id`` 属于**别的任务** → 拒绝登记且不落库。
+
+    外键只保证「run 存在」，不保证「run 属于这个 task」—— 不校验的话，
+    落库行的租户取自 task、``run_id`` 却指向别的租户，「租户归属钉死在
+    数据本身」的承诺就只钉了一半（规格 §11.3.1）。
+    """
+    任务 = _造Task记录()
+    别的任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=别的任务)  # 属于别的任务
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
+
+    with pytest.raises(CheckpointReferenceError) as 异常信息:
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 异常信息.value.details["reason"] == "RUN_TASK_MISMATCH"
+    assert 引用.创建参数 == [], "校验失败时不得落库"
+
+
+@pytest.mark.asyncio
+async def test_run不属于该租户时拒绝登记() -> None:
+    """``run_id`` 与 Task **不同租户** → 拒绝登记（跨租户关联被挡）。"""
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务, 租户标识=uuid.uuid4())  # 另一个租户
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
+
+    with pytest.raises(CheckpointReferenceError):
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 引用.创建参数 == []
+
+
+@pytest.mark.asyncio
+async def test_run不存在时抛资源不存在() -> None:
+    """``run_id`` 查不到 → ``ResourceNotFoundError``。"""
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
+
+    with pytest.raises(ResourceNotFoundError):
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(uuid.uuid4()),  # 不存在的 Run
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 引用.创建参数 == []
 
 
 @pytest.mark.asyncio
@@ -476,6 +624,20 @@ def test_不含GraphState字段() -> None:
         "checkpoint_ns",
         "metadata",
     }
+
+
+def test_读作用域必填且不回退到写作用域() -> None:
+    """``read_scope`` **必填** —— 读路径不得回退到写作用域。
+
+    回退会让读路径跑在写事务里，**结构上就有了提交能力**
+    （ADR-0022 D4：读路径走 ``read_session``，绝不隐式提交）。
+    """
+    参数 = inspect.signature(CheckpointCoordinator.__init__).parameters
+
+    assert "read_scope" in 参数
+    assert 参数["read_scope"].default is inspect.Parameter.empty, (
+        "read_scope 必须必填 —— 回退到 write_scope 会让读路径具备提交能力"
+    )
 
 
 def test_不调用事务控制方法() -> None:

@@ -508,6 +508,17 @@ ADR-0023 D3 已定「Repository 接收外部传入的会话，自身不开事务
 
 **为什么放 `runtime/errors.py` 而不是 `shared/`** —— `ResourceNotFoundError` 进 `shared/` 的理由是它被 Runtime 与 Application 的 IAM 仓储**共同使用**；状态迁移异常与锁异常**只有 Runtime 产生**，不跨层。
 
+**实施期追加第三个类（2026-12-06 · EA-2A0-T08）** —— 实现 Checkpoint
+Coordinator 时新增 `CheckpointReferenceError`（`code =
+CHECKPOINT_REFERENCE_INVALID`，`category = VALIDATION_ERROR`），用 `reason`
+区分三种拒绝原因：`INVALID_IDENTIFIER`（入参不是合法 UUID）/
+`THREAD_MISMATCH`（线程与会话不一致）/ `RUN_TASK_MISMATCH`（执行尝试不属于
+该任务）。**为什么不复用既有两类** —— 非法状态迁移与锁冲突是**另两个语义**
+（不同调用点、不同可分支判断），复用会让 `code` 失去区分力；**为什么不用
+`ResourceNotFoundError`** —— 「找不到 Task / Run」与「引用不合法」是两类
+语义，前者才是资源不存在。**为什么不放 `shared/`** —— 它**只有 Runtime
+产生**，不跨层（同上）。
+
 ---
 
 ## 10. 幂等设计
@@ -725,6 +736,12 @@ CLAUDE.md §5.3 定 Checkpoint Coordinator 的职责是三件：**引用维护**
 `runtime.agent_session.thread_id` 是「与 LangGraph Checkpointer 关联的桥梁」（设计文档 §1.4）。`execution_checkpoint_ref.thread_id` 必须与它**一致** —— 不一致意味着引用指向了另一个会话的 Checkpoint，恢复时会串。
 
 `CheckpointCoordinator` 在登记引用时**校验这一点**：`thread_id` 必须能对上 `task_id → session_id → agent_session.thread_id` 的链路。**本切片不校验 Checkpointer 侧是否真有这个 checkpoint** —— 那需要 Checkpointer（切片 C）。
+
+**实施期加固（2026-12-06 · code-review Spec 轴提出）** —— 登记时**同时校验
+`run_id` 属于该 Task 且与其同租户**。理由：外键只保证「这个 run 存在」，
+**不保证**「这个 run 属于这个 task」；不校验的话，调用方可以把 A 租户的 task
+与 B 租户的 run 关联起来 —— 落库行的 `tenant_id` 取自 task、`run_id` 却指向
+别的租户，「租户归属被钉死在数据本身」（§11.3.1）就只钉了一半。
 
 ### 13.5 会话来源与事务边界（实施口径 · 2026-12-06 追加）
 

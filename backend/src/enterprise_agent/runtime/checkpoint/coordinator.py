@@ -9,8 +9,11 @@
 1. **DTO ↔ Record 的转换收在一处** —— ports 层的 ``CheckpointRefInfo``
    与 Runtime 内部的 ``CheckpointRefRecord`` 之间的映射只存在于本模块，
    仓储形状演进时不会外溢到 Harness；
-2. **校验 ``thread_id`` 与 ``agent_session.thread_id`` 的一致性**
-   （链路：``task_id → session_id → agent_session.thread_id``，规格 §13.4）；
+2. **校验引用指向本会话、本任务** —— ``thread_id`` 必须与
+   ``agent_session.thread_id`` 一致（链路：
+   ``task_id → session_id → agent_session.thread_id``，规格 §13.4），
+   且 ``run_id`` 必须**属于该 Task**（外键只保证「run 存在」，不保证
+   「run 属于这个 task」）；
 3. **提供受控入口** —— 租户归属由 ``task_id`` 反查（见下）。
 
 **为什么租户归属由数据反查**（规格 §11.3.1）：``execution_checkpoint_ref``
@@ -59,8 +62,9 @@ from enterprise_agent.runtime.checkpoint.repository import (
 )
 from enterprise_agent.runtime.errors import CheckpointReferenceError
 from enterprise_agent.runtime.ports.checkpoint_port import CheckpointRefInfo
+from enterprise_agent.runtime.run.repository import RunRepository
 from enterprise_agent.runtime.session.repository import SessionRecord, SessionRepository
-from enterprise_agent.runtime.task.repository import TaskRepository
+from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
 
 __all__ = ["CheckpointCoordinator", "SessionScope"]
@@ -130,26 +134,31 @@ class CheckpointCoordinator:
         self,
         *,
         write_scope: SessionScope,
-        read_scope: SessionScope | None = None,
+        read_scope: SessionScope,
         refs: CheckpointRefRepository | None = None,
         tasks: TaskRepository | None = None,
         agent_sessions: SessionRepository | None = None,
+        runs: RunRepository | None = None,
     ) -> None:
         """构造协调器（**不建立连接** —— 仓储本身无状态）。
 
         :param write_scope: 写路径的会话作用域。
-        :param read_scope: 读路径的会话作用域；``None`` 时复用 ``write_scope``。
+        :param read_scope: 读路径的会话作用域 —— **必填**：读路径必须用
+            ``read_session`` 构造（结构上没有提交能力，ADR-0022 D4），
+            不允许回退到写作用域。
         :param refs: 引用仓储；``None`` 时自建。
         :param tasks: 任务仓储；``None`` 时自建。
         :param agent_sessions: 会话仓储；``None`` 时自建。
+        :param runs: Run 仓储；``None`` 时自建。
         """
         self._write_scope = write_scope
-        self._read_scope = read_scope if read_scope is not None else write_scope
+        self._read_scope = read_scope
         self._refs = refs if refs is not None else CheckpointRefRepository()
         self._tasks = tasks if tasks is not None else TaskRepository()
         self._agent_sessions = (
             agent_sessions if agent_sessions is not None else SessionRepository()
         )
+        self._runs = runs if runs is not None else RunRepository()
 
     async def register_reference(
         self,
@@ -163,8 +172,8 @@ class CheckpointCoordinator:
         """登记一条 Run ↔ Checkpoint 引用，返回登记后的引用视图。
 
         **租户归属由 ``task_id`` 反查** —— 调用方**不能**指定租户
-        （规格 §11.3.1）。会话与线程的一致性在登记前校验
-        （规格 §13.4）。
+        （规格 §11.3.1）。会话与线程的一致性、Run 与 Task 的归属关系
+        都在登记前校验（规格 §13.4）。
 
         :param task_id: 任务标识。
         :param run_id: 执行尝试标识。
@@ -173,8 +182,9 @@ class CheckpointCoordinator:
         :param checkpoint_ns: Checkpointer 侧的命名空间（可为空）。
         :param metadata: **执行元数据**（不是状态快照）。
         :return: 登记后的引用视图。
-        :raises ResourceNotFoundError: 任务或会话不存在。
-        :raises CheckpointReferenceError: 标识符非法；或线程与会话不一致。
+        :raises ResourceNotFoundError: 任务、会话或执行尝试不存在。
+        :raises CheckpointReferenceError: 标识符非法；或线程与会话不一致；
+            或执行尝试不属于该任务。
         """
         task_uuid = _parse_uuid(task_id, "task_id")
         run_uuid = _parse_uuid(run_id, "run_id")
@@ -194,6 +204,8 @@ class CheckpointCoordinator:
                 )
 
             self._assert_thread_matches(agent_session, thread_uuid, thread_id)
+
+            await self._assert_run_belongs_to_task(session, run_uuid, task)
 
             record = await self._refs.create(
                 session,
@@ -242,6 +254,39 @@ class CheckpointCoordinator:
             record = await self._refs.find_by_checkpoint(session, thread_uuid, checkpoint_id)
 
         return None if record is None else _to_info(record)
+
+    async def _assert_run_belongs_to_task(
+        self, session: AsyncSession, run_uuid: uuid.UUID, task: TaskRecord
+    ) -> None:
+        """校验 Run **属于该 Task** 且与其**同租户**。
+
+        **为什么必须校验** —— 外键只保证「这个 run 存在」，**不保证**
+        「这个 run 属于这个 task」。不校验的话，调用方可以把 A 租户的 task
+        与 B 租户的 run 关联起来：落库行的 ``tenant_id`` 取自 task，
+        ``run_id`` 却指向别的租户 —— 「租户归属被钉死在数据本身」
+        （规格 §11.3.1）就只钉了一半。
+
+        :param session: 当前会话。
+        :param run_uuid: 待登记的 Run 标识。
+        :param task: 任务记录。
+        :raises ResourceNotFoundError: Run 不存在。
+        :raises CheckpointReferenceError: Run 不属于该 Task 或与其不同租户。
+        """
+        run = await self._runs.find_by_id(session, run_uuid)
+        if run is None:
+            raise ResourceNotFoundError(
+                "执行尝试不存在", details={"run_id": str(run_uuid)}
+            )
+        if run.task_id != task.id or run.tenant_id != task.tenant_id:
+            raise CheckpointReferenceError(
+                reason="RUN_TASK_MISMATCH",
+                message="Checkpoint 引用的执行尝试不属于该任务",
+                details={
+                    "task_id": str(task.id),
+                    "run_id": str(run_uuid),
+                    "run_task_id": str(run.task_id),
+                },
+            )
 
     @staticmethod
     def _assert_thread_matches(

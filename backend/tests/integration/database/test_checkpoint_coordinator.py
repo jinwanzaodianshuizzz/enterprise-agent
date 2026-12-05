@@ -200,3 +200,44 @@ async def test_任务不存在时抛资源不存在(协调器: CheckpointCoordin
             checkpoint_ns=None,
             metadata=None,
         )
+
+
+@pytest.mark.asyncio
+async def test_run不属于该任务时拒绝登记(
+    协调器: CheckpointCoordinator,
+    上下文: dict[str, uuid.UUID],
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """``run_id`` 属于**别的任务** → 拒绝登记且不落库。
+
+    外键只保证「run 存在」，不保证「run 属于这个 task」——
+    不校验的话，落库行的租户取自 task、``run_id`` 指向别的租户，
+    「租户归属钉死在数据本身」就只钉了一半（规格 §11.3.1）。
+    """
+    async with standalone_session_factory() as 会话:
+        tenant = await seed_tenant(会话)
+        user = await seed_user(会话, tenant)
+        snapshot = await seed_config_snapshot(会话, tenant)
+        另一个会话 = await seed_session(会话, tenant, user=user)
+        另一个任务 = await seed_task(
+            会话, tenant, user=user, agent_session=另一个会话, snapshot=snapshot
+        )
+        另一个run = await seed_run(会话, tenant, task=另一个任务)
+        await 会话.commit()
+
+    with pytest.raises(CheckpointReferenceError):
+        await 协调器.register_reference(
+            task_id=str(上下文["task_id"]),
+            run_id=str(另一个run.id),
+            thread_id=str(上下文["thread_id"]),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    async with read_session(standalone_session_factory) as 会话:
+        行们 = (
+            await 会话.execute(select(ExecutionCheckpointRef))
+        ).scalars().all()
+
+    assert 行们 == []

@@ -723,6 +723,14 @@ Checkpointer 实际状态，而 Checkpointer 是切片 C 才引入的）。
 **3. 修改文件或模块范围**
 
 - 新增：`backend/src/enterprise_agent/runtime/checkpoint/coordinator.py`
+- **实施期回填（2026-12-06，实际改动清单）**：
+  - 新增：`backend/tests/unit/test_checkpoint_coordinator.py`、
+    `backend/tests/integration/database/test_checkpoint_coordinator.py`；
+  - 修改：`backend/src/enterprise_agent/runtime/errors.py`
+    （新增 `CheckpointReferenceError`）、`backend/apps/assembly.py`
+    （四组件装配 + 会话作用域注入）、`backend/src/enterprise_agent/runtime/checkpoint/__init__.py`
+    （包边界说明）、`backend/tests/unit/test_runtime_managers.py`
+    （装配断言由三个组件改为四个）。
 
 **4. 前置依赖**
 
@@ -749,7 +757,11 @@ T07（`CheckpointRefPort` 协议）。
 - **不得**在 `runtime/checkpoint/` 下引入任何 Checkpointer 依赖
   （`langgraph-checkpoint-postgres` 本切片**不引入**）；
 - **不得**新增任何承载 Graph State 的字段；
-- Coordinator **不开事务**。
+- Coordinator **不开事务**；
+- **实施期加固（2026-12-06）**：登记时**同时校验 `run_id` 属于该 Task 且与其
+  同租户** —— 外键只保证「这个 run 存在」，不保证「属于这个 task」；不校验
+  的话落库行的租户取自 task、`run_id` 却可能指向别的租户，
+  「租户归属钉死在数据本身」只钉了一半。
 
 **6. 测试要求**
 
@@ -767,6 +779,8 @@ T07（`CheckpointRefPort` 协议）。
 - [x] `thread_id` 不一致时拒绝登记。
 - [x] `tenant_id` / `session_id` 由 `task_id` 反查得出，**不接受调用方传入**。
 - [x] 零 Checkpointer 依赖、零 Graph State 字段。
+- [x] **实施期加固**：`run_id` 不属于该 Task（或不同租户）时拒绝登记
+  （外键只保证「run 存在」，不保证「run 属于这个 task」）。
 
 **8. 实施口径补记（2026-12-06 · 实施期追加）**
 

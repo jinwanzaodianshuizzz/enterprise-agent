@@ -139,12 +139,14 @@ class CheckpointReferenceError(EnterpriseAgentError):
 
     * ``thread_id`` 与 ``agent_session.thread_id`` 不一致 —— 引用指向了
       另一个会话的 Checkpoint，恢复时会串；
+    * ``run_id`` 不属于该 Task（或与其不同租户）—— 落库行的租户取自 Task，
+      而 ``run_id`` 指向别的租户会让「租户归属钉死在数据本身」只钉了一半；
     * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
       明确失败而不是落库一个坏引用。
 
     **诊断字段**：``reason`` —— 取值 ``"INVALID_IDENTIFIER"`` /
-    ``"THREAD_MISMATCH"``，供调用方分支判断；其余信息进 ``details``
-    （**只写日志，不返回给调用方**）。
+    ``"THREAD_MISMATCH"`` / ``"RUN_TASK_MISMATCH"``，供调用方分支判断；
+    其余信息进 ``details``（**只写日志，不返回给调用方**）。
 
     **为什么 ``category`` 是 ``VALIDATION_ERROR``** —— 与同模块另两个异常
     同一口径（见模块 docstring）：细分语义由 ``code`` 与 ``reason`` 承载，
