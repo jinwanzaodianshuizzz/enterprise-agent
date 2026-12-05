@@ -92,7 +92,8 @@ async def test_Worker心跳与状态更新按受影响行数判定(db_session: A
 
     .. note::
        **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
-       **不能证伪并发竞态**。真并发断言见 Phase 2.0a 票据 ``EA-2A0-T01``。
+       **不能证伪并发竞态**。Worker 心跳 / Lease 续租释放 / Outbox 投递的真并发
+       断言属 **Phase 2 切片 B**（消息与执行）—— 本切片（编排内核）不涉及。
     """
     repo = WorkerRepository()
     worker = await repo.create(db_session, pool_type="agent", instance_id="worker-1")
@@ -142,7 +143,8 @@ async def test_租约读写与续租释放按受影响行数判定(db_session: A
 
     .. note::
        **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
-       **不能证伪并发竞态**。真并发断言见 Phase 2.0a 票据 ``EA-2A0-T01``。
+       **不能证伪并发竞态**。Worker 心跳 / Lease 续租释放 / Outbox 投递的真并发
+       断言属 **Phase 2 切片 B**（消息与执行）—— 本切片（编排内核）不涉及。
     """
     worker_repo = WorkerRepository()
     lease_repo = WorkerLeaseRepository()
@@ -316,7 +318,8 @@ async def test_Outbox投递状态推进按受影响行数判定(db_session: Asyn
 
     .. note::
        **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
-       **不能证伪并发竞态**。真并发断言见 Phase 2.0a 票据 ``EA-2A0-T01``。
+       **不能证伪并发竞态**。Worker 心跳 / Lease 续租释放 / Outbox 投递的真并发
+       断言属 **Phase 2 切片 B**（消息与执行）—— 本切片（编排内核）不涉及。
     """
     repo = OutboxRepository()
     tenant = await seed_tenant(db_session)

@@ -18,12 +18,12 @@
 | 内部编号 | 标题 | 阻塞于（Blocked by） | 落地层次 | 实现状态 |
 |---|---|---|---|---|
 | `EA-2A0-T01` | 多 `AsyncSession` 并发测试夹具 | 无（可立即开始） | 测试 | ⬜ 待实施 |
-| `EA-2A0-T02` | Runtime 领域异常（`runtime/errors.py`） | 无（可立即开始） | Runtime | ⬜ 待实施 |
+| `EA-2A0-T02` | Runtime 领域异常（`runtime/errors.py`） | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2A0-T03` | Task / Run 状态机（迁移表 + 状态转换服务） | T02 | Runtime | ⬜ 待实施 |
 | `EA-2A0-T04` | `runtime.session_lock` ORM 映射与 Repository | T01 | Runtime | ⬜ 待实施 |
-| `EA-2A0-T05` | `RuntimeExecutionContext` 落地 `shared/` | 无（可立即开始） | 跨层基础类型 | ⬜ 待实施 |
+| `EA-2A0-T05` | `RuntimeExecutionContext` 落地 `shared/` | 无（可立即开始） | 跨层基础类型 | ✅ 已实施 |
 | `EA-2A0-T06` | Session / Task / Run 三个 Manager | T03、T04、T05 | Runtime | ⬜ 待实施 |
-| `EA-2A0-T07` | Runtime Ports 协议与 DTO | 无（可立即开始） | Runtime | ⬜ 待实施 |
+| `EA-2A0-T07` | Runtime Ports 协议与 DTO | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2A0-T08` | Checkpoint Coordinator（引用维护与查询） | T07 | Runtime | ⬜ 待实施 |
 | `EA-2A0-T09` | 文档回填（ADR-0032 / `CLAUDE.md` §7.2 / 台账 / ADR-0029 勘误） | T01 ~ T08 全部 | 文档 | ⬜ 待实施 |
 
@@ -632,12 +632,26 @@ publish(task_id, event_type, payload, run_id=None) -> EventInfo
   协议与实现分离，实现方反过来实现协议；
 - Ports **不得**放进 `shared/`（CLAUDE.md §5.9）。
 
+**签名不得承载租户身份与执行权令牌**（规格 §11.3.1）：
+
+- `tenant_id` / `session_id` **不得**出现在 Protocol 签名里 ——
+  DDL 里两列均 NOT NULL，但它们**由 Runtime 实现方从 `task_id` 反查**
+  （`agent_task` 已有 `tenant_id` 与 `session_id`）。
+  **理由**：CLAUDE.md §4 红线 6「可信身份由服务端注入，LLM 不可修改」——
+  租户身份一旦成为调用方可填的字段，跨租户写入只需填错一个值；
+  **由数据反查**则把租户归属钉死在数据本身，调用方无从干预。
+- `fencing_token` **不得**出现在 Protocol 签名里 ——
+  CLAUDE.md §5.9 的「必要时校验」由**实现方**判定最准
+  （Checkpoint Coordinator 与 Event Manager 手里有 `RuntimeExecutionContext`）。
+
 **6. 测试要求**
 
 - 单元测试：Protocol 的方法签名与规格 §11.3 一致；
 - 单元测试：签名中**不出现** `Record` 类型（AST 或注解检查）；
 - 单元测试：DTO 为 frozen；
-- 单元测试（架构）：`runtime/ports/` 零 `harness` import、零 Runtime 实现模块 import。
+- 单元测试（架构）：`runtime/ports/` 零 `harness` import、零 Runtime 实现模块 import；
+- 单元测试（架构）：Protocol 签名中**不出现** `tenant_id` / `session_id` /
+  `fencing_token` 参数（规格 §11.3.1 的反向断言 —— 防止后续切片顺手加进来）。
 
 **7. 验收标准**
 
@@ -645,6 +659,7 @@ publish(task_id, event_type, payload, run_id=None) -> EventInfo
 - [ ] 两个 DTO 存在且不可变，字段与规格 §11.4 一致。
 - [ ] Protocol 签名无 `*Record`、无裸 dict 返回。
 - [ ] `EventPort.publish` 无 `seq` 参数。
+- [ ] Protocol 签名无 `tenant_id` / `session_id` / `fencing_token` 参数。
 - [ ] `runtime/ports/` 零 `harness` import、零实现模块 import。
 
 ---
@@ -683,6 +698,17 @@ T07（`CheckpointRefPort` 协议）。
 - 只做三件事：①ports DTO ↔ 仓储 Record 的转换**收在一处**；②校验 `thread_id` 与
   `agent_session.thread_id` 的一致性（`task_id → session_id → agent_session.thread_id`
   链路）；③提供受控入口；
+- **租户归属由 `task_id` 反查，不接受调用方传入**（规格 §11.3.1）：
+
+  > `runtime.execution_checkpoint_ref.tenant_id` 在 DDL 里是 **NOT NULL**，
+  > 而 `CheckpointRefPort` 签名**不含** `tenant_id` ——
+  > Coordinator 必须由 `task_id` 查 `runtime.agent_task` 取得其 `tenant_id`（与
+  > `session_id`）后落库。**理由**：CLAUDE.md §4 红线 6「可信身份由服务端注入，
+  > LLM 不可修改」—— 租户身份若成为调用方可填的字段，填错即跨租户写入；
+  > **由数据反查**把租户归属钉死在数据本身，调用方无从干预。
+  > **本切片不校验 `fencing_token`** —— 切片 A 没有 Worker 与 Lease，
+  > `fencing_token` 无生产者（规格 §12.3）；校验随切片 B 的执行权接入落地。
+
 - **本切片不校验 Checkpointer 侧是否真有该 checkpoint**（需 Checkpointer，切片 C）；
 - **不得**在 `runtime/checkpoint/` 下引入任何 Checkpointer 依赖
   （`langgraph-checkpoint-postgres` 本切片**不引入**）；
@@ -693,6 +719,8 @@ T07（`CheckpointRefPort` 协议）。
 
 - 集成测试：登记引用后可按 `run_id` 列出、按 `(thread_id, checkpoint_id)` 查到；
 - 集成测试：`thread_id` 与 `agent_session.thread_id` **不一致**时**拒绝登记**；
+- 集成测试：**租户归属由 `task_id` 反查** —— 登记后断言落库行的 `tenant_id`
+  **等于该 Task 的租户**，且 Coordinator 的入参里**没有** `tenant_id`；
 - 单元测试：Coordinator 源码**零** Checkpointer 相关 import；
 - 单元测试：DTO ↔ Record 转换字段无遗漏（逐字段断言）。
 
@@ -701,6 +729,7 @@ T07（`CheckpointRefPort` 协议）。
 - [ ] `CheckpointCoordinator` 实现 `CheckpointRefPort`。
 - [ ] 引用登记与查询可用。
 - [ ] `thread_id` 不一致时拒绝登记。
+- [ ] `tenant_id` / `session_id` 由 `task_id` 反查得出，**不接受调用方传入**。
 - [ ] 零 Checkpointer 依赖、零 Graph State 字段。
 
 ---

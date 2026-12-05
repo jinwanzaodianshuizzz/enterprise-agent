@@ -22,6 +22,19 @@ Runtime 的内部形状钉死在 Harness 侧。
 
 **不暴露 ORM 类型**：ID 一律用字符串表示 —— 跨层不泄漏 ORM 类型。
 
+**``event_type`` 为什么仍是 ``str``** —— 取值域由**别处**保证，**不在 ports 里
+复制一份枚举**：
+
+- 数据库层 ``runtime.agent_event_event_type_check`` 约束了 17 个合法取值；
+- ORM 层 ``runtime/event/models.py::AgentEventType`` 与该约束一一对应；
+- ports 若再定义一份 17 值枚举，就有了**第二个真相源** —— 两份清单必然漂移
+  （ADR-0031 D2 的「副本即删除」原则）。
+
+**代价与处置** —— 调用方拿到 ``str`` 时没有编译期校验；非法取值会在**落库时**
+被 CHECK 约束拒绝。Event Manager（切片 C）落地时，``publish`` 的实现方须以
+``AgentEventType`` 校验入参，把错误挡在写库之前 —— 那是**切片 C** 的验收项，
+不是本切片（只定义协议）的职责。
+
 **边界纪律**（边界文档 §3.3）：本模块**零** ``harness`` import、
 **不得** import Runtime 实现模块、**不依赖** ``shared/``。
 """
@@ -46,7 +59,8 @@ class EventInfo:
     :param task_id: 任务标识。
     :param run_id: 执行尝试标识（可为空 —— 事件可只挂在 Task 上）。
     :param seq: Task 内的事件序号 —— **由实现方分配**。
-    :param event_type: 事件类型。
+    :param event_type: 事件类型 —— 取值域由 ``agent_event_event_type_check``
+        约束（见模块 docstring「``event_type`` 为什么仍是 ``str``」）。
     :param created_at: 创建时间。
     """
 

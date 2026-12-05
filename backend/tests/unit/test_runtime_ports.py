@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import importlib
 import inspect
 from collections.abc import Sequence
 from datetime import datetime
@@ -33,6 +34,8 @@ from enterprise_agent.runtime.ports import (
     EventInfo,
     EventPort,
 )
+
+from .._support.imports import 收集导入
 
 pytestmark = pytest.mark.unit
 
@@ -70,15 +73,11 @@ def _导入的模块(路径: Path) -> list[tuple[str, int]]:
 
     相对导入的层级：``0`` 表示绝对导入，``1`` 表示 ``from . import x``
     （仍在 ``ports`` 包内），``2`` 及以上表示**跳出** ``ports`` 包。
+
+    **共用原语** —— AST 扫描收敛在 ``tests/_support/imports.py``，
+    本文件不再自带一份（第三份复制会让三处判定逐渐分叉）。
     """
-    树 = ast.parse(路径.read_text(encoding="utf-8"))
-    结果: list[tuple[str, int]] = []
-    for 节点 in ast.walk(树):
-        if isinstance(节点, ast.Import):
-            结果.extend((别名.name, 0) for 别名 in 节点.names)
-        elif isinstance(节点, ast.ImportFrom):
-            结果.append((节点.module or "", 节点.level))
-    return 结果
+    return [(记录.模块名, 记录.相对层级) for 记录 in 收集导入(路径.read_text(encoding="utf-8"))]
 
 
 # --------------------------------------------------------------------------------------
@@ -177,6 +176,37 @@ def test_EventPort_publish不暴露seq参数() -> None:
     参数 = inspect.signature(EventPort.publish).parameters
 
     assert "seq" not in 参数
+
+
+@pytest.mark.parametrize(
+    ("协议", "方法名"),
+    [
+        (CheckpointRefPort, "register_reference"),
+        (CheckpointRefPort, "list_by_run"),
+        (CheckpointRefPort, "find_by_checkpoint"),
+        (EventPort, "publish"),
+    ],
+)
+def test_端口签名不承载租户身份与执行权令牌(协议: Any, 方法名: str) -> None:
+    """Protocol 签名**不得**出现 ``tenant_id`` / ``session_id`` / ``fencing_token``。
+
+    **理由**（规格 §11.3.1）：
+
+    - ``tenant_id`` / ``session_id`` 在 DDL 里是 NOT NULL，但它们
+      **由 Runtime 实现方从 ``task_id`` 反查** —— 若成为签名参数，
+      租户身份就变成调用方可填的字段，填错即跨租户写入
+      （CLAUDE.md §4 红线 6：可信身份由服务端注入，LLM 不可修改）；
+    - ``fencing_token`` 的「必要时校验」由**实现方**判定最准
+      （CLAUDE.md §5.9）—— 塞进签名会强迫所有调用方都传，
+      而启动阶段的事件本就没有执行权令牌。
+
+    **这是反向断言** —— 防止后续切片「顺手」把这些参数加回来。
+    """
+    参数 = inspect.signature(getattr(协议, 方法名)).parameters
+
+    违规 = [名 for 名 in ("tenant_id", "session_id", "fencing_token") if 名 in 参数]
+
+    assert 违规 == [], f"{协议.__name__}.{方法名} 不得承载 {违规}"
 
 
 def test_EventPort_publish的run_id可省略() -> None:
@@ -349,11 +379,33 @@ def test_ports目录零Runtime实现模块import() -> None:
     assert 违规 == [], f"runtime/ports/ 存在 Runtime 实现模块 import：{违规}"
 
 
-def test_Ports不在shared目录() -> None:
-    """Ports 通道**不得**放进 ``shared/``（``CLAUDE.md`` §5.9）。
+def test_shared目录不含Protocol() -> None:
+    """``shared/`` **不得**定义 Protocol / ABC（``CLAUDE.md`` §5.9）。
 
-    ``shared/`` 只放真正跨层通用的基础类型，不作为所有 Protocol 的
-    默认存放位置 —— 协议与 DTO 留在 ``runtime/ports/`` 内。
+    ``shared/`` 只放真正跨层通用的基础类型，**不作为所有 Protocol 的
+    默认存放位置** —— 协议与 DTO 留在 ``runtime/ports/`` 内。
+
+    **实际扫描而非断言路径名** —— 断言「``shared/`` 的某次父目录名叫
+    ``ports``」只证明了构造方式，没有守护价值：即便有人把某个 Protocol
+    挪进 ``shared/``，该断言也照样成立。这里改为**扫描 ``shared/`` 下
+    全部模块，找出任何按类定义的 Protocol / ABC 基类**。
     """
-    assert _ports目录().name == "ports"
-    assert _ports目录().parent.name == "runtime"
+    共享包 = importlib.import_module("enterprise_agent.shared")
+    assert 共享包.__file__ is not None, "enterprise_agent.shared 必须是真实包"
+    共享目录 = Path(共享包.__file__).parent
+    违规: list[str] = []
+
+    for 路径 in sorted(共享目录.rglob("*.py")):
+        树 = ast.parse(路径.read_text(encoding="utf-8"))
+        for 节点 in ast.walk(树):
+            if not isinstance(节点, ast.ClassDef):
+                continue
+            基类 = [基.id if isinstance(基, ast.Name) else "" for 基 in 节点.bases]
+            基类 += [
+                基.attr if isinstance(基, ast.Attribute) else ""
+                for 基 in 节点.bases
+            ]
+            if any(名 in {"Protocol", "ABC", "ABCMeta"} for 名 in 基类):
+                违规.append(f"{路径.name}::{节点.name}")
+
+    assert 违规 == [], f"shared/ 不得定义 Protocol / ABC：{违规}"

@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import ast
 import uuid
 from pathlib import Path
 
@@ -22,6 +21,8 @@ from enterprise_agent.runtime.errors import (
 )
 from enterprise_agent.shared.enums import ErrorCategory
 from enterprise_agent.shared.exceptions import EnterpriseAgentError
+
+from .._support.imports import 收集导入
 
 pytestmark = pytest.mark.unit
 
@@ -70,24 +71,24 @@ def test_非法状态迁移异常接受附加诊断信息() -> None:
 
 def test_会话被锁异常的契约() -> None:
     """``code`` / ``category`` 与规格 §9.5 一致，诊断字段进 ``details``。"""
-    会话标识 = uuid.uuid4()
+    会话标识 = str(uuid.uuid4())
     异常 = SessionLockedError(session_id=会话标识, holder="worker-1")
 
     assert isinstance(异常, EnterpriseAgentError)
     assert 异常.code == "SESSION_LOCKED"
     assert 异常.category is ErrorCategory.VALIDATION_ERROR
     assert 异常.details == {
-        "session_id": str(会话标识),
+        "session_id": 会话标识,
         "holder": "worker-1",
     }
 
 
 def test_会话被锁异常的持有者可空() -> None:
     """``holder`` 可空 —— 锁存在但持有者标识不可知时仍能构造。"""
-    会话标识 = uuid.uuid4()
+    会话标识 = str(uuid.uuid4())
     异常 = SessionLockedError(session_id=会话标识)
 
-    assert 异常.details["session_id"] == str(会话标识)
+    assert 异常.details["session_id"] == 会话标识
     assert 异常.details["holder"] is None
 
 
@@ -124,7 +125,7 @@ def test_异常消息不含不安全信息() -> None:
             to_status="SUCCEEDED",
             entity_type="task",
         ),
-        SessionLockedError(session_id=uuid.uuid4(), holder="worker-1"),
+        SessionLockedError(session_id=str(uuid.uuid4()), holder="worker-1"),
     )
 
     for 异常 in 异常们:
@@ -135,18 +136,11 @@ def test_异常消息不含不安全信息() -> None:
 def test_运行时异常模块零_harness_import() -> None:
     """``runtime/errors.py`` 不得反向依赖上层 Harness。"""
     源码 = 错误模块路径.read_text(encoding="utf-8")
-    树 = ast.parse(源码)
 
     违规: list[str] = []
-    for 节点 in ast.walk(树):
-        if isinstance(节点, ast.Import):
-            模块名们 = [别名.name for 别名 in 节点.names]
-        elif isinstance(节点, ast.ImportFrom):
-            模块名们 = [节点.module or ""]
-        else:
-            continue
-        for 模块名 in 模块名们:
-            if 模块名.startswith("enterprise_agent.harness") or 模块名.startswith("harness"):
-                违规.append(模块名)
+    for 记录 in 收集导入(源码):
+        模块名 = 记录.模块名
+        if 模块名.startswith("enterprise_agent.harness") or 模块名.startswith("harness"):
+            违规.append(模块名)
 
     assert 违规 == [], f"runtime/errors.py 出现 harness import：{违规}"

@@ -598,6 +598,41 @@ EventPort
 
 **`EventPort.publish` 不暴露 `seq` 参数** —— `seq` 分配权必须收在实现方一处。现有 `EventRepository.next_seq` 是**读-改-写**（F5），并发下靠 `(task_id, seq)` 唯一约束兜底失败；若 `seq` 由调用方传入，两个调用方各自算 seq 会直接撞唯一约束。**`seq` 是实现方的内部职责**，随 Event Manager（切片 C）一并处理该风险。
 
+### 11.3.1 租户归属与 `fencing_token` 的落点（**Ports 不传，Runtime 实现方解析**）
+
+`runtime.agent_event` 的 `tenant_id` / `session_id` 与 `runtime.execution_checkpoint_ref` 的
+`tenant_id` 在 DDL 里均为 **NOT NULL**（`scripts/sql/V0001__initial_schema.sql`），
+而上面的方法集**不含**这两个字段。这不是漏写，是**有意的落位**：
+
+| 字段 | Ports 签名 | 由谁解析 | 怎么解析 |
+|---|---|---|---|
+| `tenant_id` | **不传** | Runtime 实现方 | 由 `task_id` 查 `runtime.agent_task` 取其 `tenant_id`（`agent_task` 已有 `tenant_id` 与 `session_id`） |
+| `session_id` | **不传** | Runtime 实现方 | 同上 —— `agent_task.session_id` |
+| `fencing_token` | **不传** | Runtime 实现方 | 由调用方携带的 `RuntimeExecutionContext` 提供；校验发生在实现方 |
+
+**为什么不让 Ports 传 `tenant_id`** —— CLAUDE.md §4 红线 6：可信身份（`tenant_id` / `user_id`）
+**一律由服务端注入**，LLM 与前端**不可修改**。若 `tenant_id` 走 Ports 参数，
+等于把租户身份变成**调用方可以选择填的字段** —— Harness 填错即跨租户写入。
+**由 Runtime 实现方从 `task_id` 反查**，租户归属就被钉死在**数据本身**上，
+调用方无从干预 —— 这比「校验一个传进来的租户参数」更强。
+
+**为什么不让 Ports 传 `fencing_token`** —— CLAUDE.md §5.9 要求
+「Runtime 提供的事件发布、Checkpoint 等受控接口**在必要时校验 `fencing_token`**」。
+「必要时」由**实现方**判定最准：Checkpoint Coordinator 与 Event Manager 手里
+有 `RuntimeExecutionContext`（`CLAUDE.md` §5.9 已定其字段集含 `fencing_token`），
+由它们在写入前校验「本执行权的 token 是否仍有效」。
+把它塞进 Ports 签名会强迫**所有**调用方都传 —— 而 Harness 的部分调用场景
+（如启动阶段的事件）本就没有执行权令牌。
+
+**对本切片的具体约束**：
+
+- `CheckpointCoordinator.register_reference` 必须由 `task_id` 解析出
+  `tenant_id` 与 `session_id` 后再落库；**不得**接受调用方传入的租户标识。
+- `CheckpointCoordinator` **不校验** `fencing_token` —— 切片 A 没有 Worker
+  与 Lease，`fencing_token` 无生产者（§12.3）；校验随切片 B 的执行权接入一并落地。
+- `EventPort` 的实现体（切片 C）按同一口径解析 `tenant_id` / `session_id`，
+  并在写入前校验 `fencing_token`。
+
 ### 11.4 类型边界：Ports 不暴露 Runtime 内部数据结构
 
 边界文档 §3.4 的硬规则：**Ports 只暴露 Harness 真正需要的能力，不暴露 Runtime 内部数据结构**。

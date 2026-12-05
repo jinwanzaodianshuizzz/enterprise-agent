@@ -25,7 +25,6 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any, Literal
 
 from enterprise_agent.shared.enums import ErrorCategory
@@ -38,7 +37,10 @@ __all__ = ["InvalidStateTransitionError", "SessionLockedError"]
 #: Task 与 Run 各有独立的状态枚举（``runtime/task/models.py`` 与
 #: ``runtime/run/models.py``），迁移表互不通用 —— 诊断时必须能区分
 #: 是哪一个实体的迁移被拒。
-EntityType = Literal["task", "run"]
+#:
+#: **模块私有**：规格 §9.5 只规定 ``entity_type`` 的**取值**（``"task"`` / ``"run"``），
+#: 未定义这个别名类型 —— 它是本模块的内部表达方式，不进公开 API 表面。
+_EntityType = Literal["task", "run"]
 
 
 class InvalidStateTransitionError(EnterpriseAgentError):
@@ -59,7 +61,7 @@ class InvalidStateTransitionError(EnterpriseAgentError):
         *,
         from_status: str,
         to_status: str,
-        entity_type: EntityType,
+        entity_type: _EntityType,
         message: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
@@ -105,7 +107,7 @@ class SessionLockedError(EnterpriseAgentError):
     def __init__(
         self,
         *,
-        session_id: uuid.UUID | str,
+        session_id: str,
         holder: str | None = None,
         message: str | None = None,
         details: dict[str, Any] | None = None,
@@ -120,7 +122,7 @@ class SessionLockedError(EnterpriseAgentError):
         merged_details: dict[str, Any] = dict(details or {})
         merged_details.update(
             {
-                "session_id": str(session_id),
+                "session_id": session_id,
                 "holder": holder,
             }
         )
