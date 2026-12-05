@@ -20,7 +20,7 @@
 | `EA-2A0-T01` | 多 `AsyncSession` 并发测试夹具 | 无（可立即开始） | 测试 | ✅ 已实施 |
 | `EA-2A0-T02` | Runtime 领域异常（`runtime/errors.py`） | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2A0-T03` | Task / Run 状态机（迁移表 + 状态转换服务） | T02 | Runtime | ✅ 已实施 |
-| `EA-2A0-T04` | `runtime.session_lock` ORM 映射与 Repository | T01 | Runtime | ⬜ 待实施 |
+| `EA-2A0-T04` | `runtime.session_lock` ORM 映射与 Repository | T01 | Runtime | ✅ 已实施 |
 | `EA-2A0-T05` | `RuntimeExecutionContext` 落地 `shared/` | 无（可立即开始） | 跨层基础类型 | ✅ 已实施 |
 | `EA-2A0-T06` | Session / Task / Run 三个 Manager | T03、T04、T05 | Runtime | ⬜ 待实施 |
 | `EA-2A0-T07` | Runtime Ports 协议与 DTO | 无（可立即开始） | Runtime | ✅ 已实施 |
@@ -401,6 +401,11 @@ T01（并发夹具，供本票的并发断言使用）。
 - 集成测试：未过期锁抢不到；
 - 集成测试：释放后可再次获取；**重复释放幂等不报错**；
 - 集成测试：**旧持有者不能释放已被抢占的锁**；
+- 集成测试（**跨租户**）：抢占路径的条件 UPDATE **必须**带 ``tenant_id`` 条件 ——
+  锁已过期时，漏掉该条件会让**乙租户抢走甲租户的锁**（跨租户越权）。
+  **注意**：该用例必须让被抢的锁**已过期** —— 未过期时抢占条件
+  ``expires_at < now()`` 本就不成立，去掉 ``tenant_id`` 条件也照样失败，
+  用例就测不出东西；
 - **并发用例必须显式设计提交时序**（见 §六「并发时序纪律」）：
 
   > **裁决修正（2026-12-05）**：PostgreSQL 的**唯一索引冲突是「阻塞等待」

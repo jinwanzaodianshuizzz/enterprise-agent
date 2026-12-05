@@ -1,8 +1,9 @@
-"""首批 10(+3) 张表的 ORM 模型测试（Phase 0.5C-01 · EA-05C01-T02 · Issue #18）。
+"""首批 10(+3) 张表 + 切片 A 增补表的 ORM 模型测试
+（Phase 0.5C-01 · EA-05C01-T02 · Issue #18；Phase 2.0A · EA-2A0-T04）。
 
-覆盖范围（**只测本 Ticket 的 seam**：映射是否与 DDL 一致，不测 Repository）：
+覆盖范围（**只测映射是否与 DDL 一致**，不测 Repository）：
 
-* **映射表集合** —— 恰好等于首批清单，且 DDL 里其余表**一张都没被映射**。
+* **映射表集合** —— 恰好等于已映射清单，且 DDL 里其余表**一张都没被映射**。
 * **逐表逐列** —— 列名集合 / 类型 / 可空 / 服务端默认值 与 DDL 一致。
 * **约束** —— 主键 / 外键（含 ``ON DELETE RESTRICT``）/ 唯一（含复合）/
   CHECK 取值域，**约束名逐字**与 DDL 一致。
@@ -42,7 +43,7 @@ from enterprise_agent.runtime.checkpoint.models import ExecutionCheckpointRef
 from enterprise_agent.runtime.event.models import AgentEvent
 from enterprise_agent.runtime.outbox.models import OutboxEvent
 from enterprise_agent.runtime.run.models import AgentRun
-from enterprise_agent.runtime.session.models import AgentSession
+from enterprise_agent.runtime.session.models import AgentSession, SessionLock
 from enterprise_agent.runtime.task.models import AgentTask
 from enterprise_agent.runtime.worker.models import Worker, WorkerLease
 from enterprise_agent.shared.enums import ErrorCategory
@@ -57,13 +58,17 @@ from .._support.ddl import (
 pytestmark = pytest.mark.unit
 
 
-#: 首批映射表清单（Spec D5 + 裁决：因 ``agent_task`` / ``agent_run`` 的 FK
+#: 已映射表清单（首批 13 张 + 切片 A 增补的 ``runtime.session_lock`` = **14 张**）。
+#:
+#: 首批 13 张的来源：Spec D5 + 裁决 —— 因 ``agent_task`` / ``agent_run`` 的 FK
 #: 指向 ``app.config_snapshot`` / ``app.config_revision``，追加 3 张 app 表，
-#: 否则元数据解析必然失败 —— 实测 ``NoReferencedTableError``）。
+#: 否则元数据解析必然失败 —— 实测 ``NoReferencedTableError``。
+#: 第 14 张 ``runtime.session_lock`` 由 Phase 2.0A · EA-2A0-T04 增补。
 首批映射表 = (
     "iam.tenant",
     "iam.user",
     "runtime.agent_session",
+    "runtime.session_lock",
     "runtime.agent_task",
     "runtime.agent_run",
     "runtime.agent_event",
@@ -101,6 +106,7 @@ _模型与表名: dict[str, Any] = {
     "iam.tenant": Tenant,
     "iam.user": User,
     "runtime.agent_session": AgentSession,
+    "runtime.session_lock": SessionLock,
     "runtime.agent_task": AgentTask,
     "runtime.agent_run": AgentRun,
     "runtime.agent_event": AgentEvent,
@@ -178,8 +184,8 @@ def _列名集合(表: Any) -> set[str]:
 # --------------------------------------------------------------------------------------
 
 
-def test_映射表集合恰好等于首批清单() -> None:
-    """映射的表集合**恰好**等于首批清单 —— 不多不少。
+def test_映射表集合恰好等于已映射清单() -> None:
+    """映射的表集合**恰好**等于已映射清单 —— 不多不少。
 
     失败信息列出「多出来的」与「缺失的」，避免只看到一个笼统的不等。
     """
@@ -193,8 +199,8 @@ def test_ddl中其余表一张都没被映射(ddl表: dict[str, DdlTable]) -> No
     """DDL 里**其余所有表**都未被映射（``app.*`` / ``approval.*`` /
     ``knowledge.*`` / 其余 ``runtime.*`` 表）。
 
-    期望值由「DDL 表集合 − 首批清单」得出 —— DDL 有 41 张表，
-    首批只映射 13 张，其余 28 张一张都不能多。
+    期望值由「DDL 表集合 − 已映射清单」得出 —— DDL 有 41 张表，
+    已映射 14 张，其余 27 张一张都不能多。
     """
     实际 = set(metadata.tables.keys())
     其余 = set(ddl表.keys()) - set(首批映射表)
@@ -207,7 +213,7 @@ def test_ddl中其余表一张都没被映射(ddl表: dict[str, DdlTable]) -> No
 def test_模型模块清单与映射表数量一致() -> None:
     """显式导入清单覆盖全部模型模块 —— 漏导入即映射表集合不足。
 
-    配合 :func:`test_映射表集合恰好等于首批清单` 形成双向约束：
+    配合 :func:`test_映射表集合恰好等于已映射清单` 形成双向约束：
     清单少一个模块 → 表集合少一张表 → 失败。
     """
     assert len(模型模块) == 9

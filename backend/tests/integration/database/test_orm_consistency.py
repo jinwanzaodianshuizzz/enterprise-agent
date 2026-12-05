@@ -46,6 +46,7 @@ EXPECTED_TABLES = frozenset(
         "iam.tenant",
         "iam.user",
         "runtime.agent_session",
+        "runtime.session_lock",
         "runtime.agent_task",
         "runtime.agent_run",
         "runtime.agent_event",
