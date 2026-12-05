@@ -41,10 +41,10 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-__all__ = ["db_engine", "db_session", "standalone_session_factory"]
+__all__ = ["db_engine", "db_session", "engine_url", "standalone_session_factory"]
 
 
-def _engine_url(database_url: str) -> URL:
+def engine_url(database_url: str) -> URL:
     """把 libpq 连接串（conninfo）转成 psycopg 3 异步方言的 SQLAlchemy URL。
 
     测试夹具拿到的是 ``psycopg.conninfo.make_conninfo`` 产出的 **conninfo**
@@ -91,7 +91,7 @@ async def db_engine(database_url: str) -> AsyncIterator[AsyncEngine]:
 
     :param database_url: 会话级共享测试库的连接串。
     """
-    engine = create_async_engine(_engine_url(database_url), poolclass=NullPool)
+    engine = create_async_engine(engine_url(database_url), poolclass=NullPool)
     try:
         yield engine
     finally:
@@ -138,7 +138,7 @@ async def standalone_session_factory(
     :param initialized_database: 用例级已初始化的临时库。
     """
     engine = create_async_engine(
-        _engine_url(initialized_database["url"]), poolclass=NullPool
+        engine_url(initialized_database["url"]), poolclass=NullPool
     )
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)

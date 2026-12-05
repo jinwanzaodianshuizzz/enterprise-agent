@@ -17,9 +17,9 @@
 
 | 内部编号 | 标题 | 阻塞于（Blocked by） | 落地层次 | 实现状态 |
 |---|---|---|---|---|
-| `EA-2A0-T01` | 多 `AsyncSession` 并发测试夹具 | 无（可立即开始） | 测试 | ⬜ 待实施 |
+| `EA-2A0-T01` | 多 `AsyncSession` 并发测试夹具 | 无（可立即开始） | 测试 | ✅ 已实施 |
 | `EA-2A0-T02` | Runtime 领域异常（`runtime/errors.py`） | 无（可立即开始） | Runtime | ✅ 已实施 |
-| `EA-2A0-T03` | Task / Run 状态机（迁移表 + 状态转换服务） | T02 | Runtime | ⬜ 待实施 |
+| `EA-2A0-T03` | Task / Run 状态机（迁移表 + 状态转换服务） | T02 | Runtime | ✅ 已实施 |
 | `EA-2A0-T04` | `runtime.session_lock` ORM 映射与 Repository | T01 | Runtime | ⬜ 待实施 |
 | `EA-2A0-T05` | `RuntimeExecutionContext` 落地 `shared/` | 无（可立即开始） | 跨层基础类型 | ✅ 已实施 |
 | `EA-2A0-T06` | Session / Task / Run 三个 Manager | T03、T04、T05 | Runtime | ⬜ 待实施 |
@@ -166,6 +166,15 @@
 
 - 提供一个 `concurrent_sessions` 夹具，产出**两个及以上互相独立的 `AsyncSession`**，
   每个 session 从引擎各自取连接，**不共享外层事务**；
+- **跨包引用的完整依赖链**（T01 实施期发现，记录以免后续切片踩坑）：
+  `concurrent_sessions` → `concurrent_engine` → `initialized_database` →
+  `create_database` / `admin_connection` / `admin_target_guard` / `psql_binary`，
+  而后四个定义在 `tests/integration/database/conftest.py` ——
+  **只有本包内的用例能直接拿到**。
+  **本切片（T04 / T06）的并发测试落在本包内**（既有 runtime 仓储集成测试
+  同在此处），**不需要**跨包重新导出。
+  但**后续切片若把 runtime 集成测试另立包**，其 conftest 必须把这些**一并重新导出**
+  —— 漏掉 `admin_target_guard` 会让安全护栏在跨包场景**静默失效**；
 - 夹具**不自动回滚**：并发用例要验证「提交后另一方看得见」，
   需要显式 `commit`；清理依赖用例级独立临时库（`initialized_database` 路径），
   **不得**用 `KEYS` 式的全库清理；
