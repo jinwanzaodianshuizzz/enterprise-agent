@@ -22,10 +22,11 @@
 | `EA-2B0-T04` | `V0003` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ✅ 已实施 |
 | `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ✅ 已实施 |
 | `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ✅ 已实施 |
-| `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06 | 组合层 / Runtime | ⬜ 未开始 |
+| `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06、T11 | 组合层 / Runtime | ⬜ 未开始 |
 | `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
 | `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ⬜ 未开始 |
-| `EA-2B0-T10` | 文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格） | T01 ~ T09 全部 | 文档 | ⬜ 未开始 |
+| `EA-2B0-T10` | 文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格） | T01 ~ T09、T11 全部 | 文档 | ⬜ 未开始 |
+| `EA-2B0-T11` | **生产者侧**：`create_task` 发出 Outbox 事件 | T01、T04 | Runtime | ⬜ 未开始 |
 
 > **不单独占票的两项**（规格已明确，避免票据冗余）：
 > - `runtime/messaging/contracts.py` 的**消息契约**随 **T01** 落地 —— 它是投递器与消费端
@@ -47,7 +48,10 @@
         T06（Lease Manager）                     │
                      └──────────┬─────────────────┘
                                 ▼
-                     T07（Agent Worker）
+                T11（生产者侧：create_task 发事件）
+                                │
+                                ▼
+                     T07（Agent Worker + 内嵌投递器）
                                 │
                      T08（配置与装配）
                                 │
@@ -60,9 +64,10 @@
 |---|---|---|
 | 1 | T01、T02、T04、T06 | 四票**互不依赖**，可并行 |
 | 2 | T03、T05 | T03 定接口形状，T05 依赖它 |
-| 3 | T07 | 消费循环，依赖 T03 / T05 / T06 |
-| 4 | T08、T09 | 配置装配与测试栈 |
-| 5 | T10 | 文档回填 |
+| 3 | **T11** | 生产者侧（**2026-12-06 第 2 轮后新增**，见下方裁决） |
+| 4 | T07 | 消费循环 + 内嵌投递器，依赖 T03 / T05 / T06 / **T11** |
+| 5 | T08、T09 | 配置装配与测试栈 |
+| 6 | T10 | 文档回填 |
 
 ---
 
@@ -186,6 +191,31 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 * **投递器的进程归属** —— 谁跑 ``OutboxPublisher.run()``（API 进程内嵌 vs
   独立投递进程）待 **T08** 装配时裁决。
 * **投递失败的退避重试** 与 ``FAILED`` 事件重投 —— 切片 D（需要「下次重试时间」列）。
+
+---
+
+### 一·五·三 · 第 2 轮后的裁决（2026-12-06 · **只裁决，不开发**）
+
+第 2 轮实施 + 双轴审查后暴露的**切片级缺口**已裁决。三条裁决（本轮**不写代码**，
+只留痕；实施见 `EA-2B0-T11` 与 `EA-2B0-T07` / `EA-2B0-T08`）：
+
+| # | 裁决 | 内容 | 理由 |
+|---|---|---|---|
+| **J1** | 生产者侧**新开一票 `T11`** | ``create_task`` 发出 Outbox 事件归 `EA-2B0-T11`，列为**第 3 轮** | 规格 §6 / §18 要求「Task 落库**并发出 Outbox 事件**」，但**十张票无一张覆盖生产者侧**；生产者与消费者**分票**，各自可独立验收。且 `create_task` **当前无任何生产调用方**，改动面小 |
+| **J2** | 投递器跑在 **Agent Worker 进程**内嵌 | ``OutboxPublisher.run()`` 由 Agent Worker 进程持有（**不是** API 进程，**不是**独立投递进程） | Worker **必须**有 MQ（T08 的启动期护栏：无 `EA_RABBITMQ_URL`` 则 Worker 拒绝启动）→ 「Worker 起来了就在投递」是**结构性保证**。放到 API 进程则 MQ 对 API 是**可选依赖**（`RabbitMQResource` 未配 URL 时不建连、不报错），忘配 MQ 会让事件**静默堆积**在表里 |
+| **J3** | 幂等命中**不发**事件 + 事件 ID **预分配** | 幂等重放直接返回既有 Task、**不发**第二条事件；事件 ID 用 `new_uuid7()` **预分配**；事件另设 `idempotency_key`（租户内唯一）由 V0003 的部分唯一索引**兜底** | 契约的 `event_id`` 必须**等于** `outbox_event.id`，而 Task 的 ID **入库后才知道** → 必须预分配。「幂等命中不发」比「每次都发、撞唯一索引兜底」**少一条错误路径**（后者要捕 `IntegrityError` + 回滚 SAVEPOINT） |
+
+**顺带定下的三处实现口径**（不另开票，属 T11 / T07 / T08 的实施要求）：
+
+1. **`message_contract` 参数位改型** —— 由 `dict[str, Any] | None` 改为
+   `TaskDispatchMessage | None`（该参数**当前无任何调用方**，改型零风险）；
+   传 `None` 时由 `create_task` 按规格 §7 **自动构造**（`attempt=1`），
+   调用方可显式传入以**覆盖**（如重试时 `attempt=2`）；
+2. **投递器是 Worker 进程的一个组件**，与消费循环**并行**（独立协程 +
+   独立 Channel 作用域）—— 两者共用同一个 MQ 端口实现，但 **Channel 不共享**
+   （`infrastructure/rabbitmq/` 的契约硬要求）；
+3. **`RabbitMQResource` 进入 Worker 角色的资源集合**（T08 的装配要求）——
+   投递器与消费循环都要 MQ。**Worker 角色仍不含 Redis**（现状不变）。
 
 ---
 
@@ -498,7 +528,7 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 - 新增测试：`backend/tests/integration/rabbitmq/test_agent_worker.py`、
   `backend/tests/unit/test_agent_worker_contract.py`
 
-**4. 前置依赖** —— T03、T05、T06。
+**4. 前置依赖** —— T03、T05、T06、**T11**（生产者侧：没有事件就无从消费）。
 
 **5. 具体实施要求**
 
@@ -515,7 +545,10 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
   Checkpoint 登记），**Ports 签名不变宽**（ADR-0033 D4）；
 - **不接 Checkpointer**、**不写** `execution_checkpoint_ref`（切片 C）；
 - **优雅停机**：SIGTERM → 停止取新消息 → 跑完在途 → 释放租约 → 关连接；
-- **不引入 Scheduler / Maintenance Worker**（切片 D）。
+- **不引入 Scheduler / Maintenance Worker**（切片 D）；
+- **内嵌投递器**（裁决 J2）—— Worker 进程同时持有 `OutboxPublisher`，
+  与消费循环**并行**运行（独立协程 + 独立 Channel 作用域；
+  **Channel 不共享**）。投递器与消费者共用同一个 MQ 端口实现。
 
 **6. 测试要求**
 
@@ -528,7 +561,8 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 - [ ] 重复投递只创建一条 Run 且只执行一次；
 - [ ] 执行期间**不持有**数据库事务；
 - [ ] 失权后**不写**状态；
-- [ ] `apps/` 零 `aio_pika` import。
+- [ ] `apps/` 零 `aio_pika` import；
+- [ ] 投递器与消费循环**并行**运行，互不阻塞（各自的 Channel 作用域）。
 
 ---
 
@@ -551,6 +585,8 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 - 修改：`backend/src/enterprise_agent/infrastructure/config/settings.py`（**13 项**）
 - 修改：`backend/.env.example`
 - 修改：`backend/apps/assembly.py`（`assemble_worker_components`）
+- 修改：`backend/src/enterprise_agent/infrastructure/resource_sets.py`
+  （**Worker 角色的资源集合新增 `RabbitMQResource`** —— 裁决 J2）
 - 修改：`backend/tests/unit/test_future_resource_contracts.py`（配置项数量断言 44 → 57）
 - 新增测试：`backend/tests/unit/test_worker_settings.py`
 
@@ -563,7 +599,9 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 - **`EA_WORKER_HEARTBEAT_INTERVAL_SECONDS` ≥ `EA_WORKER_LEASE_TTL_SECONDS / 2`
   → 启动即失败**（否则租约会在两次心跳之间过期）；
 - 口令用 `SecretStr`，`redacted()` 视图脱敏；
-- `EA_WORKER_INSTANCE_ID` 不配置 → 用 `hostname + pid` 派生。
+- `EA_WORKER_INSTANCE_ID` 不配置 → 用 `hostname + pid` 派生；
+- **`RabbitMQResource` 进入 Worker 角色的资源集合**（裁决 J2）——
+  投递器与消费循环都要 MQ；资源释放顺序仍是「先 Channel 后连接」。
 
 **6. 测试要求**
 
@@ -576,7 +614,7 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 
 - [ ] 13 项配置项落地且有默认值（除 `EA_RABBITMQ_URL`）；
 - [ ] 两条启动期护栏生效；
-- [ ] Worker 资源集合**仍不含 Redis**。
+- [ ] Worker 资源集合**仍不含 Redis**，但**含 RabbitMQ**（裁决 J2）。
 
 ---
 
@@ -664,5 +702,67 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
 - [ ] 四份文档表述一致；
 - [ ] `CLAUDE.md` §7.2 的配置项与依赖清单与代码一致；
 - [ ] 文档一致性守护全绿。
+
+---
+
+### EA-2B0-T11：生产者侧 —— `create_task` 发出 Outbox 事件
+
+> **本票由 2026-12-06 的裁决 J1 新增**（第 2 轮实施后暴露的切片级缺口）。
+> 与 T05（投递器）合起来才是完整的 Outbox Pattern：**T11 写入，T05 送出**。
+
+**1. 实施目标**
+
+闭合 Outbox Pattern 的**前半段** —— 让「Task 被创建」这件事**同事务**落进
+`outbox_event`，使投递器有事件可投。
+
+**2. 当前代码现状**
+
+- `runtime/task/manager.py` 的 `create_task` 收 `message_contract: dict[str, Any] | None`
+  参数，但**显式忽略**（`del message_contract`）—— 切片 A 留的「预留位」至今空着；
+- 该参数**当前无任何生产调用方**（只有测试）→ 改型**零风险**；
+- `OutboxRepository.append` **不接受**事件 ID —— `outbox_event.id` 由 ORM 的
+  `default=new_uuid7` 在 flush 时生成（**入库后**才有值）；
+- `TaskManager` 只注入 `TaskRepository`，**不持有** Outbox 仓储。
+
+**3. 修改文件或模块范围**
+
+- 修改：`backend/src/enterprise_agent/runtime/outbox/repository.py`
+  （`append` 增**可选** `event_id` 参数 —— 显式赋值，而非依赖 ORM 默认）
+- 修改：`backend/src/enterprise_agent/runtime/task/manager.py`
+  （填充 `message_contract` + 同事务登记事件 + 注入 Outbox 仓储）
+- 新增测试：`backend/tests/unit/test_task_outbox_producer.py`
+- 修改测试：`backend/tests/integration/database/test_runtime_managers.py`
+  （同事务断言）
+
+**4. 前置依赖** —— T01（契约模型）、T04（V0003：`idempotency_key` 列 + 条件唯一索引）。
+
+**5. 具体实施要求**
+
+| 项 | 要求 |
+|---|---|
+| **参数改型** | `message_contract: dict[str, Any] \| None` → `TaskDispatchMessage \| None`；`None` 时由 `create_task` **自动构造**（`event_id` 预分配、`tenant_id` / `session_id` 取入参、`task_id` 取入库后的 Task、`attempt=1`） |
+| **事件 ID** | **预分配** —— `new_uuid7()` 生成后**同时**用于契约的 `event_id` 与 `outbox_event.id`（裁决 J3） |
+| **载荷** | `message.model_dump_json()` —— 契约的**序列化文本**（不是裸 dict） |
+| **幂等键** | `idempotency_key = str(task.id)` —— 租户内唯一，由 V0003 的**部分唯一索引**兜底 |
+| **同事务** | 事件登记与 Task 落库**共用调用方的 `transaction()`** —— `create_task` **不开事务、不提交**（既有纪律不变） |
+| **幂等命中** | 命中既有 Task 时**直接返回**，**不发**第二条事件（裁决 J3） |
+| **事件类型 / 路由键** | `event_type = OutboxEventType.TASK_CREATED.value`；`routing_key = "task.created"` —— 与规格 §11.1 的拓扑**逐字**一致 |
+| **不改** | 不动 `agent_task` / `agent_run` 的 DDL；不改 `create_task` 的**幂等语义**（ADR-0035）；**不引入** Task 创建端点 |
+
+**6. 测试要求**
+
+- 单元：新建 Task → **同事务**登记一条事件；载荷可反序列化回**同一个**契约对象；
+  契约的 `event_id` **逐字等于** `outbox_event.id`；
+- 单元：幂等命中 → **返回既有 Task 且不登记第二条事件**；
+- 集成：Task 行与 Outbox 行**同生共死**（事务回滚则**都不**落库）；
+- 集成：同一 Task 重复 `create_task`（同一幂等键）→ **只有一条** Outbox 行。
+
+**7. 验收标准**
+
+- [ ] `create_task` 的 `message_contract` 预留位**已填充**（不再是 `del message_contract`）；
+- [ ] 事件与 Task **同事务**；
+- [ ] 契约的 `event_id` **逐字等于** `outbox_event.id`；
+- [ ] 幂等命中**不发**第二条事件；
+- [ ] `agent_task` / `agent_run` 的 DDL **零变更**。
 
 ---

@@ -535,10 +535,19 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 ## 13. 装配与进程入口
 
 - `apps/assembly.py` **扩充**：新增 `assemble_worker_components(session_factory, mq_port)`
-  → 产出 `WorkerComponents`（三个 Manager + Coordinator + **Lease Manager** + MQ 端口）；
+  → 产出 `WorkerComponents`（三个 Manager + Coordinator + **Lease Manager** + MQ 端口
+  + **Outbox Publisher**）；
 - `apps/agent_worker/main.py` **进程入口**（与 `apps/api/main.py` 同一形状）；
 - **Worker 角色的资源集合不含 Redis**（现状如此，保持 —— Redis 的用武之地是切片 C 的
-  Event Pub/Sub）。
+  Event Pub/Sub）；
+- **`RabbitMQResource` 进入 Worker 角色的资源集合**（裁决 **D15**）——
+  投递器与消费循环都要 MQ。
+
+> **投递器跑在哪个进程** —— 裁决 **D15**：由 **Agent Worker 进程**内嵌持有
+> （与消费循环**并行**，独立协程 + 独立 Channel 作用域）。
+> 理由：Worker **必须**有 MQ（`EA_RABBITMQ_URL` 未配置即拒绝启动），
+> 「Worker 起来了就在投递」是**结构性保证**；若放 API 进程，MQ 对 API 是
+> **可选依赖**，忘配 MQ 会让事件**静默堆积**在表里。
 
 ---
 
@@ -561,6 +570,9 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D11** | **Worker 角色不含 Scheduler / Maintenance Worker**；失联 Worker 的**批量回收**属切片 D，本切片只做进程内判定 | 切片划分 |
 | **D12** | **Checkpointer 不接入**；Worker 执行不写 `execution_checkpoint_ref` | 切片 C 边界 |
 | **D13** | **执行权校验点落在 Runtime 侧编排层** —— Worker 在**登记与状态写入之前**校验租约有效性；**Ports 签名不变宽**，`CheckpointCoordinator` 不感知执行权 | ADR-0033 D4；CLAUDE.md §5.9 |
+| **D14** | **生产者侧新开一票 `EA-2B0-T11`** —— `create_task` **同事务**登记 Outbox 事件（闭合 Outbox Pattern 的前半段）；生产者与消费者**分票** | §6 / §18；2026-12-06 裁决 J1 |
+| **D15** | **投递器由 Agent Worker 进程内嵌持有** —— 与消费循环**并行**（独立协程 + 独立 Channel 作用域）；**不进 API 进程**（MQ 对 API 是可选依赖，忘配 MQ 会静默堆积）、**不新增独立投递进程**（超出既有进程清单） | 2026-12-06 裁决 J2；§13 |
+| **D16** | **事件 ID 预分配 + 幂等命中不发事件** —— `new_uuid7()` 预分配并**同时**用作契约的 `event_id` 与 `outbox_event.id`；幂等重放**直接返回既有 Task、不发第二条事件**；事件另设 `idempotency_key`（租户内唯一）由部分唯一索引兜底 | 2026-12-06 裁决 J3；§7.1 / §7.2 |
 
 ---
 
@@ -601,6 +613,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | `runtime/ports/messaging_port.py` | `tests/unit/test_messaging_port.py`、`tests/unit/test_architecture_imports.py` |
 | `infrastructure/redaction.py` | `tests/unit/test_config_redaction.py` |
 | `runtime/worker/lease_manager.py` | `tests/integration/database/test_worker_lease.py` |
+| `runtime/task/manager.py`（生产者侧 · T11） | `tests/unit/test_task_outbox_producer.py`、`tests/integration/database/test_runtime_managers.py`、`tests/unit/test_task_idempotency.py` |
 | `apps/agent_worker/` | `tests/integration/rabbitmq/test_agent_worker.py` |
 | `V0003` SQL | `tests/unit/test_orm_models.py`（ORM ↔ DDL 一致性守卫） |
 | 配置项 | `tests/unit/test_settings_*.py`、`tests/unit/test_future_resource_contracts.py` |
@@ -646,7 +659,9 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 9. `scripts/sql/V0003__*.sql` —— `outbox_event` 的幂等键 / 枚举 / 版本列；
 10. `deploy/compose/compose.test.yaml` —— `rabbitmq-test` 实例；
 11. `backend/apps/assembly.py` —— Worker 组件装配；
-12. `backend/.env.example` + `infrastructure/config/settings.py` —— 配置项。
+12. `backend/.env.example` + `infrastructure/config/settings.py` —— 配置项；
+13. `backend/src/enterprise_agent/runtime/task/manager.py` + `runtime/outbox/repository.py`
+    —— **生产者侧**：`create_task` 同事务登记 Outbox 事件（T11 · 裁决 D14）。
 
 ---
 
@@ -661,10 +676,16 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
   `TaskManager.create_task` 的 `message_contract` 参数位（§7 填充消息契约）、
   `outbox_event` 的业务幂等约束位（§7.2）、`RuntimeExecutionContext` 的
   `task_id` / `run_id` / `attempt` / `fencing_token` 四个字段（§9.2 / §10.2 首次有生产者）。
+  ⚠️ **第一个留好位曾**无票覆盖**（第 2 轮实施后暴露）—— 已由
+  **D14** 裁决为**新开一票 `EA-2B0-T11`**（生产者侧），列为**第 3 轮**。
 - **裁决状态（2026-12-06）** —— 本规格的 D1 ~ D13 **已逐条裁决采纳**，
   架构裁决落在 [ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)
   （Accepted）与 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
   **D4**（执行权校验点的落位）。**票据 `EA-2B0-T01 ~ T10` 尚未开始**——
   实施是下一步（按用户指示，本轮**只裁决、不开发**）。
+  ⚠️ **该状态句已过期** —— 第 1 轮（T01 / T02 / T04 / T06）与
+  第 2 轮（T03 / T05）**已实施**；实施记录见同目录票据文档
+  「一·五 · 第 1 轮实施记录」与「一·五·二 · 第 2 轮实施记录」。
+  **D14 ~ D16** 为第 2 轮后追加的裁决（**只裁决、不开发**）。
 - **实施时需要重点看的三处** —— D3（publish 与标记同事务的取舍）、
   D6（状态写入的执行权校验不靠 Schema）、D13（登记前同样校验租约有效性）。
