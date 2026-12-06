@@ -23,6 +23,9 @@ npm run preview   # 预览打包产物
 npm run type-check  # 只跑类型检查
 ```
 
+> **地址用 `localhost` 而不是 `127.0.0.1`** —— Vite 默认绑定 `localhost`，
+> 在 macOS 上它解析到 IPv6 的 `::1`；直接写 `127.0.0.1:5173` 会连不上。
+
 ## 与后端联调
 
 开发服务器把 `/api` 与 `/health` **代理**到后端（默认 `http://127.0.0.1:8000`）。
