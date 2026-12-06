@@ -34,7 +34,7 @@
 | **Phase 1** | **Phase 1.2** | 实现（Session 最小持久化） | ⬜ 待实施 |
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ⬜ 待实施 |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
-| **Phase 2** | 切片 B（消息与执行） | 实现 | ⬜ 待实施 |
+| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ⬜ 待实施（规格已就绪） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -117,6 +117,23 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 | 2 | Outbox 消息契约 | **用 pydantic 模型定义消息 schema** —— 事件类型枚举 + 版本字段；序列化进 `payload` jsonb。理由：现状 `append()` 收裸 `dict`，`event_type` 是自由 `Text`（无 CHECK、无枚举），**只有存储没有契约**；强类型可校验、可演进 |
 | 3 | Checkpointer 连接池 | **接受上游自带池** —— 装独立包 `langgraph-checkpoint-postgres`，用其自带的 `psycopg-pool`。理由：Checkpointer 的表由它自己管理（ADR-0015 横切约定 9），它内部用自己的池是合理的；自建适配层需重写连接管理、偏离上游、升级时易碎。代价：仓库多一套池（与自建池并存） |
 
+### 切片 B 规格已就绪（2026-12-06）
+
+ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓扑细节与死信策略、
+`EA_RABBITMQ_*` 配置项清单、测试栈 RabbitMQ 实例的端口与口令、Outbox 消息的
+具体类型清单）已由以下两份文档裁决：
+
+- 规格：[`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)
+  （§14 实施决策清单 D1 ~ D12）
+- 裁决：[ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)（**待评审**）
+
+票据：[`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
+（`EA-2B0-T01 ~ T10`，全部未开始）。
+
+> **取舍来源** —— 2026-12-06 `/grill-me` 一轮：①切片 B 规格列为下一步；
+> ②「outbox 业务幂等约束」**并入切片 B**（真实消费场景在切片 B 才存在），
+> 不单独立项；③「Task 级业务幂等键」**继续挂账**（独立立项）。
+
 ### Phase 2 关键技术事实（已核实）
 
 - **`aio-pika` 是全新引入**：`uv.lock` 零命中（langgraph / langchain-core 不带入）。
@@ -175,6 +192,7 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已就绪，待实施**（2026-12-06） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034（待评审） |
 
 **没有独立阶段文档的子阶段**（以产出物作为阶段产物，追溯链不断裂）：
 

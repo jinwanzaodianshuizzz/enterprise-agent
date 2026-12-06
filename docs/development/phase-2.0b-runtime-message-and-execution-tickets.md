@@ -1,0 +1,539 @@
+# Phase 2.0b · Ticket 拆分索引与票面
+
+> 本页是 **Phase 2.0b（切片 B · 消息与执行）** 的票据拆分结果。
+>
+> - **唯一需求依据** 是
+>   [`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)（下称「规格」）。
+>   **不引入规格未定义的功能**；规格未覆盖处的分叉点已在 §十四逐条裁决并落到对应票。
+> - 内部编号 `EA-2B0-Txx` 用于代码注释与提交信息追溯。
+> - **本阶段不新增 GitHub Issue**（沿用第二代承载方式，见 `docs/development/README.md` §三）。
+> - 决策留痕：[ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)，
+>   由 **T10** 落地，**不静默覆盖**既有 ADR。
+
+---
+
+## 一、票一览
+
+| 内部编号 | 标题 | 阻塞于（Blocked by） | 落地层次 | 实现状态 |
+|---|---|---|---|---|
+| `EA-2B0-T01` | 消息契约模型与事件类型枚举 | 无（可立即开始） | Runtime | ⬜ 未开始 |
+| `EA-2B0-T02` | RabbitMQ 基础设施适配器 + `aio-pika` 引入 | 无（可立即开始） | Infrastructure | ⬜ 未开始 |
+| `EA-2B0-T03` | MQ 窄接口（Ports） | T01、T02 | Runtime | ⬜ 未开始 |
+| `EA-2B0-T04` | `V0002` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ⬜ 未开始 |
+| `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ⬜ 未开始 |
+| `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ⬜ 未开始 |
+| `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06 | 组合层 / Runtime | ⬜ 未开始 |
+| `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
+| `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ⬜ 未开始 |
+| `EA-2B0-T10` | 文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格） | T01 ~ T09 全部 | 文档 | ⬜ 未开始 |
+
+> **不单独占票的两项**（规格已明确，避免票据冗余）：
+> - `runtime/messaging/contracts.py` 的**消息契约**随 **T01** 落地 —— 它是投递器与消费端
+>   共用的唯一形状来源，拆票只会制造「两个地方各定义一次」的机会；
+> - **投递失败的退避重试**与 **`FAILED` 事件重投**属切片 D（需要「下次重试时间」列），
+>   本切片**不做**（规格 §16.1）。
+
+---
+
+## 二、阻塞图与推荐实施顺序
+
+```text
+        T01（消息契约）        T02（MQ 适配器）      T04（V0002 Schema）
+              │                       │                       │
+              └──────┬────────────────┴───────────┬───────────┘
+                     ▼                            ▼
+                T03（MQ 窄接口）              T05（Outbox Publisher）
+                     │                            │
+        T06（Lease Manager）                     │
+                     └──────────┬─────────────────┘
+                                ▼
+                     T07（Agent Worker）
+                                │
+                     T08（配置与装配）
+                                │
+                     T09（测试栈与集成测试）
+                                │
+                     T10（文档回填）
+```
+
+| 轮次 | 票 | 说明 |
+|---|---|---|
+| 1 | T01、T02、T04、T06 | 四票**互不依赖**，可并行 |
+| 2 | T03、T05 | T03 定接口形状，T05 依赖它 |
+| 3 | T07 | 消费循环，依赖 T03 / T05 / T06 |
+| 4 | T08、T09 | 配置装配与测试栈 |
+| 5 | T10 | 文档回填 |
+
+---
+
+### EA-2B0-T01：消息契约模型与事件类型枚举
+
+**1. 实施目标**
+
+让「消息」有**唯一形状**：事件类型枚举 + 版本字段 + pydantic 模型，
+序列化进 `outbox_event.payload`。
+
+**2. 当前代码现状**
+
+- `runtime/outbox/models.py:78` 的 `event_type` 是**自由 `Text`**（无 CHECK）；
+- `OutboxRepository.append()`（`runtime/outbox/repository.py:74`）收**裸 `dict`**；
+- `runtime/event/models.py:44` 另有一套 `event_type` CHECK（17 值，`AgentEvent` 用）——
+  **两套事件类型是不同概念**，本票**不合并**（`AgentEvent` 是切片 C 的流式事件）。
+
+**3. 修改文件或模块范围**
+
+- 新增：`backend/src/enterprise_agent/runtime/messaging/__init__.py`、
+  `backend/src/enterprise_agent/runtime/messaging/contracts.py`
+- 新增测试：`backend/tests/unit/test_messaging_contracts.py`
+
+**4. 前置依赖** —— 无。
+
+**5. 具体实施要求**
+
+- `OutboxEventType`（`StrEnum`）：本切片**只有一种消息** —— `TASK_CREATED`；
+- `TaskDispatchMessage`（`BaseModel`）：字段 `message_version: int = 1` /
+  `event_id: UUID` / `tenant_id: UUID` / `task_id: UUID` / `session_id: UUID` /
+  `attempt: int = 1`；`model_config = ConfigDict(frozen=True, extra="forbid")`；
+- **序列化名**：`payload` 列存 `model_dump_json()`；
+- **反序列化入口**：从 `payload` 字符串反序列化；**不合契约即抛**（不静默吞）；
+- **不做消息注册表** —— 只有一种消息，不为「将来可能有多���」做抽象（规格 §16.2）。
+
+**6. 测试要求**
+
+- 单元：缺字段 / 多字段（`extra`）/ 版本字段缺失 → **明确失败**；
+- 单元：`model_dump_json()` → 反序列化**往返**一致；
+- 单元：枚举取值清单**逐字、含顺序**固定（后续 CHECK 约束以它为源）。
+
+**7. 验收标准**
+
+- [ ] `OutboxEventType` 与 `TaskDispatchMessage` 落位于 `runtime/messaging/contracts.py`；
+- [ ] `extra="forbid"` + `frozen=True`；
+- [ ] 序列化 / 反序列化往返测试通过；
+- [ ] 零 `runtime/ports/` import（消息契约是 Runtime **内部**契约）。
+
+---
+
+### EA-2B0-T02：RabbitMQ 基础设施适配器 + `aio-pika` 引入
+
+**1. 实施目标**
+
+把 `aio-pika` 收进 `infrastructure/rabbitmq/`，并让**架构守卫的判定范围**覆盖它。
+
+**2. 当前代码现状**
+
+- `aio-pika` **不在** `backend/pyproject.toml` 的生产依赖里；
+- `infrastructure/` 下**没有** `rabbitmq` 子包；
+- `infrastructure/future_contracts.py:93` 已把契约钉死：归属路径
+  `infrastructure/rabbitmq`、`connection_scope="process"`、
+  `channel_scope="scope"`、释放顺序 `("channel","connection")`、
+  `lazy_connect=False`（订阅型是惰性连接原则的**例外**）。
+
+**3. 修改文件或模块范围**
+
+- 修改：`backend/pyproject.toml`（生产依赖 + `aio-pika`）
+- 新增：`backend/src/enterprise_agent/infrastructure/rabbitmq/{__init__.py,resource.py,client.py,health.py}`
+- 修改：`backend/src/enterprise_agent/infrastructure/future_contracts.py`（SDK 归属条目转「已落地受限条目」）
+- 修改：`backend/tests/unit/test_future_resource_contracts.py`（依赖清单断言 + 配置项数量断言）
+- 修改：`backend/tests/unit/test_architecture_imports.py`（规则五覆盖 `apps/`）
+- 新增测试：`backend/tests/unit/test_rabbitmq_adapter.py`
+
+**4. 前置依赖** —— 无。
+
+**5. 具体实施要求**
+
+- `RabbitMQResource` 实现 `ManagedResource`，形状与 `RedisResource` 一致：
+  **未配置 URL 时不建客户端、启动不失败**（但 **Worker 进程**拒绝启动 —— 见 T08）；
+- **进程级连接**；**Channel 由使用方作用域自建自关**，**不共享**；
+- **发布必须开 publisher confirm**；单次发布有超时；
+- **健康探针**：复用既有连接、**不新建连接**、超时归一化为既有 `ProbeReason`；
+- `aio_pika` 的类型**不出现在** `infrastructure/rabbitmq/` 之外。
+
+**6. 测试要求**
+
+- 单元：资源生命周期（建连 → 释放 → 释放顺序 channel→connection）；
+- 单元：SDK 归属与规则五断言更新后仍能**拦住**越界 import；
+- 集成（RabbitMQ）：真实连接、发布、确认、消费一轮。
+
+**7. 验收标准**
+
+- [ ] `aio-pika` 进入生产依赖，三处守卫断言同步；
+- [ ] SDK 归属表条目转「已落地受限条目」，规则五**覆盖 `apps/`**；
+- [ ] `aio_pika` 类型零外泄；
+- [ ] 探针**零远端新连接**。
+
+---
+
+### EA-2B0-T03：MQ 窄接口（Ports）
+
+**1. 实施目标**
+
+给 Runtime 内部与 RabbitMQ 之间立一条**窄接口**，让 `runtime/` 与 `apps/`
+**不直接依赖 `aio_pika`**。
+
+**2. 当前代码现状**
+
+- `runtime/ports/` 现有 `CheckpointRefPort`、`EventPort` 两个协议；
+- **无任何 MQ 相关端口**。
+
+**3. 修改文件或模块范围**
+
+- 新增：`backend/src/enterprise_agent/runtime/ports/messaging_port.py`
+- 修改：`backend/src/enterprise_agent/runtime/ports/__init__.py`
+- 新增测试：`backend/tests/unit/test_messaging_port.py`
+
+**4. 前置依赖** —— T01、T02。
+
+**5. 具体实施要求**
+
+- 协议形状（**本切片只两种能力**）：
+  - `publish(routing_key: str, body: str, *, message_type: str) -> None`
+  - `consume(queue: str, *, handler) -> AsyncIterator[ReceivedMessage]`
+    （`ReceivedMessage` 是**本模块的 DTO**：body / routing_key / delivery_tag /
+    redelivered）
+- **不传基础设施类型** —— `aio_pika` 的 `IncomingMessage` 等**不得**出现在签名里；
+- **不传租户 / 身份** —— 消息里的标识符**不可信**，消费端以数据库里的行为准
+  （CLAUDE.md §4 红线 6 的同构纪律）。
+
+**6. 测试要求**
+
+- 单元：协议的方法签名**逐个断言**（不多不少）；
+- 单元：DTO 字段集**精确比对**。
+
+**7. 验收标准**
+
+- [ ] 端口零 `aio_pika` import；
+- [ ] 零 `harness` / `application` import；
+- [ ] DTO 不承载任何基础设施类型。
+
+---
+
+### EA-2B0-T04：`V0002` Schema 变更（`outbox_event`）
+
+**1. 实施目标**
+
+给 Outbox 补上**业务幂等约束**、**事件类型枚举**与**消息版本**（ADR-0034 D5）。
+
+**2. 当前代码现状**
+
+- `scripts/sql/` 只有 `V0001__initial_schema.sql`；
+- `outbox_event` 只有主键与租户外键，**无任何 UNIQUE 业务约束**；
+- `event_type` 无 CHECK；
+- `agent_task` **无** `idempotency_key` 列（对照 `runtime.tool_execution` 有）。
+
+**3. 修改文件或模块范围**
+
+- 新增：`backend/scripts/sql/V0002__outbox_event_idempotency_and_contract.sql`
+- 修改：`backend/src/enterprise_agent/runtime/outbox/models.py`（ORM 同步）
+- 修改：`backend/src/enterprise_agent/infrastructure/database/orm.py`（如需新的命名辅助）
+- 修改测试：`backend/tests/unit/test_orm_models.py`（若守卫需放宽）
+- 新增测试：`backend/tests/integration/database/test_outbox_idempotency.py`
+
+**4. 前置依赖** —— 无。
+
+**5. 具体实施要求**
+
+| 变更 | 内容 |
+|---|---|
+| `idempotency_key` | `Text` **可空** |
+| 条件唯一索引 | `UNIQUE (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL` |
+| `event_type` | 收敛为 **CHECK 枚举**（取值清单与顺序**逐字**对齐 `OutboxEventType`） |
+| `message_version` | `SmallInteger NOT NULL DEFAULT 1` |
+
+- 走**版本化 SQL 脚本**（ADR-0006：不用 Alembic）；`scripts/init_db.sql` 的 `\ir`
+  顺序引入；
+- **幂等约束在 ORM 与 DDL 双重落地** —— ORM 侧用**部分索引**表达
+  （`postgresql_where`），且**约束名逐字对齐**（ORM ↔ DDL 一致性守卫要求）；
+- **不改 `agent_task` / `agent_run`**（Task 级幂等键不在本切片，规格 §10.3）。
+
+**6. 测试要求**
+
+- 集成：同一 `(tenant_id, idempotency_key)` 重复 `append` → **冲突**，不产生第二条；
+- 集成：`idempotency_key` 为 `None` 时**可重复**（可空语义）；
+- 单元：ORM ↔ DDL 一致性守卫全绿（**含 CHECK 取值清单逐字比对**）。
+
+**7. 验收标准**
+
+- [ ] `V0002` 脚本存在且被 `init_db.sql` 引入；
+- [ ] ORM ↔ DDL 守卫全绿；
+- [ ] `agent_task` / `agent_run` 的 DDL **零变更**。
+
+---
+
+### EA-2B0-T05：Outbox 抢占与 Publisher
+
+**1. 实施目标**
+
+把 `PENDING` 事件**可靠地**投进 RabbitMQ，并如实标记结果。
+
+**2. 当前代码现状**
+
+- `OutboxRepository` 只有 `append` / `list_pending`（**无行锁**）/ `mark_published` /
+  `mark_failed`（**无退避调度**）。
+
+**3. 修改文件或模块范围**
+
+- 修改：`backend/src/enterprise_agent/runtime/outbox/repository.py`（新增 `claim_pending`）
+- 新增：`backend/src/enterprise_agent/runtime/messaging/outbox_publisher.py`
+- 新增测试：`backend/tests/unit/test_outbox_publisher.py`、
+  `backend/tests/integration/database/test_outbox_publisher.py`
+
+**4. 前置依赖** —— T02、T03、T04。
+
+**5. 具体实施要求**
+
+- `claim_pending(session, *, limit)`：`FOR UPDATE SKIP LOCKED`（ADR-0034 D6）；
+- **投递与标记在同一个事务内** —— 事务边界由**注入的会话作用域**划定
+  （与三个 Manager、Checkpoint Coordinator 同一纪律：实现体**不调**
+  `begin` / `commit` / `rollback`）；
+- 投递失败 → `mark_failed`（`publish_attempt + 1`），**不重抛**（一条失败不拖垮整批）；
+- **不做退避重试**（属切片 D）；
+- Publisher **只 publish**，**不声明拓扑**（拓扑由 Worker 声明）。
+
+**6. 测试要求**
+
+- 集成：投递成功 → `PUBLISHED` + `published_at` 非空；
+- 集成：投递失败 → `FAILED` + `publish_attempt + 1`；
+- 集成（**真并发**）：两个 Publisher 实例抢同一批 → **各取各的，无重复投递**。
+
+**7. 验收标准**
+
+- [ ] `claim_pending` 使用 `SKIP LOCKED`；
+- [ ] 投递与标记**同事务**；
+- [ ] 实现体零事务控制调用（AST 断言）。
+
+---
+
+### EA-2B0-T06：Lease Manager（执行权编排）
+
+**1. 实施目标**
+
+让 `fencing_token` **有生产者**：Worker 能申请租约、续租、释放，并能判定失权。
+
+**2. 当前代码现状**
+
+- `worker_lease` 表有 `fencing_token`（BigInt，**无默认值**）+
+  `(worker_id, fencing_token)` 唯一；
+- `WorkerLeaseRepository.renew / release` **已按 token 条件校验**；
+- `next_fencing_token()`（`runtime/worker/repository.py:264`）是**模块级函数**，
+  读 PG 序列 `runtime.fencing_token_seq` 的 `nextval`；
+- **没有任何调用方** —— 没有进程创建 lease、没有心跳、没有失联判定。
+
+**3. 修改文件或模块范围**
+
+- 新增：`backend/src/enterprise_agent/runtime/worker/lease_manager.py`
+- 新增测试：`backend/tests/unit/test_lease_manager.py`、
+  `backend/tests/integration/database/test_worker_lease.py`
+
+**4. 前置依赖** —— 无。
+
+**5. 具体实施要求**
+
+- `acquire(tenant_id, task_id, run_id, ttl)` → 建 `worker` 行（首次）+ 分配 token +
+  写 `worker_lease`（`expires_at = now + ttl`）→ 返回 `(lease_id, fencing_token)`；
+- `renew(lease_id, fencing_token, ttl)` → 委托既有仓储（**token + 未释放**条件）；
+- `release(lease_id, fencing_token)` → 同上；
+- `is_valid(lease_id, fencing_token)` → **未释放且未过期**；
+- **失权判定**：`renew` 返回 `False` 即失权（已释放 / 被抢占 / 已过期）；
+- **会话锁的 token 与 Worker Lease 的 token 各自独立**（切片 A §8.4），
+  **不得**混用。
+
+**6. 测试要求**
+
+- 集成：申请 → 续租 → 释放，状态流转正确；
+- 集成：`renew` 在 **token 不符 / 已释放 / 已过期** 三种情况下返回 `False`；
+- 集成：两次 `acquire` 拿到**不同**的 token（单调递增）。
+
+**7. 验收标准**
+
+- [ ] token 由 **PG 序列**分配（不是进程内计数）；
+- [ ] 失权判定三种情况都覆盖；
+- [ ] 不与 `session_lock` 的 token 混用。
+
+---
+
+### EA-2B0-T07：Agent Worker 消费循环与进程入口
+
+**1. 实施目标**
+
+让消息真正被**执行**：消费 → 领 Task → 建 Run → 取执行权 → 执行 → 回写 → ACK。
+
+**2. 当前代码现状**
+
+- `apps/agent_worker/__init__.py` **只有 12 行 docstring**（无进程入口）；
+- `apps/assembly.py` 只装配四个组件（三个 Manager + Coordinator），
+  **没有** Lease Manager 与 MQ 端口；
+- `RunManager.ensure_run` **已就绪**（幂等）；
+- `EventPort` **只有协议、无实现**（切片 C）。
+
+**3. 修改文件或模块范围**
+
+- 新增：`backend/apps/agent_worker/{__init__.py,main.py,consumer.py}`
+- 修改：`backend/apps/assembly.py`（新增 `assemble_worker_components`）
+- 新增测试：`backend/tests/integration/rabbitmq/test_agent_worker.py`、
+  `backend/tests/unit/test_agent_worker_contract.py`
+
+**4. 前置依赖** —— T03、T05、T06。
+
+**5. 具体实施要求**
+
+- **事务边界**：领取 / 状态推进 / 状态回写各自短事务；**执行本身不在事务里**
+  （长耗时外部调用绝不能跨事务持锁）；
+- **租户由 Task 行反查**，不信消息里的 `tenant_id`；
+- **`ensure_run`** 建 Run（幂等）；
+- **执行闸门**：`Run` 已是 `RUNNING` / 终态 → **不重复执行**，直接 ACK；
+  推进 `RUNNING` 用**条件 UPDATE**（`WHERE status='PENDING'`），
+  受影响行数为 0 → 别人抢先 → 不执行；
+- **状态回写前校验租约有效性**（§10.3 D6）；
+- **不接 Checkpointer**、**不写** `execution_checkpoint_ref`（切片 C）；
+- **优雅停机**：SIGTERM → 停止取新消息 → 跑完在途 → 释放租约 → 关连接；
+- **不引入 Scheduler / Maintenance Worker**（切片 D）。
+
+**6. 测试要求**
+
+- 集成：一条消息 → 一个 Run 跑完 → Task / Run 到终态 → ACK；
+- 集成（**真并发**）：同一消息**投递两次** → 只建**一条** Run、只**执行一次**；
+- 单元（源码级）：`apps/` 下**零** `aio_pika` import、**零** Checkpointer import。
+
+**7. 验收标准**
+
+- [ ] 重复投递只创建一条 Run 且只执行一次；
+- [ ] 执行期间**不持有**数据库事务；
+- [ ] 失权后**不写**状态；
+- [ ] `apps/` 零 `aio_pika` import。
+
+---
+
+### EA-2B0-T08：配置项与 Worker 装配
+
+**1. 实施目标**
+
+把 RabbitMQ 与 Worker 的参数**全部收进配置**，并让 Worker 的组件**在组合层装配**。
+
+**2. 当前代码现状**
+
+- `Settings` 现 **39 项** `EA_*`；**无任何** `EA_RABBITMQ_*` 或 Worker 参数；
+- `backend/.env.example` 无 RabbitMQ 条目；
+- `apps/assembly.py` 的 `DatabaseSessionProvider` 用
+  `build_resources(ProcessRole.WORKER, settings)` —— Worker 角色**只请求数据库**
+  （**不含 Redis**，保持）。
+
+**3. 修改文件或模块范围**
+
+- 修改：`backend/src/enterprise_agent/infrastructure/config/settings.py`（**13 项**）
+- 修改：`backend/.env.example`
+- 修改：`backend/apps/assembly.py`（`assemble_worker_components`）
+- 修改：`backend/tests/unit/test_future_resource_contracts.py`（配置项数量断言 39 → 52）
+- 新增测试：`backend/tests/unit/test_worker_settings.py`
+
+**4. 前置依赖** —— T02、T06。
+
+**5. 具体实施要求**
+
+- 13 项配置项清单见规格 §12（`EA_RABBITMQ_*` 9 项 + `EA_WORKER_*` 4 项）；
+- **`EA_RABBITMQ_URL` 未配置 → Worker 进程拒绝启动**；
+- **`EA_WORKER_HEARTBEAT_INTERVAL_SECONDS` ≥ `EA_WORKER_LEASE_TTL_SECONDS / 2`
+  → 启动即失败**（否则租约会在两次心跳之间过期）；
+- 口令用 `SecretStr`，`redacted()` 视图脱敏；
+- `EA_WORKER_INSTANCE_ID` 不配置 → 用 `hostname + pid` 派生。
+
+**6. 测试要求**
+
+- 单元：缺 `EA_RABBITMQ_URL` → **Worker 装配抛错**；
+- 单元：心跳间隔越界 → **抛错**；
+- 单元：`redacted()` 视图里口令是 `***`；
+- 单元：配置项数量断言同步（39 → 52）。
+
+**7. 验收标准**
+
+- [ ] 13 项配置项落地且有默认值（除 `EA_RABBITMQ_URL`）；
+- [ ] 两条启动期护栏生效；
+- [ ] Worker 资源集合**仍不含 Redis**。
+
+---
+
+### EA-2B0-T09：测试栈 `rabbitmq-test` 实例与集成测试
+
+**1. 实施目标**
+
+让 RabbitMQ 相关的集成测试有**真实依赖**可打。
+
+**2. 当前代码现状**
+
+- `deploy/compose/compose.test.yaml` 只有 `postgres-test` 与 `redis-test`；
+- `tests/unit/test_future_resource_contracts.py:220` **断言测试栈不得新增实例**；
+- 编排层 `deploy/compose/compose.yaml:127` **已有** rabbitmq 服务（可参照其镜像与
+  健康检查写法）。
+
+**3. 修改文件或模块范围**
+
+- 修改：`deploy/compose/compose.test.yaml`（新增 `rabbitmq-test`）
+- 修改：`backend/tests/unit/test_future_resource_contracts.py`（解除「不得新增」断言）
+- 新增测试：`backend/tests/integration/rabbitmq/`（本票的夹具与冒烟用例）
+
+**4. 前置依赖** —— T02。
+
+**5. 具体实施要求**
+
+- `rabbitmq-test` 用**独立一次性口令**、**独立端口**（与本机已有服务不冲突）；
+- **逐用例独立队列名**（避免用例之间串消息）—— 参照 Redis 隔离的同一纪律；
+- 清理用 **RabbitMQ 管理接口或队列删除**，**不得**依赖「重启即清空」；
+- 夹具按 `pytest_asyncio.fixture` 声明（async 夹具纪律）。
+
+**6. 测试要求**
+
+- 集成：连得上、发布、确认、消费一轮；
+- 集成：失败用例**保留现场**并输出脱敏清理命令（同 Redis / PG 的处置纪律）。
+
+**7. 验收标准**
+
+- [ ] `rabbitmq-test` 在 `compose.test.yaml` 里，端口与口令独立；
+- [ ] 用例之间**不串消息**；
+- [ ] 守卫断言同步且仍能拦住真正的越界。
+
+---
+
+### EA-2B0-T10：文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格）
+
+**1. 实施目标**
+
+让**四份文档对同一批事实的表述一致**，并给切片 B 的裁决留正式痕迹。
+
+**2. 当前代码现状**
+
+- `docs/adr/` 最新编号 `0033`；
+- `docs/development/README.md` 的切片表里 **B 行是规划态**（无规格链接、无 ADR 指针）；
+- `CLAUDE.md` §7.2 的配置项清单现为 **39 项**、依赖清单无 `aio-pika`；
+- 规格 §17 的交付物清单逐项待回填。
+
+**3. 修改文件或模块范围**
+
+- 新增：`docs/adr/0034-runtime-messaging-contract-and-queue-topology.md`
+- 修改：`docs/adr/README.md`（索引补录 `0034`）
+- 修改：`docs/development/README.md`（台账：切片 B 规格 + 票据 + ADR 指针）
+- 修改：`CLAUDE.md` §7.2（配置项 39 → **52**；依赖清单加 `aio-pika`）
+- 修改：`docs/development/phase-2.0b-runtime-message-and-execution.md`（实施结果回写）
+- 修改：本页（实现状态）
+
+**4. 前置依赖** —— T01 ~ T09 全部。
+
+**5. 具体实施要求**
+
+- ADR-0034 的条款编号**连续**（`D1 ~ D6`），**跨文档引用带限定符**；
+- ADR **不得**含实施期段落标题（ADR-0031 D5 规则八）——
+  实施记录落 `docs/development/`；
+- `CLAUDE.md` §7 只承载**常青结构与现状快照** —— 阶段实施记录落 `docs/development/`
+  （ADR-0030 D1）；
+- **不得**静默覆盖既有 ADR —— 与 ADR-0029 / 0032 / 0033 有出入处**显式提出**。
+
+**6. 测试要求**
+
+- 单元：`tests/unit/test_docs_consistency.py` 全绿（含 ADR 索引、台账指针、
+  配置项数量、依赖清单的一致性守护）。
+
+**7. 验收标准**
+
+- [ ] 四份文档表述一致；
+- [ ] `CLAUDE.md` §7.2 的配置项与依赖清单与代码一致；
+- [ ] 文档一致性守护全绿。
+
+---
