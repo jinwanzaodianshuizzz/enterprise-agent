@@ -859,6 +859,11 @@ T07（`CheckpointRefPort` 协议）。
     **跨 Run** 复用同一个 checkpoint id（恢复走新 Run 却登记旧 Run 的
     checkpoint）属于**冲突**，仍抛 `DUPLICATE_REFERENCE` —— 该场景是否另开
     语义属**独立裁决**，本票不预设。
+  - **跨 Run 复用的处置（2026-12-06 裁决）** —— 按「**调用方 bug**」处理：
+    「**不得用旧 Run 的 checkpoint id 在新 Run 登记**」写成 Ports 通道的
+    契约条款（`CheckpointRefPort.register_reference` 的文档契约），
+    **不改数据模型**；是否「引用与 Run 解绑」等**切片 C 恢复协调**真正
+    需要时再裁决（要改 DDL）。
 
 ---
 

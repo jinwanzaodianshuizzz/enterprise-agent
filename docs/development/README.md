@@ -91,6 +91,24 @@ Session / Task / Run 三个 Manager、Checkpoint Coordinator，
 而现有 `outbox_event` 只有主键保证、无业务幂等约束 ——
 该能力在切片 B 才真正用到，但**接口要在切片 A 留好**。
 
+**切片 A 补充修订（2026-12-06 · 登记幂等）** —— Checkpoint 引用的登记语义
+从「撞唯一约束 → 领域异常」改为**幂等**（重复登记返回既有行），裁决见
+[ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) 的
+「修订」段（D3 修订）：幂等键就是表上那条唯一约束、**不新增列**；
+SAVEPOINT 内插入是**正确性前提**（PostgreSQL 撞唯一约束会把整个事务置为
+failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**变异检验**
+（去掉 SAVEPOINT / 读回路径改直接抛 / 去掉跨 Run 冲突判定 —— 各自都会让
+对应用例失败）。验收记录见提交 `1304e13`。
+
+> **挂账（切片 C 前需再裁决一次）** —— 「**跨 Run** 复用同一个 checkpoint id」
+> （崩溃恢复后走新 Run、却去登记旧 Run 留下的 checkpoint id）现按**冲突**
+> 处理：抛 `DUPLICATE_REFERENCE`，并把「**调用方不得用旧 Run 的 checkpoint id
+> 在新 Run 登记**」写成 Ports 契约条款。是否改为「引用与 Run 解绑」
+> （引用行只记 thread + checkpoint，Run 关系移到关联表）**属独立裁决**，
+> 需改 `execution_checkpoint_ref` 的 DDL（版本化 SQL + 一致性守护）——
+> **等切片 C 的恢复协调真正需要时再定**（那才有「恢复流程如何按 Run 找
+> checkpoint」的完整场景）。
+
 ### Phase 2 已确认的三项决策（2026-12-05）
 
 | # | 议题 | 决策 |

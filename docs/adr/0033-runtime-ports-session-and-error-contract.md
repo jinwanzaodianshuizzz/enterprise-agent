@@ -213,8 +213,18 @@ Ports 实现在写入时若撞唯一约束，**必须**把它翻译成该通道�
   **新 Run**、`attempt` 递增，却去登记**旧 Run** 留下的那个 checkpoint id）
   属于**冲突**，仍抛 `DUPLICATE_REFERENCE` —— 引用行把 checkpoint 与
   **某一次执行尝试**绑定，把旧 Run 的引用改判给新 Run 会让恢复流程按
-  `run_id` 取材时指向错误的执行尝试。该场景要不要另开语义
-  （例如「引用与 Run 解绑」），**属独立裁决**，本 ADR 不预设。
+  `run_id` 取材时指向错误的执行尝试。
+
+  **跨 Run 复用的处置（2026-12-06 裁决）** —— **按「调用方 bug」处理**：
+  把「**不得用旧 Run 的 checkpoint id 在新 Run 登记**」写成 Ports 通道的
+  **契约条款**（落在 `CheckpointRefPort.register_reference` 的文档契约里），
+  **不改数据模型**。是否改为「引用与 Run 解绑」（引用行只记 thread +
+  checkpoint，Run 关系移到关联表）**属独立裁决** —— 要改
+  `runtime.execution_checkpoint_ref` 的 DDL（41 张表已定，改表要走版本化
+  SQL 脚本 + 一致性守护），**等切片 C 的恢复协调真正需要时再裁决**
+  （那才有「恢复流程如何按 Run 找 checkpoint」的完整场景）。
+  现状挂账见 [`docs/development/README.md`](
+  ../development/README.md)「切片 A 补充修订」段。
 
   **影响** —— `CheckpointReferenceError` 的 ``DUPLICATE_REFERENCE``
   **保留但语义收窄**：不再表示「重复登记」，只表示「同一幂等键指向了

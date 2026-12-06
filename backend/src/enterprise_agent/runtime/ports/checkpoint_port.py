@@ -120,6 +120,12 @@ class CheckpointRefPort(Protocol):
         而不是报错（ADR-0033 D3 修订）。幂等键就是那条唯一约束，
         **不新增任何列**。
 
+        **调用方责任** —— **不得用旧 Run 的 checkpoint id 在新 Run 登记**：
+        幂等命中要求既有行指向**同一个 Task 与同一个 Run**；跨 Run 复用
+        同一个 checkpoint id 属于**冲突**（抛 ``DUPLICATE_REFERENCE``），
+        因为引用行把 checkpoint 与**某一次执行尝试**绑定
+        （ADR-0033 D3 修订「幂等覆盖的范围」段）。
+
         :param task_id: 任务标识。
         :param run_id: 执行尝试标识。
         :param thread_id: 与 LangGraph Checkpointer 关联的线程标识。
@@ -156,6 +162,8 @@ class CheckpointReferenceError(EnterpriseAgentError):
       那不是幂等重放，而是两条不同登记撞了同一个键
       （**普通的重复登记不抛这个异常**：登记是幂等的，重复调用返回既有行，
       见 :meth:`CheckpointRefPort.register_reference`）；
+      —— 最典型的成因是**调用方拿旧 Run 的 checkpoint id 去新 Run 登记**，
+      那是**调用方 bug**（LangGraph 每次写入产生新 checkpoint id）；
     * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
       明确失败而不是落库一个坏引用。
 
