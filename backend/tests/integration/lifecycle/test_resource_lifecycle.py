@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Annotated, Any, cast
 
 import psycopg
@@ -45,25 +47,64 @@ pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 
 async def _该库的服务端连接数(库名: str) -> int:
-    """查询**服务端**记录的、连到指定库的连接数。
+    """查询**服务端**记录的、连到指定库的**客户端**连接数。
 
     **为什么查服务端而不是本地**：本地句柄可以被关掉而连接仍在
     （比如池没归还）—— 只有服务端的 ``pg_stat_activity`` 才是
     「连接真的没了」的证据。
 
     用**管理库**连接去查，避免本查询自身算进被查库的连接里。
+
+    **只数 ``backend_type = 'client backend'``** —— PostgreSQL 的
+    **后台进程**（``autovacuum worker`` / ``logical replication worker``
+    等）也可能连到被查库：它们是 PG 的**内部维护连接**，既不是本应用
+    建立的应用连接，**也不受应用释放动作的控制**（应用没有、也不该有
+    关闭它们的手段）。把这类连接算进来，断言就会在应用**确实**已释放
+    全部连接时仍然失败 —— 实测 autovacuum 恰在跑 ``ANALYZE`` 时
+    触发，表现为「退出后仍有 1 条连接」的**偶发**失败。
+
+    ``client backend`` 才是**应用建立的**连接；``pid <> pg_backend_pid()``
+    排除本查询自身（它也是 client backend）。
     """
     连接 = await psycopg.AsyncConnection.connect(ADMIN_DATABASE_URL, autocommit=True)
     try:
         游标 = await 连接.execute(
             "SELECT count(*) FROM pg_stat_activity "
-            "WHERE datname = %s AND pid <> pg_backend_pid()",
+            "WHERE datname = %s AND pid <> pg_backend_pid() "
+            "AND backend_type = 'client backend'",
             (库名,),
         )
         行 = await 游标.fetchone()
     finally:
         await 连接.close()
     return int(行[0])  # type: ignore[index]
+
+
+async def _等待Redis连接数回到(客户端: Redis, 期望: int, 超时秒: float = 5.0) -> None:
+    """等待服务端 ``connected_clients`` 回落到**期望值**，超时则断言失败。
+
+    **为什么不能「关闭后立即断言」** —— ``connected_clients`` 是
+    **服务端**的计数：客户端 socket 关闭后，服务端回收该连接有延迟
+    （客户端 ``close()`` 只是发出 FIN，服务端要等自己的事件循环处理到
+    才会把计数减掉）。实测「关闭后立即查询」约 **3%** 的概率仍读到
+    未收敛的计数 —— 于是断言会**偶发**失败，而被测代码其实完全正常。
+
+    **轮询而非固定 sleep** —— 收敛快就早返回，慢就继续等，
+    不会用固定等待把快路径也拖慢。
+
+    **超时仍失败** —— 真泄漏时连接数永远回不来，必须让用例**红**，
+    不能因为放宽时序就把泄漏放过去。
+    """
+    截止 = time.monotonic() + 超时秒
+    末次计数 = -1
+    while time.monotonic() < 截止:
+        末次计数 = (await 客户端.info("clients"))["connected_clients"]
+        if 末次计数 == 期望:
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail(
+        f"Redis 服务端连接数未在 {超时秒} 秒内回落到 {期望}，末次读到 {末次计数}"
+    )
 
 
 def _应用配置(库地址: str | None = None) -> Any:
@@ -178,7 +219,7 @@ async def test_退出后Redis依赖确实已释放(redis_client: Redis) -> None:
     assert 资源.state is ResourceState.RELEASED
 
     # **连接真的没了** —— 服务端连接数回到基线。
-    assert (await redis_client.info("clients"))["connected_clients"] == 基线
+    await _等待Redis连接数回到(redis_client, 基线)
 
 
 @pytest.mark.asyncio
@@ -247,7 +288,7 @@ async def test_退出后无残留连接(
         assert (await redis_client.info("clients"))["connected_clients"] > Redis基线
 
     assert await _该库的服务端连接数(initialized_database["name"]) == PG基线
-    assert (await redis_client.info("clients"))["connected_clients"] == Redis基线
+    await _等待Redis连接数回到(redis_client, Redis基线)
 
 
 @pytest.mark.asyncio
