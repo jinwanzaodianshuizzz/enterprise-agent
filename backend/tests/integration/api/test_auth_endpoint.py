@@ -97,6 +97,17 @@ async def 登录环境(
             password_hash=hash_password(_测试口令, iterations=1000),
             status=UserStatus.DISABLED.value,
         )
+        禁用租户 = await 租户仓储.create(
+            会话, code="disabled-tenant", name="已停用的租户", status="DISABLED"
+        )
+        await 用户仓储.create(
+            会话,
+            tenant_id=禁用租户.id,
+            username="bob",
+            display_name="鲍勃",
+            password_hash=hash_password(_测试口令, iterations=1000),
+            status=UserStatus.ACTIVE.value,
+        )
         角色 = await 角色仓储.create(
             会话, tenant_id=租户.id, code="tenant_admin", name="租户管理员"
         )
@@ -107,6 +118,7 @@ async def 登录环境(
 
     return {
         "factory": standalone_session_factory,
+        "disabled_tenant_id": 禁用租户.id,
         "dsn": engine_url(initialized_database["url"]).render_as_string(
             hide_password=False
         ),
@@ -324,3 +336,49 @@ async def test_令牌身份不存在时返回401(登录环境: dict[str, Any]) -
         )
 
     assert 响应.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_租户被禁用时返回403(登录环境: dict[str, Any]) -> None:
+    """租户被停用 ⇒ **403**（租户编码是公开标识，信息可行动）。
+
+    「凭据无效」与「凭据有效但当前不可用」是**两件不同的事**
+    （ADR-0037 D8）—— 运维排障需要区分。
+    """
+    应用 = await _应用(登录环境)
+
+    async with asgi_client(应用) as 客户端:
+        响应 = await 客户端.post(
+            _登录路径,
+            json={
+                "tenant_code": "disabled-tenant",
+                "username": "bob",
+                "password": _测试口令,
+            },
+        )
+
+    assert 响应.status_code == 403
+    错误 = 响应.json()["error"]
+    assert 错误["code"] == "PERMISSION_DENIED"
+
+
+@pytest.mark.asyncio
+async def test_凭据错误的details不区分失败阶段(登录环境: dict[str, Any]) -> None:
+    """``details`` **不得**带失败阶段 —— 它会泄露「哪一步没过」。
+
+    「租户不存在」/「用户不存在」/「口令错误」共用同一条 401；
+    ``details`` 里若带 ``stage``，非生产环境（``include_error_details``
+    为真）就会把它返回给调用方 —— 那等于重新打开了用户名枚举的口子。
+    """
+    应用 = await _应用(登录环境)
+
+    async with asgi_client(应用) as 客户端:
+        for 请求体 in (
+            {"tenant_code": "acme", "username": "alice", "password": "错误口令"},
+            {"tenant_code": "acme", "username": "不存在", "password": _测试口令},
+            {"tenant_code": "不存在", "username": "alice", "password": _测试口令},
+        ):
+            响应 = await 客户端.post(_登录路径, json=请求体)
+            assert 响应.status_code == 401
+            明细 = 响应.json()["error"].get("details") or {}
+            assert "stage" not in 明细, f"{请求体} 的 details 泄露了失败阶段"

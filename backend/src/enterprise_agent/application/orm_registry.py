@@ -45,7 +45,12 @@ from enterprise_agent.application.config.models import (
     ConfigRevision,
     ConfigSnapshot,
 )
-from enterprise_agent.application.iam.models import Tenant, User
+from enterprise_agent.application.iam.models import (
+    Role,
+    Tenant,
+    User,
+    UserRole,
+)
 from enterprise_agent.runtime.checkpoint.models import (
     ExecutionCheckpointRef,
     ExecutionCheckpointRunRef,
@@ -68,9 +73,11 @@ __all__ = [
     "ExecutionCheckpointRef",
     "ExecutionCheckpointRunRef",
     "OutboxEvent",
+    "Role",
     "SessionLock",
     "Tenant",
     "User",
+    "UserRole",
     "Worker",
     "WorkerLease",
 ]

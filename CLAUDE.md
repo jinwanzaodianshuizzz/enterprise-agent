@@ -426,8 +426,14 @@ Phase 1.1 新增 5 项 `EA_AUTH_*`）：
 `langgraph`（锁 1.2.25）/ `langchain-core`（锁 1.9.0）/ `httpx`（版本约束 `>=0.29`）。
 **尚未引入**：`aio-pika` / `langfuse` / `pymilvus` / `minio` —— 随各自模块接入逐个落地。
 
-**当前对外端点**：`POST {EA_API_PREFIX}/agent/execute` —— 同步执行一次 Agent 交互，
-请求体只有 `query`（必填）与 `metadata`（可选），**不含任何身份字段**。
+**当前对外端点**（两个）：
+
+* `POST {EA_API_PREFIX}/agent/execute` —— 同步执行一次 Agent 交互，
+  请求体只有 `query`（必填）与 `metadata`（可选），**不含任何身份字段**；
+* `POST {EA_API_PREFIX}/auth/login` —— 本地登录并签发令牌，
+  请求体只有 `tenant_code` / `username` / `password`
+  （**租户编码必填** —— 用户名只在租户内唯一）。
+
 错误契约见 [`docs/api/http-error-envelope.md`](docs/api/http-error-envelope.md)。
 
 ### 7.3 已落地阶段索引

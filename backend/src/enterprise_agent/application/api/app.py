@@ -52,6 +52,7 @@ from enterprise_agent.infrastructure.lifecycle import (
     ProcessPhase,
     ProcessPhaseTracker,
     ResourceManager,
+    ResourceState,
 )
 from enterprise_agent.infrastructure.logging.setup import configure_logging
 from enterprise_agent.infrastructure.redis.health import RedisProbe
@@ -186,10 +187,7 @@ async def assemble_agent_runtime(
         token_provider = TokenIdentityProvider(
             tokens=tokens, session_factory=session_factory
         )
-        auth_service = AuthService(
-            tokens=tokens,
-            password_hash_iterations=settings.auth_password_hash_iterations,
-        )
+        auth_service = AuthService(tokens=tokens)
 
     # **两者都没有时装配出来的是一个「必然失败」的对象**，不如**不装配**：
     # 接入层据此返回 503「身份提供方未装配」，与「身份已装配但未配置」
@@ -309,11 +307,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # **失败时释放已建立的资源** —— 不留半启动的进程。
         # **会话工厂** —— 令牌身份要回查用户，必须能开数据库会话。
         # 数据库未启用时是 ``None``（令牌身份随之不装配）。
+        # **两种 RuntimeError 必须分开**：
+        # * 「资源集合里**没有**数据库资源」→ **装配异常**（500）——
+        #   `build_resources` 按角色装配，API 角色**一定**带数据库资源；
+        #   缺了就是装配代码坏了，静默降级会把真实缺陷藏起来；
+        # * 「数据库资源**未启用**」（没配 ``EA_DATABASE_URL``）→ 正常
+        #   状态 —— 开发 / 单元测试环境可以不配数据库（规格 §五）。
+        #   此时令牌身份**无法装配**（校验令牌要回查用户）。
         session_factory: async_sessionmaker[AsyncSession] | None = None
-        try:
-            session_factory = find_database_resource(resources).session_factory
-        except RuntimeError:
-            session_factory = None
+        db_resource = find_database_resource(resources)
+        if db_resource.state is ResourceState.ACTIVE:
+            session_factory = db_resource.session_factory
 
         try:
             agent_runtime = await assemble_agent_runtime(

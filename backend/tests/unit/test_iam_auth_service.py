@@ -85,14 +85,14 @@ class 假角色仓储:
         return list(self.角色们)
 
 
-def _造租户记录() -> TenantRecord:
+def _造租户记录(*, 状态: str = "ACTIVE") -> TenantRecord:
     """造一条租户记录。"""
     时刻 = datetime.now(UTC)
     return TenantRecord(
         id=uuid.uuid4(),
         code="acme",
         name="Acme 公司",
-        status="ACTIVE",
+        status=状态,
         created_at=时刻,
         updated_at=时刻,
     )
@@ -319,3 +319,106 @@ async def test_没有口令哈希的用户登不进来() -> None:
             username="alice",
             password="口令",
         )
+
+
+# --------------------------------------------------------------------------------------
+# 租户状态与时序侧信道
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_租户被禁用时403() -> None:
+    """租户状态非 ``ACTIVE`` ⇒ **403**（租户编码是公开标识，信息可行动）。"""
+    租户 = _造租户记录(状态="DISABLED")
+    用户 = _造用户记录(租户=租户.id)
+    服务, _ = _造服务(租户=租户, 用户=用户)
+
+    with pytest.raises(PermissionDeniedError) as 异常信息:
+        await 服务.login(
+            None,  # type: ignore[arg-type]
+            tenant_code="acme",
+            username="alice",
+            password="口令",
+        )
+
+    assert 异常信息.value.http_status_code == 403
+    assert 异常信息.value.details["reason"] == "TENANT_NOT_ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_用户不存在时也跑等价哈希拉平时序(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """「用户不存在」路径**必须**跑一次等价哈希 —— 否则响应时间可区分。
+
+    「用户不存在」比「口令错误」快 ⇒ **时序侧信道** ⇒ 可枚举用户名。
+    """
+    调用次数: list[int] = []
+
+    def _记录(password: str, *, iterations: int) -> str:
+        调用次数.append(iterations)
+        return "占位哈希"
+
+    monkeypatch.setattr(
+        "enterprise_agent.application.iam.auth_service.hash_password", _记录
+    )
+
+    租户 = _造租户记录()
+    服务, _ = _造服务(租户=租户, 用户=None)
+
+    with pytest.raises(AuthenticationError):
+        await 服务.login(
+            None,  # type: ignore[arg-type]
+            tenant_code="acme",
+            username="不存在",
+            password="口令",
+        )
+
+    assert 调用次数, "用户不存在时必须跑一次等价哈希拉平耗时"
+
+
+@pytest.mark.asyncio
+async def test_租户不存在时也跑等价哈希拉平时序(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """「租户不存在」路径同样要跑等价哈希。"""
+    调用次数: list[int] = []
+
+    def _记录(password: str, *, iterations: int) -> str:
+        调用次数.append(iterations)
+        return "占位哈希"
+
+    monkeypatch.setattr(
+        "enterprise_agent.application.iam.auth_service.hash_password", _记录
+    )
+
+    服务, _ = _造服务(租户=None, 用户=None)
+
+    with pytest.raises(AuthenticationError):
+        await 服务.login(
+            None,  # type: ignore[arg-type]
+            tenant_code="不存在",
+            username="alice",
+            password="口令",
+        )
+
+    assert 调用次数, "租户不存在时必须跑一次等价哈希拉平耗时"
+
+
+@pytest.mark.asyncio
+async def test_凭据错误的details不区分失败阶段() -> None:
+    """``details`` **不得**带 ``stage`` —— 它是给调用方看的，会泄露失败阶段。"""
+    租户 = _造租户记录()
+    用户 = _造用户记录(租户=租户.id)
+    服务, _ = _造服务(租户=租户, 用户=用户)
+
+    with pytest.raises(AuthenticationError) as 异常信息:
+        await 服务.login(
+            None,  # type: ignore[arg-type]
+            tenant_code="acme",
+            username="alice",
+            password="错误口令",
+        )
+
+    assert "stage" not in 异常信息.value.details
+    assert set(异常信息.value.details) == {"reason"}
