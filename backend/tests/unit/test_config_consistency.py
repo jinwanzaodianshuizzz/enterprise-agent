@@ -184,6 +184,8 @@ _机密明文 = "绝密口令"
 _机密字段样本: dict[str, str] = {
     "database_url": f"postgresql://tester:{_机密明文}@127.0.0.1:5432/db",
     "redis_url": f"redis://:{_机密明文}@127.0.0.1:6379/0",
+    # Phase 2.0b 切片 B · ADR-0034 D4 —— RabbitMQ 连接串。
+    "rabbitmq_url": f"amqp://tester:{_机密明文}@127.0.0.1:5672/",
     # Phase 1.0 · ADR-0026 D7 —— 模型 API Key。
     # 该字段**没有格式校验**（它只是不透明字符串），因此没有「非法样本」。
     "model_api_key": _机密明文,
@@ -198,6 +200,7 @@ _机密字段样本: dict[str, str] = {
 _机密字段非法样本: dict[str, str] = {
     "database_url": f"mysql://tester:{_机密明文}@127.0.0.1:3306/db",
     "redis_url": f"http://tester:{_机密明文}@127.0.0.1:6379/0",
+    "rabbitmq_url": f"http://tester:{_机密明文}@127.0.0.1:5672/",
 }
 
 

@@ -1,0 +1,304 @@
+"""Worker 租约编排（Phase 2.0b · 切片 B · EA-2B0-T06）。
+
+**Manager 是什么** —— 把数据层原子原语（Repository 方法）编排成
+**有语义的领域操作**：调用方说的是「申请租约」「续租」「释放」，
+而不是「往 worker_lease 表插一行」「UPDATE expires_at」。
+
+**这个模块补上的是一片空白**：``worker_lease.fencing_token`` 早已有列、
+``WorkerLeaseRepository.renew / release`` 早已按 token 条件校验，
+``next_fencing_token()`` 早已是全局单调的取值入口 —— 但**没有任何调用方**：
+没有进程创建租约、没有心跳、没有失联判定。切片 A 把 Runtime 的**状态层**
+做实了，切片 B 补上**执行权**这一层。
+
+**执行权的语义**（CLAUDE.md §5.9）：
+
+* **租约**（Lease）—— Worker 对某个 Task/Run 的占用凭证；
+* **fencing token** —— 租约的**代次**。每次申请都从 **PG 序列**取新值，
+  令牌单调递增。旧代次的写入会被 Runtime 拒绝 ——
+  这就是「过期 Worker 不得继续产生有效副作用」的实现方式；
+* **失权** —— 租约被释放、被他人抢占，或**已过期**。三种情况都表现为
+  ``renew()`` 返回 ``False``：调用方据此判定自己已不再持有执行权。
+
+**令牌由数据库序列分配，不是进程内计数** —— 进程内计数在多 Worker
+场景下必然重复（两个进程各自从 1 开始）。序列保证全局单调且无
+读-改-写竞争。
+
+**与 Session 锁的令牌**各自独立** —— ``runtime.session_lock.fencing_token``
+管的是「一个 Session 同时只能有一个活动 Run」，``worker_lease.fencing_token``
+管的是「一个 Task 的执行权归谁」。两者**不得混用**：混用会让「换 Run」
+与「换执行权」互相踩踏 —— 例如续租时 Session 锁已换代次，
+却被同一条租约的旧令牌判成有效。
+
+**不开事务** —— 接收**外部传入**的 ``AsyncSession``，事务边界由调用方划定
+（与三个 Manager、Checkpoint Coordinator 同一纪律）。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from enterprise_agent.runtime.worker.repository import (
+    WorkerLeaseRecord,
+    WorkerLeaseRepository,
+    WorkerRepository,
+    next_fencing_token,
+)
+
+__all__ = ["LeaseGrant", "LeaseManager", "WorkerIdentity"]
+
+
+@dataclass(frozen=True)
+class WorkerIdentity:
+    """Worker 进程的身份 —— 租约的持有者。
+
+    **一个进程一个身份** —— ``instance_id`` 在 ``runtime.worker`` 上唯一，
+    进程重启后用同一个 ``instance_id`` 就能找回自己的 Worker 行
+    （不必每次启动都新建一行）。
+
+    :param pool_type: Worker 池类型（``agent`` / ``tool`` / ``rag`` /
+        ``maintenance``）。
+    :param instance_id: 进程实例标识。
+    :param hostname: 主机名；可空。
+    :param max_concurrency: 单进程并发上限；可空。
+    """
+
+    pool_type: str
+    instance_id: str
+    hostname: str | None = None
+    max_concurrency: int | None = None
+
+
+@dataclass(frozen=True)
+class LeaseGrant:
+    """一次租约申请的**结果**。
+
+    :param lease_id: 租约行标识。
+    :param fencing_token: 租约代次令牌 —— 写入 Runtime 状态时必须携带。
+    :param worker_id: 持有者 Worker 行标识。
+    :param expires_at: 租约到期时刻。
+    """
+
+    lease_id: uuid.UUID
+    fencing_token: int
+    worker_id: uuid.UUID
+    expires_at: datetime
+
+
+class LeaseManager:
+    """Worker 租约编排器 —— 申请、续租、释放、有效性判定。
+
+    **依赖注入**：仓储可外部注入（默认自建）——
+    组合层负责装配，生产代码不感知「仓储从哪来」。
+
+    :param identity: Worker 进程身份；``None`` 时 ``acquire`` 必须显式
+        传入 ``worker_id``。
+    :param leases: 租约仓储；``None`` 时自建。
+    :param workers: Worker 仓储；``None`` 时自建。
+    :param token_source: 令牌取值入口；默认是 **PG 序列**
+        ``runtime.fencing_token_seq``。**注入点只为单元测试** ——
+        生产路径必须走序列（进程内计数在多 Worker 下必然重复）。
+    """
+
+    def __init__(
+        self,
+        identity: WorkerIdentity | None = None,
+        *,
+        leases: WorkerLeaseRepository | None = None,
+        workers: WorkerRepository | None = None,
+        token_source: Callable[[AsyncSession], Awaitable[int]] = next_fencing_token,
+    ) -> None:
+        """构造管理器（**不建立连接** —— 仓储本身无状态）。"""
+        self._identity = identity
+        self._leases = leases if leases is not None else WorkerLeaseRepository()
+        self._workers = workers if workers is not None else WorkerRepository()
+        self._token_source = token_source
+
+    # -- 申请 --------------------------------------------------------------------
+
+    async def acquire(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        task_id: uuid.UUID,
+        ttl_seconds: float,
+        run_id: uuid.UUID | None = None,
+        worker_id: uuid.UUID | None = None,
+    ) -> LeaseGrant:
+        """申请租约（**不提交** —— 事务边界由调用方划定）。
+
+        流程：
+
+        1. **确定持有者** —— 给了 ``worker_id`` 就用它；否则按
+           ``WorkerIdentity.instance_id`` 找 Worker 行，**没有就建一行**
+           （首次申请时建，之后复用）；
+        2. **取令牌** —— 从 PG 序列 ``runtime.fencing_token_seq`` 取
+           ``nextval``（全局单调，无读-改-写竞争）；
+        3. **写租约** —— ``expires_at = now + ttl``。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 租约所属租户。
+        :param task_id: 被占用的 Task。
+        :param ttl_seconds: 租约时长（秒）。
+        :param run_id: 被占用的 Run；可空。
+        :param worker_id: 显式指定持有者 Worker；``None`` 时按身份查找 / 新建。
+        :return: 租约凭证。
+        :raises RuntimeError: 既没有给 ``worker_id``，也没有配置 Worker 身份。
+        """
+        holder_id = worker_id if worker_id is not None else await self._resolve_worker(session)
+        token = await self._token_source(session)
+        expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
+
+        lease = await self._leases.create(
+            session,
+            tenant_id=tenant_id,
+            worker_id=holder_id,
+            task_id=task_id,
+            run_id=run_id,
+            fencing_token=token,
+            expires_at=expires_at,
+        )
+        return LeaseGrant(
+            lease_id=lease.id,
+            fencing_token=lease.fencing_token,
+            worker_id=lease.worker_id,
+            expires_at=lease.expires_at,
+        )
+
+    async def _resolve_worker(self, session: AsyncSession) -> uuid.UUID:
+        """按进程身份找到（或首次创建）Worker 行。
+
+        :param session: 外部传入的会话。
+        :return: Worker 行标识。
+        :raises RuntimeError: 管理器未配置 Worker 身份。
+        """
+        if self._identity is None:
+            raise RuntimeError(
+                "LeaseManager 未配置 Worker 身份 —— "
+                "acquire 必须显式传入 worker_id，或在构造时给出 WorkerIdentity"
+            )
+
+        existing = await self._workers.find_by_instance_id(
+            session, self._identity.instance_id
+        )
+        if existing is not None:
+            return existing.id
+
+        created = await self._workers.create(
+            session,
+            pool_type=self._identity.pool_type,
+            instance_id=self._identity.instance_id,
+            hostname=self._identity.hostname,
+            max_concurrency=self._identity.max_concurrency,
+        )
+        return created.id
+
+    # -- 续租 / 释放 --------------------------------------------------------------
+
+    async def renew(
+        self,
+        session: AsyncSession,
+        lease_id: uuid.UUID,
+        *,
+        fencing_token: int,
+        ttl_seconds: float,
+    ) -> bool:
+        """续租 —— **返回 ``False`` 即已失权**。
+
+        **失权的三种情况都表现为 ``False``**（CLAUDE.md §5.9）：
+
+        * **token 不符** —— 租约已被别人以更新的代次抢走；
+        * **已释放** —— 本 Worker 自己释放过；
+        * **已过期** —— 两次心跳之间租约就过期了（心跳间隔必须小于
+          租约时长的一半，见 ``EA_WORKER_HEARTBEAT_INTERVAL_SECONDS``）。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param lease_id: 租约标识。
+        :param fencing_token: 本 Worker 持有的代次令牌。
+        :param ttl_seconds: 续租后的时长（秒）。
+        :return: 续租成功返回 ``True``；已失权返回 ``False``。
+        """
+        now = datetime.now(UTC)
+        lease = await self._leases.find_by_id(session, lease_id)
+        if lease is None:
+            return False
+        if lease.fencing_token != fencing_token:
+            return False
+        if lease.released_at is not None:
+            return False
+        if lease.expires_at <= now:
+            # **已过期** —— 续租就是「复活」，那会让一个已经失权的 Worker
+            # 重新获得执行权，正是 fencing token 要防的事。
+            return False
+
+        return await self._leases.renew(
+            session,
+            lease_id,
+            fencing_token=fencing_token,
+            expires_at=now + timedelta(seconds=ttl_seconds),
+            heartbeat_at=now,
+        )
+
+    async def release(
+        self,
+        session: AsyncSession,
+        lease_id: uuid.UUID,
+        *,
+        fencing_token: int,
+    ) -> bool:
+        """释放租约。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param lease_id: 租约标识。
+        :param fencing_token: 本 Worker 持有的代次令牌。
+        :return: 释放成功返回 ``True``；token 不符或已释放返回 ``False``。
+        """
+        return await self._leases.release(
+            session, lease_id, fencing_token=fencing_token
+        )
+
+    # -- 有效性 ------------------------------------------------------------------
+
+    async def is_valid(
+        self,
+        session: AsyncSession,
+        lease_id: uuid.UUID,
+        *,
+        fencing_token: int,
+    ) -> bool:
+        """判定租约当前**是否仍然有效** —— **未释放且未过期**。
+
+        **只读**：不续租、不释放 —— 判定与动作分开，
+        调用方可以先问「我还持有执行权吗」再决定要不要续租。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param lease_id: 租约标识。
+        :param fencing_token: 本 Worker 持有的代次令牌。
+        :return: 仍然有效返回 ``True``。
+        """
+        lease = await self._leases.find_by_id(session, lease_id)
+        if lease is None:
+            return False
+        if lease.fencing_token != fencing_token:
+            return False
+        if lease.released_at is not None:
+            return False
+        return lease.expires_at > datetime.now(UTC)
+
+    # -- 查询 --------------------------------------------------------------------
+
+    async def list_active(
+        self, session: AsyncSession, worker_id: uuid.UUID
+    ) -> list[WorkerLeaseRecord]:
+        """列出某 Worker 的**未释放**租约。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param worker_id: Worker 行标识。
+        :return: 租约记录列表。
+        """
+        return await self._leases.list_active_by_worker(session, worker_id)

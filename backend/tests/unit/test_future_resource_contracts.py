@@ -178,6 +178,7 @@ def test_未新增生产依赖() -> None:
     （从 test 组**提升**为生产依赖，Integration 层模型实现要用）。
     """
     assert _生产依赖清单() == [
+        "aio-pika>=9,<11",
         "fastapi>=0.115,<1.0",
         "httpx>=0.29",
         "langchain-core>=1.2,<2.0",
@@ -193,22 +194,38 @@ def test_未新增生产依赖() -> None:
 
 
 def test_配置项数量断言() -> None:
-    """配置项数量断言 —— Phase 1.1 新增 5 项认证配置后为 **44** 项。
+    """配置项数量断言 —— Phase 2.0b 切片 B 新增 8 项 RabbitMQ 配置后为 **52** 项。
 
     数量断言的作用是「**多一项少一项都要有人看见**」——
     配置面是进程级的唯一入口 silently 增减字段会让部署文档失真。
+
+    **切片 B 全量新增 13 项**（规格 §12）—— 本轮（T02）落地其中的
+    **8 项** ``EA_RABBITMQ_*``；另 5 项 ``EA_WORKER_*`` 属 T08，
+    届时总数为 **57**。
     """
-    assert len(Settings.model_fields) == 44
+    assert len(Settings.model_fields) == 52
 
 
-def test_未来资源的SDK未出现在依赖声明中() -> None:
-    """契约里写到的 SDK **不得**出现在依赖声明里 —— 本阶段只定义、不引入。"""
-    声明 = " ".join(_生产依赖清单()).lower()
+def test_未落地资源的SDK未出现在依赖声明中() -> None:
+    """**尚未落地**的契约资源，其 SDK **不得**出现在依赖声明里。
+
+    **已落地**的资源（``sdk_landed=True``，当前是 ``aio_pika``）
+    反而**必须**出现在依赖声明里 —— 适配器已经落地，依赖却没声明，
+    那就是「代码能跑、装不上」。
+    """
+    # **发行名与导入名不同** —— ``aio-pika``（发行名）↔ ``aio_pika``（导入名）。
+    # 比对前统一把连字符换成下划线，两侧才可比。
+    声明 = " ".join(_生产依赖清单()).lower().replace("-", "_")
 
     for 契约 in FUTURE_RESOURCE_CONTRACTS.values():
-        assert 契约.sdk.lower() not in 声明, (
-            f"{契约.sdk} 出现在依赖声明中 —— 本阶段不应引入"
-        )
+        if 契约.sdk_landed:
+            assert 契约.sdk.lower() in 声明, (
+                f"{契约.sdk} 已落地但不在依赖声明中 —— 装不上去"
+            )
+        else:
+            assert 契约.sdk.lower() not in 声明, (
+                f"{契约.sdk} 出现在依赖声明中 —— 依赖尚未落地，不应引入"
+            )
 
 
 def test_未新增测试栈实例() -> None:

@@ -64,6 +64,7 @@ from pydantic import Field, SecretStr, ValidationError, field_validator, model_v
 from pydantic_core import InitErrorDetails, PydanticCustomError
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from enterprise_agent.infrastructure.rabbitmq.client import parse_rabbitmq_url
 from enterprise_agent.infrastructure.redaction import (
     REDACTED_MASK,
     is_secret_path,
@@ -376,6 +377,7 @@ def _rule_testing_local_only(view: _FieldView) -> str | None:
     for var_name, field_name in (
         ("EA_DATABASE_URL", "database_url"),
         ("EA_REDIS_URL", "redis_url"),
+        ("EA_RABBITMQ_URL", "rabbitmq_url"),
     ):
         if view.has_error(field_name):
             continue
@@ -707,6 +709,32 @@ class Settings(BaseSettings):
     #: 连接空闲多久后发送一次健康检查（秒）；``0`` 表示关闭。
     redis_health_check_interval: int = Field(default=30, ge=0)
 
+    # —— RabbitMQ（Phase 2.0b 切片 B · ADR-0034 D4）——
+    #
+    #: 连接串（含口令）。**整体按机密处理** —— 与数据库 / Redis 连接串
+    #: 同口径：日志、异常栈、配置序列化里只会出现掩码
+    #: （``CLAUDE.md`` §4 红线 11）。
+    #: 留空 = **未启用** RabbitMQ（API 进程不需要它）。
+    #:
+    #: **Worker 进程必须配置** —— 未配置时 Worker 拒绝启动
+    #: （生产化必须显式配置，不能靠默认值蒙混；与 ``EA_DATABASE_URL``
+    #: 在 production 的护栏同一口径）。该检查属 Worker 装配层（T08）。
+    rabbitmq_url: SecretStr | None = None
+    #: 事件交换机名（topic，durable）。
+    rabbitmq_exchange: str = "ea.events"
+    #: Agent Worker 的消费队列名（durable）。
+    rabbitmq_queue: str = "ea.agent.tasks"
+    #: 死信交换机名 —— 消费端 NACK(requeue=False) 的去处。
+    rabbitmq_dead_letter_exchange: str = "ea.events.dlx"
+    #: 死信队列名。
+    rabbitmq_dead_letter_queue: str = "ea.agent.tasks.dlq"
+    #: 每消费者的预取数 —— **公平分发**的关键。
+    rabbitmq_prefetch: int = Field(default=1, ge=1)
+    #: 单次发布（含建连）的超时秒数。
+    rabbitmq_publish_timeout_seconds: float = Field(default=10.0, gt=0)
+    #: AMQP 心跳间隔（秒）；``0`` 表示关闭心跳。
+    rabbitmq_heartbeat_seconds: int = Field(default=30, ge=0)
+
     # —— 健康检查 ——
     #: 单次依赖探测的超时边界（秒）。
     #:
@@ -927,6 +955,29 @@ class Settings(BaseSettings):
         if not raw:
             return None
         parse_redis_url(raw)
+        return value
+
+    @field_validator("rabbitmq_url")
+    @classmethod
+    def _check_rabbitmq_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """校验 RabbitMQ 连接串的**格式**。
+
+        **只校验格式，不校验可达性** —— 与数据库 / Redis 连接串的
+        校验口径一致（ADR-0022 D5 / ADR-0024 D4）：连接串写错必须在启动
+        阶段暴露，但 Broker 此刻是否在线不属于配置层能判断的事。
+
+        校验规则由 :func:`parse_rabbitmq_url` 统一实现 —— 配置层与连接层
+        **共用同一份口径**，避免两处校验悄悄漂移。
+
+        口令在连接串内部，整体由 ``SecretStr`` 承载；异常信息里
+        **不回显连接串本身**，因此口令不会进入日志与异常栈。
+        """
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        parse_rabbitmq_url(raw)
         return value
 
     @model_validator(mode="wrap")

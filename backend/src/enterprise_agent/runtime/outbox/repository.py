@@ -35,7 +35,9 @@ class OutboxEventRecord:
     aggregate_id: uuid.UUID
     event_type: str
     routing_key: str
-    payload: dict[str, Any]
+    payload: dict[str, Any] | str
+    idempotency_key: str | None
+    message_version: int
     status: str
     publish_attempt: int
     last_error: str | None
@@ -53,6 +55,8 @@ def _to_record(obj: OutboxEvent) -> OutboxEventRecord:
         event_type=obj.event_type,
         routing_key=obj.routing_key,
         payload=obj.payload,
+        idempotency_key=obj.idempotency_key,
+        message_version=obj.message_version,
         status=obj.status,
         publish_attempt=obj.publish_attempt,
         last_error=obj.last_error,
@@ -80,12 +84,21 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
         aggregate_id: uuid.UUID,
         event_type: str,
         routing_key: str,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | str,
+        idempotency_key: str | None = None,
+        message_version: int = 1,
     ) -> OutboxEventRecord:
         """登记一条待投递事件（**不提交**）。
 
         调用方与「写 Task 状态」共用同一个 ``transaction()``，
         即得 Outbox 的原子性保证。
+
+        :param payload: 消息载荷 —— **契约的序列化结果**
+            （``TaskDispatchMessage.model_dump_json()``，即一段 JSON 文本），
+            也接受裸 dict（历史调用方）。
+        :param idempotency_key: 业务幂等键；``None`` 表示**不参与去重**
+            （此时该行被部分唯一索引的谓词排除）。
+        :param message_version: 消息契约版本；当前恒为 ``1``。
         """
         obj = OutboxEvent(
             tenant_id=tenant_id,
@@ -94,6 +107,8 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
             event_type=event_type,
             routing_key=routing_key,
             payload=payload,
+            idempotency_key=idempotency_key,
+            message_version=message_version,
             status=OutboxStatus.PENDING.value,
         )
         session.add(obj)

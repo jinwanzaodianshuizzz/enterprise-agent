@@ -164,6 +164,8 @@ def test_现有配置模型的机密字段判定与实际一致() -> None:
 _机密字段样本: dict[str, str] = {
     "database_url": "postgresql://tester:绝密口令@127.0.0.1:5432/db",
     "redis_url": "redis://:绝密口令@127.0.0.1:6379/0",
+    # Phase 2.0b 切片 B · ADR-0034 D4 —— RabbitMQ 连接串。
+    "rabbitmq_url": "amqp://tester:绝密口令@127.0.0.1:5672/",
     # Phase 1.0 · ADR-0026 D7 —— 模型 API Key（无格式校验，故无非法样本）。
     "model_api_key": "绝密口令",
     # Phase 1.1 · ADR-0037 D5 —— 令牌签名密钥（不透明字符串，无非法样本）。
@@ -177,6 +179,7 @@ _机密字段样本: dict[str, str] = {
 _机密字段非法样本: dict[str, str] = {
     "database_url": "mysql://tester:绝密口令@127.0.0.1:3306/db",
     "redis_url": "http://tester:绝密口令@127.0.0.1:6379/0",
+    "rabbitmq_url": "http://tester:绝密口令@127.0.0.1:5672/",
 }
 
 

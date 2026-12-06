@@ -287,6 +287,13 @@ def list_sequences(conn: psycopg.Connection) -> list[CatalogSequence]:
 _SUBJECT_RE = re.compile(r"num_nonnulls\((?P<columns>[^)]*)\)\s*=\s*1")
 _ARRAY_RE = re.compile(r"ARRAY\[(?P<values>[^\]]*)\]")
 _COLUMN_ANY_RE = re.compile(r"(?P<column>\w+)(?:::\w+)?\s*=\s*ANY")
+#: **单值等值形态**：``col = 'VALUE'::text``。
+#:
+#: PostgreSQL 会把**只有一个取值**的 ``IN`` 列表化简成等值比较
+#: （``CHECK (col IN ('A'))`` → ``CHECK ((col = 'A'::text))``）——
+#: 不认这一形态，单值枚举列（如 ``runtime.outbox_event.event_type``）
+#: 就会被解析成 "unknown"，行工厂随即给它填一个**非法**随机值。
+_SINGLE_VALUE_RE = re.compile(r"(?P<column>\w+)(?:::\w+)?\s*=\s*'(?P<value>[^']*)'")
 
 
 def parse_check(definition: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
@@ -305,6 +312,11 @@ def parse_check(definition: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]
     if array and column:
         values = tuple(re.findall(r"'([^']*)'", array.group("values")))
         return "enum", (column.group("column"),), values
+
+    # **单值等值形态** —— 见 _SINGLE_VALUE_RE 的说明。
+    single = _SINGLE_VALUE_RE.search(definition)
+    if single:
+        return "enum", (single.group("column"),), (single.group("value"),)
 
     return "unknown", (), ()
 

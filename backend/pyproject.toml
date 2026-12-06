@@ -24,6 +24,7 @@ requires-python = ">=3.11,<3.12"
 # 注：pydantic-settings 会带入 python-dotenv **传递依赖**（ADR-0021 D3）。
 # 本工程不显式声明它，且配置中 env_file=None —— .env 文件不会被读取。
 dependencies = [
+    "aio-pika>=9,<11",
     "fastapi>=0.115,<1.0",
     "httpx>=0.29",
     "langchain-core>=1.2,<2.0",

@@ -70,6 +70,7 @@ SECTION8_ENUM_BY_COLUMN: dict[str, str] = {
     "runtime.agent_run.status": "Run 状态",
     "knowledge.document.status": "文档状态",
     "runtime.agent_event.event_type": "AgentEvent 类型",
+    "runtime.outbox_event.event_type": "Outbox 事件类型",
     "runtime.agent_task.error_code": "工具错误分类",
     "runtime.agent_run.error_code": "工具错误分类",
     "runtime.tool_execution.error_category": "工具错误分类",
@@ -86,6 +87,7 @@ SECTION8_ENUM_BY_COLUMN: dict[str, str] = {
 DOC_TYPE_TO_CATALOG = {
     "int": "integer",
     "bigint": "bigint",
+    "smallint": "smallint",
     "text": "text",
     "uuid": "uuid",
     "jsonb": "jsonb",

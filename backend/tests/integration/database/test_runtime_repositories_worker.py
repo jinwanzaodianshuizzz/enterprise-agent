@@ -33,6 +33,7 @@ from enterprise_agent.runtime.checkpoint.repository import (
     CheckpointRefRepository,
     CheckpointRunRefRepository,
 )
+from enterprise_agent.runtime.messaging.contracts import OutboxEventType
 from enterprise_agent.runtime.outbox.models import OutboxStatus
 from enterprise_agent.runtime.outbox.repository import OutboxRepository
 from enterprise_agent.runtime.task.models import TaskStatus
@@ -239,8 +240,8 @@ async def test_写任务状态与写Outbox事件同事务成立(
             tenant_id=tenant.id,
             aggregate_type="agent_task",
             aggregate_id=task.id,
-            event_type="TASK_STARTED",
-            routing_key="task.started",
+            event_type=OutboxEventType.TASK_CREATED.value,
+            routing_key="task.created",
             payload={"task_id": str(task.id)},
         )
 
@@ -250,7 +251,7 @@ async def test_写任务状态与写Outbox事件同事务成立(
         assert found.status == TaskStatus.RUNNING.value
 
         pending = await outbox_repo.list_pending(session)
-        assert [e.event_type for e in pending] == ["TASK_STARTED"]
+        assert [e.event_type for e in pending] == [OutboxEventType.TASK_CREATED.value]
         assert pending[0].status == OutboxStatus.PENDING.value
 
 
@@ -300,8 +301,8 @@ async def test_Outbox写失败时任务状态一并回滚(
                 tenant_id=uuid.uuid4(),
                 aggregate_type="agent_task",
                 aggregate_id=task_id,
-                event_type="TASK_STARTED",
-                routing_key="task.started",
+                event_type=OutboxEventType.TASK_CREATED.value,
+                routing_key="task.created",
                 payload={"task_id": str(task_id)},
             )
 

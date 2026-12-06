@@ -89,7 +89,7 @@ def test_check约束集合与设计文档一致(conn: psycopg.Connection) -> Non
 
 
 def test_check约束数量符合预期() -> None:
-    assert len(ENUM_CHECKS) == 49
+    assert len(ENUM_CHECKS) == 50
     assert len(SUBJECT_CHECKS) == 3
 
 

@@ -1,24 +1,38 @@
-"""未来基础设施资源的**接入契约**（本阶段只定义，不实现）。
+"""基础设施资源的**接入契约**（RabbitMQ 已落地，Milvus / MinIO 预留）。
 
-（Phase 0.6-01 · EA-0601-T08 · Issue #70）
+（Phase 0.6-01 · EA-0601-T08 · Issue #70；RabbitMQ 于 Phase 2.0b
+切片 B · EA-2B0-T02 落地）
 
-**为什么要有这个模块**：规格 §4.2 把「将来接入 RabbitMQ / Milvus / MinIO
+**为什么要有这个模块**：规格 §4.2 把「接入 RabbitMQ / Milvus / MinIO
 时必须满足什么」写成了文档里的约定 —— 文档不会阻止任何人重新发明
 「谁建、谁持有、谁释放、失败怎么办」。本模块把这些约定变成**仓库里
-可评审、可断言的数据**：将来落地时，契约条款就是实现与评审的对照表。
+可评审、可断言的数据**：落地时，契约条款就是实现与评审的对照表。
 
-**本阶段刻意不做的事**（票面硬约束）：
+**当前落地状态**：
 
-* **不实现**任何客户端 —— 没有 ``RabbitMQResource`` / ``MilvusResource``
-  / ``MinIOResource``；
-* **不引入**任何第三方依赖（``aio-pika`` / ``pymilvus`` / ``minio``
-  仍然不在依赖声明里）；
-* **不新增**配置项、环境变量模板条目、测试栈实例。
+============  ==============  ==========================
+资源          SDK              状态
+============  ==============  ==========================
+``rabbitmq``  ``aio_pika``     **已落地**（``sdk_landed=True``）
+``milvus``    ``pymilvus``     预留
+``minio``     ``minio``        预留
+============  ==============  ==========================
+
+**已落地的资源仍留在本表** —— 契约不是「待办清单」，而是**形状定义**：
+它描述「这类资源必须长什么样」，与该资源是否已经落地无关。
+``sdk_landed`` 只影响**架构守卫的越界判定**：依赖尚未落地时不参与判定
+（不误报），落地后转为**受限条目**（import 只允许出现在 ``owner_path`` 下）。
+
+**仍未做的事**：
+
+* **不实现** ``MilvusResource`` / ``MinIOResource``；
+* **不引入** ``pymilvus`` / ``minio`` 依赖；
+* **不新增**这两类资源的配置项、环境变量模板条目、测试栈实例。
 
 **为什么不放在 ``lifecycle.py``**：那个模块讲的是「已被生命周期管理的
-资源」的通用协议；本模块讲的是**尚未接入**的资源将来必须满足的形状。
-两者是「已接入的怎么管」与「将接入的怎么长」的区别，混在一起会让
-通用协议背上尚未存在的具体资源。
+资源」的通用协议；本模块讲的是「这一类资源必须满足的形状」。
+两者是「怎么管」与「长什么样」的区别，混在一起会让通用协议背上
+具体资源的细节。
 
 **为什么契约住在基础设施层**：契约描述的是**基础设施客户端**的形状 ——
 谁创建、谁持有、谁释放、测试怎么隔离。定义方与实现方同层（与
@@ -56,6 +70,10 @@ class ResourceContract:
     * ``test_isolation_unit`` —— 测试隔离单位（``collection`` /
       ``bucket`` / ``None``）。
     * ``rules`` —— 契约条款文本，**供评审直接阅读**。
+    * ``sdk_landed`` —— **依赖是否已落地**。``False`` 时该 SDK 只是
+      「将来要用的预留条目」，不参与架构守卫的越界判定（依赖都还没装，
+      自然不会有人 import 它 —— 不误报）；``True`` 时它是**已落地受限条目**，
+      import 只允许出现在 ``owner_path`` 下。
     """
 
     name: str
@@ -70,6 +88,7 @@ class ResourceContract:
     lazy_connect_exception: bool = False
     separate_from_builtin_minio: bool = False
     test_isolation_unit: str | None = None
+    sdk_landed: bool = False
 
 
 #: **HEALTH_CHECK_COMMON_CLAUSES**（规格 §13.2）—— 适用于**全部**未来资源。
@@ -99,6 +118,11 @@ FUTURE_RESOURCE_CONTRACTS: dict[str, ResourceContract] = {
         release_order=("channel", "connection"),
         lazy_connect=False,
         lazy_connect_exception=True,
+        # **已落地**（Phase 2.0b 切片 B · EA-2B0-T02）——
+        # ``aio_pika`` 进入生产依赖，适配器已在 ``infrastructure/rabbitmq/``
+        # 落地。SDK 归属表据此把该条目从「预留」转为「已落地受限条目」，
+        # 规则五开始对它做越界判定（ADR-0034 D3）。
+        sdk_landed=True,
         rules=(
             "进程级持有**一个**鲁棒连接；连接由资源负责关闭",
             "**Channel 不进程级共享** —— 由使用方在自己的作用域内创建并关闭"

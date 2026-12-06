@@ -73,6 +73,20 @@ _新增唯一 = re.compile(
     re.DOTALL,
 )
 
+#: ``ALTER TABLE ... ADD CONSTRAINT <name> CHECK (<predicate>)``
+#:
+#: **Phase 2.0b 切片 B（V0003）引入** —— 给既有表补 CHECK 枚举
+#: （如 ``runtime.outbox_event.event_type``）走的是 ``ALTER TABLE``，
+#: 解析器必须认识它，否则该 CHECK 会被误判成「ORM 声明了但 DDL 没有」。
+#:
+#: 谓词**非贪婪**匹配到「右括号 + 分号」为止 ——
+#: ``CHECK (col IN ('A'))`` 的谓词体是 ``col IN ('A')``，
+#: 尾随的那个右括号属于 CHECK 本身。
+_新增检查 = re.compile(
+    r"ALTER TABLE\s+(\w+)\.(\w+)\s+ADD CONSTRAINT\s+(\w+)\s+CHECK\s*\((.*?)\)\s*;",
+    re.DOTALL,
+)
+
 #: ``ALTER TABLE ... DROP CONSTRAINT <name>``（``IF EXISTS`` 可选）
 #:
 #: 删列前**必须**先删依赖该列的外键约束 —— 顺序反了脚本本身就会失败。
@@ -349,6 +363,8 @@ def _应用alter语句(脚本: str, 表集合: dict[str, DdlTable]) -> None:
         动作们.append((匹配.start(), "新增列", 匹配.groups()))
     for 匹配 in _新增唯一.finditer(脚本):
         动作们.append((匹配.start(), "新增唯一", 匹配.groups()))
+    for 匹配 in _新增检查.finditer(脚本):
+        动作们.append((匹配.start(), "新增检查", 匹配.groups()))
     for 匹配 in _删除列.finditer(脚本):
         动作们.append((匹配.start(), "删除列", 匹配.groups()))
     for 匹配 in _延后外键.finditer(脚本):
@@ -361,6 +377,8 @@ def _应用alter语句(脚本: str, 表集合: dict[str, DdlTable]) -> None:
             _加列(表集合, *参数)
         elif 动作 == "新增唯一":
             _加唯一(表集合, *参数)
+        elif 动作 == "新增检查":
+            _加检查(表集合, *参数)
         elif 动作 == "删除列":
             _删列(表集合, *参数)
         else:
@@ -442,6 +460,35 @@ def _加唯一(
     )
 
 
+def _加检查(
+    表集合: dict[str, DdlTable], schema: str, 表名: str, 约束名: str, 谓词: str
+) -> None:
+    """加一条 CHECK 约束（``ADD CONSTRAINT ... CHECK``）。
+
+    **已存在则跳过** —— 幂等脚本的语义（``DO`` 块做存在性判断），
+    重复执行不会产生第二条同名约束。
+    """
+    键 = f"{schema}.{表名}"
+    表 = 表集合.get(键)
+    if 表 is None:
+        return
+    if any(检查.name == 约束名 for 检查 in 表.checks):
+        return
+    _替换表(
+        表集合,
+        键,
+        DdlTable(
+            schema=表.schema,
+            name=表.name,
+            columns=表.columns,
+            primary_key=表.primary_key,
+            uniques=表.uniques,
+            foreign_keys=表.foreign_keys,
+            checks=(*表.checks, _解析检查(约束名, 谓词)),
+        ),
+    )
+
+
 def _删列(表集合: dict[str, DdlTable], schema: str, 表名: str, 列名: str) -> None:
     """删一列 —— **连带摘掉引用该列的唯一约束与外键**。
 
@@ -517,6 +564,7 @@ def 归一化DDL类型(type_sql: str) -> str:
         "int": "Integer",
         "integer": "Integer",
         "bigint": "BigInteger",
+        "smallint": "SmallInteger",
         "boolean": "Boolean",
         "timestamptz": "DateTime(tz)",
     }

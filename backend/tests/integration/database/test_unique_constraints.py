@@ -3,9 +3,11 @@
 覆盖：
 
 * 普通 UNIQUE 约束（单列 / 复合）—— 设计文档逐条列出的 25 条；
-* 部分唯一索引 —— 15 条，其中重点是：
+* 部分唯一索引 —— 16 条，其中重点是：
   * ``runtime.session_lock`` 的 ``UNIQUE (session_id) WHERE released_at IS NULL``
     （一个 Session 只能有一个活动 Run）；
+  * ``runtime.outbox_event`` 的 ``UNIQUE (tenant_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL``（Outbox 业务幂等键）；
   * ``app.agent_config`` / ``app.prompt_template`` 的**成对**部分唯一索引
     （NULL 语义 = 全局，§2.7 模式一）；
   * ``app.tool_permission`` / ``app.knowledge_permission`` /
@@ -122,7 +124,7 @@ def test_部分唯一索引集合与设计文档一致(conn: psycopg.Connection)
 
 def test_唯一约束数量符合预期() -> None:
     assert len(PLAIN_UNIQUES) == 27
-    assert len(PARTIAL_UNIQUES) == 15
+    assert len(PARTIAL_UNIQUES) == 16
 
 
 # --------------------------------------------------------------------------------------

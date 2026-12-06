@@ -32,6 +32,7 @@ from sqlalchemy.types import (
     DateTime,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     Uuid,
@@ -94,6 +95,8 @@ def normalize_pg_type(type_text: str) -> str:
         return "integer"
     if 文本 in ("bigint", "int8"):
         return "bigint"
+    if 文本 in ("smallint", "int2"):
+        return "smallint"
     if 文本 == "boolean":
         return "boolean"
     if 文本 == "numeric":
@@ -122,6 +125,10 @@ def normalize_orm_type(type_obj: Any) -> str:
         return "text"
     if isinstance(type_obj, BigInteger):
         return "bigint"
+    # **SmallInteger 必须排在 Integer 之前** —— 它是 Integer 的子类，
+    # 先判 Integer 会把 smallint 归成 integer（消息契约版本列）。
+    if isinstance(type_obj, SmallInteger):
+        return "smallint"
     if isinstance(type_obj, Integer):
         return "integer"
     if isinstance(type_obj, Numeric):
@@ -166,6 +173,9 @@ _ORM_IN_RE = re.compile(r"^(\w+)\s+IN\s+\((.*)\)$", re.IGNORECASE | re.DOTALL)
 #: PostgreSQL 把 ``IN`` 列表改写成 ``列 = ANY (ARRAY[...])``。
 _PG_ANY_RE = re.compile(r"^\(?\s*(\w+)\s*(?:::\w+)?\s*=\s*ANY\s*\(", re.IGNORECASE)
 
+#: PostgreSQL 把**单值** ``IN`` 列表化简成等值比较 ``列 = '值'::text``。
+_PG_SINGLE_RE = re.compile(r"^\(?\s*(\w+)\s*(?:::\w+)?\s*=\s*'([^']*)'", re.IGNORECASE)
+
 #: 数组字面量里的取值（含 ``::text`` 标注）。
 _PG_VALUE_RE = re.compile(r"'([^']*)'(?:::\w+)?")
 
@@ -173,11 +183,13 @@ _PG_VALUE_RE = re.compile(r"'([^']*)'(?:::\w+)?")
 def extract_check_values(predicate: str) -> tuple[str, tuple[str, ...]]:
     """从 CHECK 谓词里提取取值清单。
 
-    支持三种形态：
+    支持四种形态：
 
     * ORM 侧：``status IN ('A', 'B')``；
     * PostgreSQL 侧：``CHECK ((status = ANY (ARRAY['A'::text, 'B'::text])))``；
-    * PostgreSQL 侧的裸谓词：``status = ANY (ARRAY[...])``。
+    * PostgreSQL 侧的裸谓词：``status = ANY (ARRAY[...])``；
+    * PostgreSQL 侧的**单值等值**形态：``status = 'A'::text``
+      （PG 会把只有一个取值的 ``IN`` 列表化简成这一形态）。
 
     两种形态返回的取值清单**顺序一致**时才算一致 —— 守卫比对的是集合，
     但提取函数保持原有顺序，顺序差异由调用方以集合方式比较。
@@ -208,6 +220,12 @@ def extract_check_values(predicate: str) -> tuple[str, tuple[str, ...]]:
         if 结束 != -1:
             取值 = tuple(_PG_VALUE_RE.findall(数组[:结束]))
             return (匹配.group(1), 取值)
+
+    # **单值等值形态** —— PostgreSQL 把只有一个取值的 ``IN`` 列表化简成
+    # ``列 = '值'::text``（见 :data:`_PG_SINGLE_RE` 的说明）。
+    匹配 = _PG_SINGLE_RE.match(文本)
+    if 匹配 is not None:
+        return (匹配.group(1), (匹配.group(2),))
 
     return ("", ())
 

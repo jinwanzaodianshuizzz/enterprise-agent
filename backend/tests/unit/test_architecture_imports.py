@@ -150,9 +150,11 @@ SDK归属表: dict[str, SDK归属] = {
 # 派生 —— 契约是「将来接入时必须满足什么」的唯一评审点，
 # 两处各写一份必然漂移（契约改了归属路径，守卫表却没改）。
 #
-# 依赖尚未落地 → ``已落地=False`` → 不参与越界判定，也不算「未登记」。
+# 依赖尚未落地 → ``已落地=False`` → 不参与越界判定，也不算「未登记」；
+# 依赖已落地（``sdk_landed=True``）→ **受限条目** → import 只允许出现在
+# 契约登记的归属路径下（Phase 2.0b 切片 B：``aio_pika`` 落地）。
 for _契约 in FUTURE_RESOURCE_CONTRACTS.values():
-    SDK归属表[_契约.sdk] = SDK归属(_契约.sdk, _契约.owner_path, 已落地=False)
+    SDK归属表[_契约.sdk] = SDK归属(_契约.sdk, _契约.owner_path, 已落地=_契约.sdk_landed)
 
 #: 工程**内部**的顶层包名 —— 不属于第三方 SDK。
 内部顶层包 = frozenset({"enterprise_agent", "apps"})
@@ -1150,6 +1152,48 @@ def test_规则五_组合层import_redis被检出(tmp_path: Path) -> None:
     assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
 
 
+def test_规则五_组合层import_aio_pika被检出(tmp_path: Path) -> None:
+    """反例：组合层（``apps/``）import ``aio_pika`` → 检出。
+
+    **Phase 2.0b 切片 B · ADR-0034 D3 第 2 条** —— Worker 消费代码
+    一律经 ``runtime/ports/`` 的窄接口拿消息能力，不得直接 import SDK。
+    """
+    路径 = _写临时文件(
+        tmp_path / "apps" / "agent_worker" / "bad.py",
+        "bad.py",
+        "import aio_pika\n",
+    )
+
+    违规 = 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
+
+    assert 违规, "组合层 import aio_pika 未被检出"
+
+
+def test_规则五_业务包import_aio_pika被检出(tmp_path: Path) -> None:
+    """反例：业务包（``runtime/``）import ``aio_pika`` → 检出。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "bad.py",
+        "bad.py",
+        "from aio_pika import connect_robust\n",
+    )
+
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8"))
+
+
+def test_规则五_基础设施rabbitmq目录import_aio_pika不违规(tmp_path: Path) -> None:
+    """正例：``infrastructure/rabbitmq/`` import ``aio_pika`` → 放行。
+
+    这是 ``aio_pika`` 的**唯一合法归属**（ADR-0034 D3）。
+    """
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "infrastructure" / "rabbitmq" / "ok.py",
+        "ok.py",
+        "import aio_pika\n",
+    )
+
+    assert 规则五_SDK归属唯一(路径, 路径.read_text(encoding="utf-8")) == []
+
+
 def test_规则五_其它基础设施子包import_redis被检出(tmp_path: Path) -> None:
     """反例：``infrastructure/database/`` import ``redis`` → 检出。
 
@@ -1963,13 +2007,33 @@ def test_规则五_预留条目与未来资源契约一一对应() -> None:
     **为什么这是一条断言而不是约定**：两处各写一份必然漂移 ——
     契约改了归属路径而守卫表没改，越界判定就会指向错误的目录。
     """
-    契约SDK = {契约.sdk for 契约 in FUTURE_RESOURCE_CONTRACTS.values()}
+    契约 = list(FUTURE_RESOURCE_CONTRACTS.values())
+    未落地契约SDK = {项.sdk for 项 in 契约 if not 项.sdk_landed}
     预留SDK = {条目.SDK for 条目 in SDK归属表.values() if not 条目.已落地}
 
-    assert 预留SDK == 契约SDK, (
+    assert 预留SDK == 未落地契约SDK, (
         "预留条目与未来资源接入契约不一致 —— "
-        f"契约: {sorted(契约SDK)}，预留条目: {sorted(预留SDK)}"
+        f"未落地契约: {sorted(未落地契约SDK)}，预留条目: {sorted(预留SDK)}"
     )
+
+
+def test_规则五_已落地契约条目转为受限条目() -> None:
+    """**已落地**的契约条目必须转成「已落地受限条目」。
+
+    依赖落地前它是「预留」（不参与越界判定）；落地后必须转成
+    「受限」—— import 只允许出现在契约登记的归属路径下
+    （Phase 2.0b 切片 B · ADR-0034 D3）。
+    """
+    for 契约 in FUTURE_RESOURCE_CONTRACTS.values():
+        条目 = SDK归属表.get(契约.sdk)
+        assert 条目 is not None, f"{契约.sdk} 未登记在 SDK 归属表中"
+        assert 条目.已落地 is 契约.sdk_landed, (
+            f"{契约.sdk} 的「已落地」标记与契约不一致"
+        )
+        if 契约.sdk_landed:
+            assert 条目.归属路径段 == 契约.owner_path, (
+                f"{契约.sdk} 的归属路径与契约不一致"
+            )
 
     # 归属路径也必须一致 —— 不只是 SDK 名字对得上。
     for 契约 in FUTURE_RESOURCE_CONTRACTS.values():

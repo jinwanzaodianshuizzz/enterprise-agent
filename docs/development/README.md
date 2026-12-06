@@ -35,7 +35,7 @@
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
-| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ⬜ 待实施（规格已就绪） |
+| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | 🔶 第 1 轮已落地（T01 / T02 / T04 / T06，2026-12-06）；余 6 票待实施 |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -110,6 +110,31 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 > 收口并实施**：引用行去 `run_id`，Run 关系移到 `runtime.execution_checkpoint_run_ref`，
 > **跨 Run 复用由「冲突」改为「允许」**（同一个 checkpoint 属于**另一个任务**时
 > 仍是冲突）。下文的「Phase 2.0 前置」小节即该裁决的落地记录。
+
+### Phase 2.0b · 切片 B · 第 1 轮（T01 / T02 / T04 / T06 · 2026-12-06）
+
+切片 B 的**第 1 轮**（四票互不依赖，可并行）全部实施完毕：
+
+| 票 | 内容 | 落点 |
+|---|---|---|
+| `EA-2B0-T01` | 消息契约（事件类型枚举 + 版本字段 + pydantic 模型） | `runtime/messaging/contracts.py` |
+| `EA-2B0-T02` | RabbitMQ 适配器 + **`aio-pika` 引入** | `infrastructure/rabbitmq/` + 8 项 `EA_RABBITMQ_*` 配置 |
+| `EA-2B0-T04` | `V0003` Schema 变更（业务幂等键 + 事件类型枚举 + 消息版本） | `scripts/sql/V0003__*.sql` + `runtime/outbox/models.py` |
+| `EA-2B0-T06` | Lease Manager（执行权编排 —— `fencing_token` 终于有了生产者） | `runtime/worker/lease_manager.py` |
+
+**三项连锁口径变化**（务必与代码同步看）：
+
+1. **`outbox_event.event_type` 由自由 Text 收敛为 CHECK 枚举** —— 取值域只剩
+   `TASK_CREATED`（与 `OutboxEventType` 逐字、含顺序一致）。
+   **存量用例里凭空写的 `TASK_STARTED` 已被 CHECK 拒绝** —— 那从来不是合法取值，
+   此前没有 CHECK 才没暴露；
+2. **配置项总数 44 → 52** —— 本轮落地规格 §12 的 8 项 `EA_RABBITMQ_*`；
+   T08 落地另 5 项 `EA_WORKER_*` 后为 **57**（与规格 §12 的终值一致）；
+3. **`aio_pika` 在 SDK 归属表里从「预留」转为「已落地受限条目」** ——
+   规则五开始对它做越界判定（`infrastructure/rabbitmq/` 之外的 import 一律判失败），
+   `apps/` 同样在判定范围内。
+
+**落地差异与遗留项**见票据文档「一·五 · 第 1 轮实施记录」。
 
 ### Phase 2.0 前置 · 三项待决项收口（已落地 2026-12-06）
 
@@ -295,7 +320,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
-| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，待实施**（2026-12-06） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，实施中**（2026-12-06；第 1 轮已落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |

@@ -16,12 +16,12 @@
 
 | 内部编号 | 标题 | 阻塞于（Blocked by） | 落地层次 | 实现状态 |
 |---|---|---|---|---|
-| `EA-2B0-T01` | 消息契约模型与事件类型枚举 | 无（可立即开始） | Runtime | ⬜ 未开始 |
-| `EA-2B0-T02` | RabbitMQ 基础设施适配器 + `aio-pika` 引入 | 无（可立即开始） | Infrastructure | ⬜ 未开始 |
+| `EA-2B0-T01` | 消息契约模型与事件类型枚举 | 无（可立即开始） | Runtime | ✅ 已实施 |
+| `EA-2B0-T02` | RabbitMQ 基础设施适配器 + `aio-pika` 引入 | 无（可立即开始） | Infrastructure | ✅ 已实施 |
 | `EA-2B0-T03` | MQ 窄接口（Ports） | T01、T02 | Runtime | ⬜ 未开始 |
-| `EA-2B0-T04` | `V0003` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ⬜ 未开始 |
+| `EA-2B0-T04` | `V0003` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ✅ 已实施 |
 | `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ⬜ 未开始 |
-| `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ⬜ 未开始 |
+| `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06 | 组合层 / Runtime | ⬜ 未开始 |
 | `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
 | `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ⬜ 未开始 |
@@ -63,6 +63,44 @@
 | 3 | T07 | 消费循环，依赖 T03 / T05 / T06 |
 | 4 | T08、T09 | 配置装配与测试栈 |
 | 5 | T10 | 文档回填 |
+
+---
+
+## 一·五 · 第 1 轮实施记录（2026-12-06）
+
+**第 1 轮四票（T01 / T02 / T04 / T06）全部实施完毕。** 下面是本轮的
+**落地差异**（超出票面文件清单的部分，均给出理由）与**遗留项**。
+
+### 落地差异（超出票面文件清单的部分）
+
+| 票 | 额外触及的文件 | 理由 |
+|---|---|---|
+| T02 | `infrastructure/config/settings.py`、`backend/.env.example` | 票面要求「同步**配置项数量断言**」—— `EA_RABBITMQ_URL` 等配置项必须先存在，断言才有意义。**本轮落地规格 §12 的 8 项 `EA_RABBITMQ_*`**；另 5 项 `EA_WORKER_*` 属 T08（届时总数 **52 → 57**，与规格 §12 一致） |
+| T04 | `runtime/outbox/repository.py` | 票面测试要求「同一 `(tenant_id, idempotency_key)` 重复 **`append`** → 冲突」—— `append` 不接受幂等键，这条要求根本无法验证 |
+| T04 | `tests/_support/ddl.py` | 离线 DDL 解析器只认 `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE`，不认 `... CHECK` —— V0003 的 CHECK 会被误判成「ORM 声明了但 DDL 没有」 |
+| T04 | `tests/integration/database/catalog.py`、`orm_guard.py` | **PostgreSQL 把单值 `IN` 列表化简成 `= '值'`**（`IN ('A')` → `= 'A'::text`）。两处 CHECK 解析器只认 `= ANY (ARRAY[...])`，会把 `outbox_event.event_type` 解析成「未知」—— 行工厂随即给它填**非法**随机值 |
+| T04 | `docs/database/database-design.md`、`design_spec.py`、两处**数量断言** | 设计文档是数据库结构的**事实来源**；新增两列 + CHECK 枚举 + 部分唯一索引必须同步登记，否则结构守卫立刻变红 |
+| T06 | `runtime/worker/repository.py` | 「**已过期**的租约不得续租」需要写进 UPDATE 的 WHERE —— 先读后判留竞态窗口（读时未过期、写时已过期） |
+
+### 存量测试的连带修正
+
+* `tests/integration/database/test_runtime_repositories_worker.py` —— 原用
+  `event_type="TASK_STARTED"`（**从来不是合法取值**，此前无 CHECK 才没暴露）。
+  `event_type` 收敛为枚举后必须改为 `TASK_CREATED`。
+* `tests/unit/test_architecture_imports.py` —— 「预留条目 ↔ 未来资源契约」
+  断言的口径从「契约里的 SDK 全是预留」改为「**未落地**的契约 SDK 才是预留」
+  （`aio_pika` 已落地并转为**受限条目**）。
+* `tests/unit/test_future_resource_contracts.py` —— 「未来资源的 SDK 未出现在
+  依赖声明中」拆成两半：**已落地**的必须在依赖声明里，**未落地**的必须不在。
+
+### 遗留项（属后续票，不在本轮）
+
+* **MQ 窄接口**（T03）与 **Outbox Publisher**（T05）—— 本轮只落了消息**契约**
+  与基础设施**适配器**，两者的连接件（端口协议与投递器）属第 2 轮；
+* **Worker 进程的装配**（T08）—— `RabbitMQResource` **尚未进入任何角色的
+  资源集合**（`infrastructure/resource_sets.py` 未改）：本轮只落地适配器本身；
+* **测试栈 `rabbitmq-test` 实例**（T09）—— 本轮的 RabbitMQ 用例全部是
+  **单元级**（假连接）；真实 Broker 的往返（连接 / 发布 / 确认 / 消费）待 T09。
 
 ---
 

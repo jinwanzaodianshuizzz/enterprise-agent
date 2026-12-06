@@ -263,6 +263,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | Run 状态 | `PENDING` / `RUNNING` / `WAITING_APPROVAL` / `SUCCEEDED` / `FAILED` / `CANCELLED` / `LOST` | §9.1 行 975–983 |
 | 文档状态 | `UPLOADED` / `PARSING` / `PARSED` / `CHUNKING` / `EMBEDDING` / `INDEXING` / `PUBLISHED` / `FAILED` / `DELETED` | §10.3 行 1178–1188 |
 | AgentEvent 类型 | `TASK_CREATED` / `TASK_STARTED` / `TASK_COMPLETED` / `TASK_FAILED` / `TASK_CANCELLED` / `EXECUTION_PROGRESS` / `LLM_STARTED` / `LLM_COMPLETED` / `RETRIEVAL_STARTED` / `RETRIEVAL_COMPLETED` / `TOOL_STARTED` / `TOOL_COMPLETED` / `APPROVAL_REQUIRED` / `APPROVAL_COMPLETED` / `MESSAGE_DELTA` / `MESSAGE_COMPLETED` / `ERROR` | §11.1 行 1295–1313 |
+| Outbox 事件类型 | `TASK_CREATED` | ADR-0034 D5 |
 | 风险等级 | `LOW` / `MEDIUM` / `HIGH` / `CRITICAL` | §6.2 行 802–807 |
 | 工具错误分类 | `VALIDATION_ERROR` / `AUTHENTICATION_ERROR` / `PERMISSION_DENIED` / `APPROVAL_REQUIRED` / `RESOURCE_NOT_FOUND` / `RATE_LIMITED` / `TIMEOUT` / `UPSTREAM_ERROR` / `INTERNAL_ERROR` | ADR-0010 |
 | Worker Pool 类型 | `agent` / `tool` / `rag` / `maintenance` | §9.3 行 999–1007 |
@@ -615,19 +616,24 @@ psql -f scripts/init_db.sql
 | `tenant_id` | `uuid` | NOT NULL | — | | 【已裁决】ADR-0015 二 |
 | `aggregate_type` | `text` | NOT NULL | — | 聚合根类型（`task` / `run` / …） | 【推导】 |
 | `aggregate_id` | `uuid` | NOT NULL | — | 聚合根 ID | 【推导】 |
-| `event_type` | `text` | NOT NULL | — | 事件类型 | 【推导】 |
+| `event_type` | `text` | NOT NULL | — | 事件类型（取值见 §8「Outbox 事件类型」） | 【已裁决】ADR-0034 D5 |
 | `routing_key` | `text` | NOT NULL | — | 目标 RabbitMQ 队列（`agent.queue` / `tool.queue` / `rag.queue` / `maintenance.queue`） | 【基线】§9.3 行 1010–1027 |
-| `payload` | `jsonb` | NOT NULL | — | 消息载荷 | 【推导】 |
+| `payload` | `jsonb` | NOT NULL | — | 消息载荷（**契约的序列化结果**，非裸 dict） | 【已裁决】ADR-0029 D2 |
+| `idempotency_key` | `text` | 可空 | — | 业务幂等键；非空时受部分唯一索引约束 | 【已裁决】ADR-0034 D5 |
+| `message_version` | `smallint` | NOT NULL | `1` | 消息契约版本号 | 【已裁决】ADR-0034 D5 |
 | `status` | `text` | NOT NULL | `'PENDING'` | `PENDING` / `PUBLISHED` / `FAILED` | 【已裁决】§2.2 R9 |
 | `publish_attempt` | `int` | NOT NULL | `0` | 发布尝试次数 | 【推导】 |
 | `last_error` | `text` | 可空 | — | 最近一次发布失败原因 | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 | `published_at` | `timestamptz` | 可空 | — | 发布成功时刻 | 【基线】§14.1 行 1579 |
 
+- **唯一约束**：**部分唯一索引** `UNIQUE (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL` —— 同一租户下同一业务键只登记一条 Outbox 事件（【已裁决】ADR-0034 D5）；谓词把「不提供业务键」的行排除在外
 - **索引**：**(部分)** `WHERE published_at IS NULL` ON `(created_at)` —— Outbox Publisher 的扫描路径（基线 §14.1 行 1573–1579）
 - **写入约束**：Outbox 插入必须与业务状态更新在同一事务内（基线 §14.1 行 1563–1571）
 
 **已裁决 · §2.2 R9**：**保留** `status`。显式状态便于区分「永久失败」与「待重试」，`published_at` 仅表示是否已成功发布。
+
+**已裁决 · ADR-0034 D5**：`event_type` 由**自由 Text** 收敛为 **CHECK 枚举**（取值清单与 `runtime.messaging.contracts.OutboxEventType` **逐字、含顺序**一致，枚举是唯一来源）；新增 `idempotency_key` + `message_version` 两列，落库脚本 `scripts/sql/V0003__outbox_event_idempotency_and_contract.sql`。
 
 ---
 

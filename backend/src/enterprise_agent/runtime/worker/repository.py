@@ -222,6 +222,15 @@ class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
         **过期 Worker 不得续租**（CLAUDE.md §5.9）：``fencing_token``
         不匹配说明本 Worker 的租约代次已过期，受影响行数为 ``0``，
         调用方据此判定续租失败。
+
+        **已过期的租约也不得续租** —— 条件里带
+        ``expires_at > heartbeat_at``：续租就是「复活」，
+        让一个已经失权的 Worker 重新拿到执行权，正是 fencing token
+        要防的事。
+
+        **过期判定写在 UPDATE 的 WHERE 里**（而不是先读后判）——
+        条件更新是原子的，「先读后写」在两者之间留出竞态窗口：
+        读的时候还没过期，写的时候已经过期了。
         """
         result = await session.execute(
             update(WorkerLease)
@@ -229,6 +238,7 @@ class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
                 WorkerLease.id == lease_id,
                 WorkerLease.fencing_token == fencing_token,
                 WorkerLease.released_at.is_(None),
+                WorkerLease.expires_at > heartbeat_at,
             )
             .values(expires_at=expires_at, heartbeat_at=heartbeat_at)
         )
