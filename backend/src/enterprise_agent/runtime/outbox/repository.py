@@ -127,6 +127,39 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
         )
         return [_to_record(row) for row in result.scalars().all()]
 
+    async def claim_pending(
+        self, session: AsyncSession, *, limit: int = 100
+    ) -> list[OutboxEventRecord]:
+        """**锁定**并取出一批待投递事件（``FOR UPDATE SKIP LOCKED``）。
+
+        **与 :meth:`list_pending` 的区别是「锁」** —— ``list_pending`` 只是
+        ``SELECT``，多个投递器实例会捞到**同一批**事件，各投一遍（重复投递）。
+        本方法加行级锁，且**跳过已被锁定的行**：多个投递器实例
+        **各取各的**，互不阻塞、互不重复（规格 §8.1 · D3）。
+
+        **为什么不加「认领列」**（``claimed_by`` / ``claimed_at``）——
+        那要改表结构，而 ``SKIP LOCKED`` 已经能给出同样的互斥效果；
+        本切片**不引入**认领列（规格 §16.2）。
+
+        **锁的寿命由事务边界决定** —— 行锁在事务提交 / 回滚时释放。
+        因此本方法**必须在事务内调用**：锁不住就等于没锁。
+        投递器把「抢占 → 投递 → 标记」放在**同一个事务**里
+        （规格 §8.2），正是这个道理。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**；
+            调用方需保证处于事务中，否则行锁立即释放。
+        :param limit: 本批最多取多少条。
+        :return: 已锁定的待投递事件（按创建时间排序）。
+        """
+        result = await session.execute(
+            select(OutboxEvent)
+            .where(OutboxEvent.status == OutboxStatus.PENDING.value)
+            .order_by(OutboxEvent.created_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return [_to_record(row) for row in result.scalars().all()]
+
     async def mark_published(
         self, session: AsyncSession, event_id: uuid.UUID, *, published_at: datetime
     ) -> bool:

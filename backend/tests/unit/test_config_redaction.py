@@ -27,6 +27,7 @@ from enterprise_agent.infrastructure.redaction import (
     is_secret_field,
     is_secret_path,
     redact_connection_url,
+    redact_connection_urls_in_text,
     redacted_view,
 )
 from enterprise_agent.infrastructure.redis import client as redis_client
@@ -117,6 +118,42 @@ def test_脱敏函数永不抛异常() -> None:
     """脱敏出口用于诊断 —— 任何输入都不能让它自己抛出裸异常。"""
     for 候选 in ("", "   ", "://", "redis://", "redis://:@", "not a url at all", "a" * 500):
         脱敏 = redact_connection_url(候选)
+        assert isinstance(脱敏, str)
+
+
+def test_文本里的连接串被脱敏() -> None:
+    """文本中夹带的连接串 → 逐个换成脱敏形态，口令不外泄。"""
+    脱敏 = redact_connection_urls_in_text(
+        "连接失败 amqp://user:明文口令@host:5672/vhost，重试 3 次"
+    )
+
+    assert "明文口令" not in 脱敏
+    assert "amqp://" in 脱敏
+    assert "host:5672" in 脱敏
+    assert "重试 3 次" in 脱敏
+
+
+def test_文本脱敏是协议无关的() -> None:
+    """**只认形状，不认协议** —— 调用方无需知道自己在处理哪种协议。"""
+    脱敏 = redact_connection_urls_in_text(
+        "redis://admin:另一处明文口令@cache:6379/0 与 https://example.com/doc"
+    )
+
+    assert "另一处明文口令" not in 脱敏
+    assert "https://example.com/doc" in 脱敏
+
+
+def test_文本里没有连接串时原样返回() -> None:
+    """不含连接串的文本 → **原样**返回（不做任何改写）。"""
+    原文 = "普通错误：连接被拒绝"
+
+    assert redact_connection_urls_in_text(原文) == 原文
+
+
+def test_文本脱敏永不抛异常() -> None:
+    """脱敏出口用于诊断 —— 任何输入都不能让它自己抛出裸异常。"""
+    for 候选 in ("", "   ", "://", "amqp://", "amqp://:@", "不是 url", "a" * 500):
+        脱敏 = redact_connection_urls_in_text(候选)
         assert isinstance(脱敏, str)
 
 

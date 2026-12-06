@@ -49,6 +49,7 @@ SQLAlchemy 的 ``hide_password=True``（第三方库的权威能力，其掩码�
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from types import UnionType
 from typing import Annotated, Any, Union, get_args, get_origin
@@ -443,6 +444,32 @@ def _contains_secret_field(
     return False
 
 
+#: 文本里可能夹带的**连接串** —— 形如 ``scheme://host/...``。
+#:
+#: **只认形状，不认协议** —— 调用方（哪怕是 Runtime 层）不需要知道
+#: 自己处理的是 AMQP 还是 HTTP。
+_CONNECTION_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>]+")
+
+
+def redact_connection_urls_in_text(text: str) -> str:
+    """把文本里出现的**连接串**逐个换成脱敏形态。
+
+    **为什么需要它** —— 异常消息里常夹带连接串
+    （``amqp://user:口令@host:5672/vhost``），而异常文本会被写进
+    数据库列、日志与运维看板。连接串带**明文口令**，直接落盘即违反
+    ``CLAUDE.md`` §4 红线 11 / 14。
+
+    **为什么放在这里而不是调用方自己写** —— 「连接串长什么样」是**协议事实**，
+    不该散落在业务模块里各写一份正则（改了协议就到处要改）。
+
+    :param text: 原始文本。
+    :return: 脱敏后的文本；**非连接串部分原样保留**。
+    """
+    return _CONNECTION_URL_IN_TEXT.sub(
+        lambda match: redact_connection_url(match.group(0)), text
+    )
+
+
 __all__ = [
     "CREDENTIAL_KEYS",
     "REDACTED_MASK",
@@ -451,6 +478,7 @@ __all__ = [
     "is_secret_field",
     "is_secret_path",
     "redact_connection_url",
+    "redact_connection_urls_in_text",
     "redact_secret",
     "redacted_view",
 ]

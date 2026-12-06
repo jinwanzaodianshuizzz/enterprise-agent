@@ -18,9 +18,9 @@
 |---|---|---|---|---|
 | `EA-2B0-T01` | 消息契约模型与事件类型枚举 | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2B0-T02` | RabbitMQ 基础设施适配器 + `aio-pika` 引入 | 无（可立即开始） | Infrastructure | ✅ 已实施 |
-| `EA-2B0-T03` | MQ 窄接口（Ports） | T01、T02 | Runtime | ⬜ 未开始 |
+| `EA-2B0-T03` | MQ 窄接口（Ports） | T01、T02 | Runtime | ✅ 已实施 |
 | `EA-2B0-T04` | `V0003` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ✅ 已实施 |
-| `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ⬜ 未开始 |
+| `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ✅ 已实施 |
 | `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06 | 组合层 / Runtime | ⬜ 未开始 |
 | `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
@@ -101,6 +101,91 @@
   资源集合**（`infrastructure/resource_sets.py` 未改）：本轮只落地适配器本身；
 * **测试栈 `rabbitmq-test` 实例**（T09）—— 本轮的 RabbitMQ 用例全部是
   **单元级**（假连接）；真实 Broker 的往返（连接 / 发布 / 确认 / 消费）待 T09。
+
+---
+
+### 一·五·二 · 第 2 轮实施记录（2026-12-06）
+
+**第 2 轮两票（T03 / T05）全部实施完毕。** 本轮把「消息有契约」与
+「Outbox 能投递」这两块**接起来** —— 第 1 轮只落了契约与基础设施适配器，
+中间的连接件（端口协议与投递器）在本轮补齐。
+
+### 裁决留痕：`consume` 端口签名的形状
+
+**票面 T03 写的签名自相矛盾** —— `consume(queue: str, *, handler) -> AsyncIterator[ReceivedMessage]`
+既给 ``handler`` 又返回迭代器。**2026-12-06 裁决：按票面字面落地**，
+语义定死为：
+
+| 要素 | 落位 |
+|---|---|
+| **处理入口** | ``handler`` —— 适配器收消息后 **``await handler(message)``** |
+| **确认语义** | **适配器独占** —— handler 正常返回即 **ACK**，抛异常即 **NACK（不重入队）** |
+| **迭代器** | 同一条消息的**观察视图** + **消费的生命周期句柄**（取消迭代即取消消费） |
+
+**为什么不把 ACK 交给调用方** —— 确认一旦交给调用方，「处理完了没有」
+就变成调用方的自觉，而那正是最容易出错的一环（处理中途崩溃 → 消息已被
+确认 → 活没干完）。**为什么迭代器与回调并存** —— 端口只有两种能力，
+迭代器是**唯一**能表达「停止消费」的出口；回调是**唯一**能把「处理完成」
+与「确认」绑在一起的形状。
+
+### 落地差异（超出票面文件清单的部分）
+
+| 票 | 额外触及的文件 | 理由 |
+|---|---|---|
+| T05 | `runtime/messaging/__init__.py`（**仅 docstring**） | 投递器落地后，包说明「本包是契约层、不定义怎么送」已不准确。补记「契约 + 投递器」两块，并写明**为什么本模块不导出投递器** —— 在 ``__init__`` 里导出会形成**导入环**（``messaging/__init__`` → ``outbox_publisher`` → ``outbox/repository`` → ``outbox/models`` → ``messaging/contracts`` → ``messaging/__init__``），**已实测验证**（`ImportError: cannot import name 'OutboxEvent' from partially initialized module`） |
+| T05 | `infrastructure/redaction.py`（新增 `redact_connection_urls_in_text`） | 投递器原先**自写** ``amqps?://`` 正则 —— Runtime 层不该知道 AMQP 的连接串形态。把「文本里出现连接串」下沉成**协议无关**的脱敏能力（脱敏模块只认「``scheme://…``」这个**形状**） |
+| T05 | `tests/_support/messaging_fakes.py`（新增） | 假消息端口被单元与集成两个测试文件**重复**定义（审查发现）—— 抽到 `_support/`（与既有 `asgi.py` / `fakes.py` 同一约定） |
+| T03 | `runtime/ports/__init__.py`（**仅 docstring**） | 目录说明原写「Harness 与 Runtime 之间的唯一依赖通道」，而 MQ 端口服务的是**组合层**。补记两条通道的分工；ADR-0034 的 D1 / D3 落位口径同步登记进该 ADR 的「修订」段 |
+
+### 本轮审查（Standards 轴 + Spec 轴）的处置
+
+两轴共提出 9 条。**6 条已处置**，3 条**经评估后不采纳**（附理由）：
+
+| # | 来源 | 发现 | 处置 |
+|---|---|---|---|
+| 1 | 两轴 | 台账（`docs/development/README.md`）未更新，与「唯一来源」冲突（ADR-0027 D1） | **已修** —— 阶段表行、切片 B 小节、文档索引表三处同步 |
+| 2 | Spec | 轮询节奏偏离规格 §8.2 —— 实现**每批都 sleep**，规格是「**空批才 sleep**」 | **已修** —— 积压时每批插一个间隔会把吞吐钉死在 ``batch_size / poll_interval``；改为「抢到就立刻投下一批，空转才等」 |
+| 3 | Spec | ``last_error`` **截断 500 字**无规格依据，且会丢掉真正的根因（列是 ``text``，无上限） | **已修** —— 去掉截断，**保留脱敏**（红线 11 / 14） |
+| 4 | Standards | Runtime 层自写 AMQP 连接串正则 → 内嵌协议知识 | **已修** —— 下沉到 `infrastructure/redaction.py` 的协议无关入口 |
+| 5 | Standards | 两个测试文件**重复**定义假端口 | **已修** —— 抽到 `tests/_support/messaging_fakes.py` |
+| 6 | Standards | 单元测试用假仓储 → 与「禁 mock 数据库」的纪律有张力 | **已修（补说明）** —— 单元文件补一句「本文件**不验证锁语义**，锁语义由集成用例承担」 |
+| 7 | Spec | 投递器**不校验契约载荷** | **不采纳，但补口径** —— 投递器是**哑中继**；校验点在**生产端**与**消费端**（``parse_task_dispatch``，A1 已由 T01 覆盖）。在投递器**不校验**就需要「事件类型 → 契约」映射表 = 规格 §16.2 明确**不做**的「消息注册表」。已在投递器 docstring 写明该口径 |
+| 8 | Spec | ``runtime`` import ``infrastructure.redaction`` → 应移 ``shared/`` | **不采纳** —— Runtime → Infrastructure 是**既有方向**（``runtime/checkpoint/coordinator.py`` 即 import ``infrastructure.database.*``）；架构守卫规则②只禁**反向**。移 ``shared/`` 会牵动 Redis 客户端与配置模块，超出本轮 |
+| 9 | Standards | 投递轮询循环属进程级编排 → 应下沉到组合层 | **不采纳，但补口径** —— 规格 §4 把投递器落位在 ``runtime/messaging/``，§8.2 的伪码就是这段循环；「进程归属」（谁来跑）留 **T08** 裁决 |
+
+### ⚠️ 切片级缺口（**十张票都没覆盖**，须在第 3 轮前裁决）
+
+**`TaskManager.create_task` 的 ``message_contract`` 预留位仍未填充。**
+
+* **规格怎么说** —— §6 的组件图写着「API 进程：``create_task + outbox.append``
+  ──► 同事务提交」；§18 把它列为切片 A 留下的三个「留好位」之一
+  （「§7 填充消息契约」）；§7.2 的口径订正也写着「本切片只让 Task 落库
+  **并发出 Outbox 事件**」。
+* **代码现状** —— ``runtime/task/manager.py`` 的 ``create_task`` 仍显式
+  ``del message_contract``；**十张票里没有一张覆盖「生产者侧」**。
+  后果：**投递器在真实链路里没有事件可投**（本轮集成用例的事件是手工登记的）。
+* **未决问题**（不自行裁决）——
+  ① 事件 ID（``outbox_event.id``）由谁生成（契约的 ``event_id`` 必须等于它，
+  而 Task 的 ID 是入库后才知道）；
+  ② **幂等重放**时要不要再发一次事件（``create_task`` 命中既有 Task 会直接返回）；
+  ③ ``message_contract`` 参数的类型 —— 现为 ``dict``，而契约模型是 pydantic 模型。
+
+### 验收项裁剪（勿误读为已满足）
+
+规格 §15.2 的 **A3 / A4**（投递往返、真并发抢占）在本轮由**假端口 + 真实
+PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 —— 属 **T09**。
+
+### 遗留项（属后续票，不在本轮）
+
+* **`MessagePort` 的具体实现** —— 本轮只落地**协议**（与 ``EventPort`` 同一形态）。
+  基础设施侧的 ``RabbitMQChannel.consume(queue, handler)`` 目前签名是
+  ``handler: Any``（收到 ``aio_pika`` 的 ``IncomingMessage``）；要让 Runtime 侧
+  适配器满足端口，需先在 ``infrastructure/rabbitmq/`` 加一层**中立 DTO**
+  （``body`` / ``routing_key`` / ``delivery_tag`` / ``redelivered`` + ack/nack），
+  再由 Runtime 侧转成端口 DTO。**属 T07**。
+* **投递器的进程归属** —— 谁跑 ``OutboxPublisher.run()``（API 进程内嵌 vs
+  独立投递进程）待 **T08** 装配时裁决。
+* **投递失败的退避重试** 与 ``FAILED`` 事件重投 —— 切片 D（需要「下次重试时间」列）。
 
 ---
 

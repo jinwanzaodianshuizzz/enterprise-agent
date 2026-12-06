@@ -222,3 +222,17 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
   **三项均只订正引用与理由，D1 ~ D6 的决策本身不变** ——
   拓扑、契约模型、抢占语义、`SKIP LOCKED` 与「至少一次」语义
   全部维持原样。
+- **2026-12-06 · D1 与 D3 的落位口径澄清**（切片 B 第 2 轮实施后）——
+  D1 把**消息契约**排除在 Ports 之外（理由：「放 Ports 会让 Harness 看见它
+  不需要看见的东西」），D3 又把 **MQ 窄接口**放进 `runtime/ports/`。
+  二者**不是同一条通道**，此前并列陈列易被读成自相矛盾，特此澄清：
+
+  | 对象 | 落位 | 通道 | 服务对象 |
+  |---|---|---|---|
+  | **消息契约**（`contracts.py`） | Runtime **内部** | —— | Runtime 内部（投递器 / 消费端） |
+  | **MQ 窄接口**（`messaging_port.py`） | `runtime/ports/` | Runtime ↔ **组合层** | Agent Worker / 组合层 |
+
+  **MQ 窄接口进 Ports 的理由不是「Harness 要用它」**，而是「它是一条
+  **跨层窄接口**」——组合层（`apps/`）不得直接 import `aio_pika`
+  （D3 的规则五约束），而 Harness 并不消费队列消息。
+  **D1 ~ D6 的决策本身不变。**

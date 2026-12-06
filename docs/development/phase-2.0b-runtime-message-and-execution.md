@@ -2,8 +2,9 @@
 
 > **章节索引**：§1 背景与目标 · §2 工程现状核对 · §3 用户故事 · §4 术语澄清与分层落位 · §5 模块职责与边界 · §6 核心组件与关系 · §7 消息契约 · §8 Outbox Publisher · §9 Agent Worker 消费与执行 · §10 Lease / Heartbeat / Fencing · §11 RabbitMQ 接入契约与拓扑 · §12 配置项清单 · §13 装配与进程入口 · §14 实施决策清单 · §15 测试策略与验收标准 · §16 明确不在本阶段范围内的内容 · §17 交付物清单 · §18 Further Notes。
 
-> **状态**：**已裁决，实施中**（2026-12-06 裁决落定；第 1 轮 T01 / T02 / T04 / T06 已落地，
-> 实施记录见同目录票据文档「一·五 · 第 1 轮实施记录」）。
+> **状态**：**已裁决，实施中**（2026-12-06 裁决落定；第 1 轮 T01 / T02 / T04 / T06
+> 与第 2 轮 T03 / T05 已落地，实施记录见同目录票据文档
+> 「一·五 · 第 1 轮实施记录」与「一·五·二 · 第 2 轮实施记录」）。
 > **依据**：[ADR-0029](../adr/0029-phase-2-slicing-and-key-choices.md) D1 ~ D4（切片划分与三项技术选型）、
 > [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md) D1 ~ D6（状态与并发契约）、
 > [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D1 ~ D3（Ports 通道契约）、
@@ -596,7 +597,9 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | 改动 | 必跑 |
 |---|---|
 | `infrastructure/rabbitmq/` | `tests/unit/test_architecture_imports.py`、`tests/unit/test_future_resource_contracts.py`、`tests/integration/rabbitmq/` |
-| `runtime/messaging/` | `tests/unit/test_messaging_contracts.py`、`tests/integration/database/test_outbox_publisher.py` |
+| `runtime/messaging/` | `tests/unit/test_messaging_contracts.py`、`tests/unit/test_outbox_publisher.py`、`tests/integration/database/test_outbox_publisher.py` |
+| `runtime/ports/messaging_port.py` | `tests/unit/test_messaging_port.py`、`tests/unit/test_architecture_imports.py` |
+| `infrastructure/redaction.py` | `tests/unit/test_config_redaction.py` |
 | `runtime/worker/lease_manager.py` | `tests/integration/database/test_worker_lease.py` |
 | `apps/agent_worker/` | `tests/integration/rabbitmq/test_agent_worker.py` |
 | `V0003` SQL | `tests/unit/test_orm_models.py`（ORM ↔ DDL 一致性守卫） |
