@@ -87,9 +87,9 @@ CLAUDE.md 的配置项清单（仍写 29 项，实际 39）与 ORM 覆盖口径
 | 子阶段 | 内容 | 状态 |
 |---|---|---|
 | **Phase 1.0** | Agent 核心执行运行时：LangGraph 集成 / Agent Engine / Agent State / 执行上下文 / LLM Adapter / `POST /api/v1/agent/execute` | ✅ 已落地 |
-| **Phase 1.1** | IAM 登录与令牌签发校验（`IdentityProvider` 的生产实现替换开发态静态实现） | ⬜ 待实施 |
-| **Phase 1.2** | Session 最小持久化：登录后建立会话、`runtime.agent_session` 落库、`thread_id` 与 `session_id` 一一对应 | ⬜ 待实施 |
-| **Phase 1.3** | 最小聊天前端：**6 项**（登录 / 会话列表 / 新建会话 / 消息发送 / Markdown 渲染 / 基础错误展示），走**同步请求-响应** | ⬜ 待实施 |
+| **Phase 1.1** | IAM 登录与令牌签发校验（`IdentityProvider` 的生产实现替换开发态静态实现） | ✅ 已落地（2026-12-06） |
+| **Phase 1.2** | Session 最小持久化：登录后建立会话、`runtime.agent_session` 落库、`thread_id` 与 `session_id` 一一对应 | ✅ 已落地（2026-12-06） |
+| **Phase 1.3** | 最小聊天前端：**6 项**（登录 / 会话列表 / 新建会话 / 消息发送 / Markdown 渲染 / 基础错误展示），走**同步请求-响应** | ✅ 已落地（2026-12-06） |
 
 **后置到 Phase 2 的两项**（原属基线 Phase 1 验收）：
 
@@ -193,3 +193,7 @@ CLAUDE.md 的配置项清单（仍写 29 项，实际 39）与 ORM 覆盖口径
 * **2026-12-06** —— §D2 的「Phase 1.2 只做建立并持久化会话」经
   [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D2
   扩展为「建立并持久化会话**与消息历史**」；并发语义边界不变。
+* **2026-12-06** —— §D2 的子阶段状态表按实际进度更新（1.1 / 1.2 / 1.3 均已落地）；
+  Phase 1.3 的功能范围（6 项）与技术选型由
+  [ADR-0040](0040-phase-1.3-minimal-chat-frontend-stack-and-state.md) 裁决，
+  **6 项范围本身不变**。

@@ -32,7 +32,7 @@
 | **Phase 1** 工程基础与核心 Agent | **Phase 1.0** | 实现（Agent 核心执行运行时） | ✅ 已落地 |
 | **Phase 1** | **Phase 1.1** | 实现（IAM 登录与令牌） | ✅ 已落地（2026-12-06） |
 | **Phase 1** | **Phase 1.2** | 实现（Session 最小持久化） | ✅ 已落地（2026-12-06） |
-| **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ⬜ 待实施 |
+| **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ⬜ 待实施（规格已就绪） |
@@ -44,7 +44,9 @@
 | **Phase 6** 管理端与配置中心 | — | 未启动 | ⬜ 待实施 |
 | **Phase 7** 生产化和性能优化 | — | 未启动 | ⬜ 待实施 |
 
-**当前基线 Phase 1 完成度**：4 个子阶段中 **1.0 / 1.1 / 1.2 已落地**，1.3 待实施。
+**当前基线 Phase 1 完成度**：4 个子阶段**全部已落地**（1.0 / 1.1 / 1.2 / 1.3）。
+基线 Phase 1 验收里的「SSE 流式输出」与「生成中断」两项**后置 Phase 2 切片 C** ——
+落地它们才算基线 Phase 1 完整闭环。
 **基线 Phase 1 完成 = 1.1 + 1.2 + 1.3 全部落地，且 Phase 2 落地后前端补齐
 SSE 流式与生成中断两项**（ADR-0027 D2）。
 
@@ -175,6 +177,31 @@ Checkpoint）。理由见 [ADR-0036](../adr/0036-checkpoint-reference-run-decoup
 
 **未落地项** —— Phase 1.2 **不含** SSE 流式与生成中断（属 Phase 2 切片 C）。
 
+### Phase 1.3 · 最小聊天前端（已落地 2026-12-06）
+
+规格 [`phase-1.3-minimal-chat-frontend.md`](./phase-1.3-minimal-chat-frontend.md)、
+票据 [`phase-1.3-minimal-chat-frontend-tickets.md`](./phase-1.3-minimal-chat-frontend-tickets.md)
+（`EA-1130-T01 ~ T08`）、决策 [ADR-0040](../adr/0040-phase-1.3-minimal-chat-frontend-stack-and-state.md)：
+
+* **六项功能全部落地** —— 登录 / 会话列表 / 新建会话 / 消息发送 /
+  Markdown 渲染 / 基础错误展示；
+* **路由** `vue-router@4.6.5` —— 两条路由（`/login` / `/chat`）+ 认证守卫；
+* **HTTP** 用浏览器原生 `fetch`（**不引 `axios`**）—— 统一错误信封解析成
+  `ApiError`，网络故障翻译成面向用户的文案；
+* **Markdown** 用 `markdown-it@15.0.3`，**`html: false`** ——
+  渲染结果经 `v-html` 注入 DOM，禁用内嵌 HTML 解析是 XSS 底线；
+* **状态管理不引 `pinia`** —— 认证态用模块级 `ref` 组合式函数；
+* **令牌存 `sessionStorage`**（**不落 `localStorage`**）——
+  按 `savedAt + expiresIn` 判过期，刷新保留、关闭标签页即失效；
+* **会话标题前端懒派生** —— 取首条用户消息；后端 `title` 列**留 `NULL`**；
+* **消息列表回源重拉** —— 不做本地乐观拼接（`seq` 由服务端分配）；
+* **前端测试基建** `vitest@5.1.2` + `jsdom@31.0.1` —— 18 个用例，
+  只测纯逻辑（错误信封解析 / 认证态 / 标题派生），**不做组件快照**；
+* **后端零改动** —— 本阶段**不新增任何后端端点或字段**。
+
+**未落地项** —— SSE 流式接收与生成中断（属 Phase 2 切片 C）；
+会话重命名 / 删除（无后端端点）；审批 UI（CLAUDE.md §5.5）；管理后台（Phase 6）。
+
 ### Phase 2 已确认的三项决策（2026-12-05）
 
 | # | 议题 | 决策 |
@@ -272,6 +299,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |
+| `phase-1.3-minimal-chat-frontend.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.3-minimal-chat-frontend-tickets.md` | ADR-0040 |
 
 **没有独立阶段文档的子阶段**（以产出物作为阶段产物，追溯链不断裂）：
 

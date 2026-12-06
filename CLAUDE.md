@@ -203,6 +203,12 @@ Phase 1 **增加最小可用聊天前端**（Vue 3 + TypeScript + Element Plus�
 （流式与可观测），Phase 1.3 只做**同步请求-响应**的最小聊天前端
 （与 ADR-0027 D2 的 Phase 1 验收裁剪一致）。
 
+**技术选型与状态边界**见
+[ADR-0040](docs/adr/0040-phase-1.3-minimal-chat-frontend-stack-and-state.md)
+（`vue-router` / 原生 `fetch` / `markdown-it` 且 `html: false` /
+不引 `pinia` / 令牌落 `sessionStorage` / 标题前端派生 / 消息列表回源重拉）；
+实施进度以 [`docs/development/README.md`](docs/development/README.md) 台账为准。
+
 Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 
 ### 5.8 文档管理原则
@@ -368,7 +374,7 @@ enterprise-agent/
 │   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability / redaction
 │   │   └── shared/       enums / exceptions / schemas / utils
 │   └── tests/         unit / integration / e2e / load
-├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端；**骨架已建**，聊天功能属 Phase 1.3）
+├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端；聊天功能见阶段台账，SSE 与中断属 Phase 2 切片 C）
 ├── scripts/         init_db.sql / seed_data.py / startup/
 ├── deploy/          docker / compose / nginx
 └── docs/            architecture / adr / development / database / api / agents
@@ -423,6 +429,12 @@ Phase 1.1 新增 5 项 `EA_AUTH_*`）：
 `runtime.agent_message` 随 Phase 1.2（消息落库）补齐。
 逐表口径见
 [`docs/database/database-design.md`](docs/database/database-design.md)。
+
+**前端依赖现状**：`vue@3.5.47` / `vue-router@4.6.5` / `element-plus@2.14.9` /
+`markdown-it@15.0.3`（生产）+ `vite@8.4.1` / `vitest@5.1.2` / `jsdom@31.0.1` /
+`typescript@5.9.3` / `vue-tsc@3.4.0`（开发）。**精确版本，无 `^` / `~`**。
+**不引** `axios` / `pinia` / `@vue/test-utils` —— 理由见 ADR-0040。
+**前端测试**：`npm test`（vitest，纯逻辑用例；**无组件快照**）。
 
 **依赖现状**：生产依赖为 `uuid6` / `fastapi` / `uvicorn[standard]` / `pydantic` /
 `pydantic-settings` / `sqlalchemy[asyncio]` / `psycopg[binary]` / `redis` /
