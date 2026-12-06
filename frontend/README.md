@@ -35,6 +35,12 @@ npm run type-check  # 只跑类型检查
 EA_API_PROXY_TARGET=http://192.168.1.10:8000 npm run dev
 ```
 
+> **为什么这里直接读环境变量** —— `EA_API_PROXY_TARGET` 是**构建期**的
+> 代理目标（只进 `vite.config.ts`，不进打包产物），与后端
+> `Settings` 那套「进程级配置唯一入口」不是一回事 —— 后端那条纪律
+> 约束的是**应用进程**读配置，前端构建配置由 Vite 自己的机制承载。
+> 若要改前缀（如 `VITE_`），改 `vite.config.ts` 一处即可。
+
 后端本身按 `deploy/compose/compose.yaml` 启动（见仓库根 `CLAUDE.md` §11）。
 
 ## 版本锁定
