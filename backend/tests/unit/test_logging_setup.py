@@ -23,6 +23,9 @@ from enterprise_agent.shared.request_context import (
 
 from .. import settings
 
+#: 生产环境必需的令牌签名密钥（≥ 32 字符）——Phase 1.1 · ADR-0037 D5 的启动期护栏要求。
+生产令牌密钥 = "k" * 40
+
 pytestmark = pytest.mark.unit
 
 
@@ -81,7 +84,7 @@ def test_日志级别按配置生效() -> None:
 def test_生产环境使用JSON格式() -> None:
     """生产环境默认 JSON 结构化日志。"""
     配置 = settings.build_app_settings(
-        environment=Environment.PRODUCTION,
+        environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
         log_json=None,
         enable_openapi_docs=None,
         database_url=settings.测试占位连接串,

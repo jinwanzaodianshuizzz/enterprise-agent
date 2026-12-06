@@ -33,6 +33,7 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
+from enterprise_agent.application.iam.auth_service import AuthService
 from enterprise_agent.application.iam.identity import IdentityProvider
 from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.infrastructure.config.settings import Settings
@@ -258,6 +259,45 @@ def get_agent_engine(request: Request) -> AgentEngine:
     return engine
 
 
+def get_bearer_token(request: Request) -> str | None:
+    """取出请求携带的 **Bearer 令牌**；没带（或格式不对）返回 ``None``。
+
+    **只认 ``Bearer <token>`` 一种形态** —— 大小写不敏感地匹配 scheme，
+    令牌本身原样返回。
+
+    **为什么放在依赖里** —— 令牌是「本次请求是谁」的输入，接入层取它、
+    交给身份提供方；业务层不碰 ``Authorization`` 头。
+
+    :param request: 当前请求。
+    """
+    header_value = request.headers.get("authorization")
+    if not header_value:
+        return None
+    scheme, _, token = header_value.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    token = token.strip()
+    return token or None
+
+
+def get_auth_service(request: Request) -> AuthService:
+    """取出当前应用实例的登录服务。
+
+    **取不到 → 503** —— 令牌身份未启用（``EA_AUTH_TOKEN_SECRET`` 未配置
+    或数据库不可用）是**部署形态**，不是代码缺陷。
+
+    :param request: 当前请求。
+    :raises DependencyUnavailableError: 登录服务未装配（503）。
+    """
+    service: AuthService | None = getattr(request.app.state, "auth_service", None)
+    if service is None:
+        raise DependencyUnavailableError(
+            "登录服务未装配，相关能力当前不可用",
+            details={"reason": "auth_service_not_assembled"},
+        )
+    return service
+
+
 def get_identity_provider(request: Request) -> IdentityProvider:
     """取出当前应用实例的身份提供方。
 
@@ -285,6 +325,8 @@ def get_identity_provider(request: Request) -> IdentityProvider:
 
 __all__ = [
     "get_agent_engine",
+    "get_auth_service",
+    "get_bearer_token",
     "get_current_phase",
     "get_database_resource",
     "get_health_service",

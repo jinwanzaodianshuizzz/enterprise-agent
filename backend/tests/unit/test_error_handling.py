@@ -25,6 +25,9 @@ from enterprise_agent.shared.exceptions import EnterpriseAgentError, is_exceptio
 from .. import settings
 from .._support.asgi import asgi_client
 
+#: 生产环境必需的令牌签名密钥（≥ 32 字符）——Phase 1.1 · ADR-0037 D5 的启动期护栏要求。
+生产令牌密钥 = "k" * 40
+
 pytestmark = pytest.mark.unit
 
 
@@ -251,7 +254,7 @@ async def test_业务异常在生产环境省略细节() -> None:
     """生产环境：业务诊断明细不外泄（红线 14 / ADR-0021 D2）。"""
     app = create_app(
         settings.build_app_settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             enable_openapi_docs=None,
             database_url=settings.测试占位连接串,
         )

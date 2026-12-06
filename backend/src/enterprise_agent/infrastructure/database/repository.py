@@ -32,6 +32,7 @@ from collections.abc import Callable
 from typing import Any, ClassVar, Generic, TypeVar, cast
 
 from sqlalchemy.engine import CursorResult, Result
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
@@ -41,7 +42,7 @@ M = TypeVar("M", bound=Any)
 #: 对外的领域值对象 / DTO 类型。
 D = TypeVar("D")
 
-__all__ = ["Repository", "affected_rows"]
+__all__ = ["Repository", "affected_rows", "is_unique_violation"]
 
 
 def affected_rows(result: Result[Any]) -> int:
@@ -55,6 +56,24 @@ def affected_rows(result: Result[Any]) -> int:
     :return: 受影响行数。
     """
     return cast(CursorResult[Any], result).rowcount
+
+
+def is_unique_violation(exc: IntegrityError, constraint_name: str) -> bool:
+    """判断完整性异常是否**正是**撞上了指定的那条唯一约束。
+
+    **为什么这么挑** —— ``IntegrityError`` 还可能是外键违规、NOT NULL 违规
+    等**别的**故障；把它们一律翻译成「重复登记」会**掩盖真实故障**
+    （ADR-0033 D3、ADR-0035 D3 同一口径）。
+
+    **这是幂等实现的关键判定** —— 只有「正是那条唯一约束」才允许走
+    「SAVEPOINT 回滚 → 读回既有行」那条路。
+
+    :param exc: SQLAlchemy 的完整性异常。
+    :param constraint_name: 期望的唯一约束名。
+    :return: 撞的正是该约束时返回 ``True``。
+    """
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == constraint_name
 
 
 class Repository(Generic[M, D]):

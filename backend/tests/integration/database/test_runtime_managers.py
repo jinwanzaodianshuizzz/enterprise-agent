@@ -26,13 +26,17 @@ import pytest_asyncio
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from enterprise_agent.runtime.errors import InvalidStateTransitionError
+from enterprise_agent.runtime.errors import (
+    InvalidStateTransitionError,
+    TaskIdempotencyConflictError,
+)
 from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.run.models import AgentRun, RunStatus
 from enterprise_agent.runtime.run.repository import RunRecord, RunRepository
 from enterprise_agent.runtime.session.manager import SessionManager
 from enterprise_agent.runtime.task.manager import TaskManager
 from enterprise_agent.runtime.task.models import AgentTask, TaskStatus
+from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 
 from .concurrent_fixtures import concurrent_engine as concurrent_engine
 from .concurrent_fixtures import concurrent_sessions as concurrent_sessions
@@ -89,6 +93,190 @@ async def test_建任务初始状态为排队中(
     )
 
     assert 记录.status == TaskStatus.QUEUED.value
+
+
+@pytest.mark.asyncio
+async def test_同一幂等键重复建任务返回同一条(
+    db_session: AsyncSession, 上下文: dict[str, uuid.UUID]
+) -> None:
+    """同一 ``(tenant_id, idempotency_key)`` 重复建 Task ⇒ **返回同一条**。
+
+    幂等的第一级保护：**先查**命中即返回既有 Task（ADR-0035 D3）。
+    """
+    manager = TaskManager()
+
+    第一次 = await manager.create_task(
+        db_session,
+        tenant_id=上下文["tenant_id"],
+        session_id=上下文["session_id"],
+        user_id=上下文["user_id"],
+        input_payload={"q": "查付款记录"},
+        config_snapshot_id=上下文["config_snapshot_id"],
+        idempotency_key="submit-1",
+    )
+    await db_session.commit()
+
+    第二次 = await manager.create_task(
+        db_session,
+        tenant_id=上下文["tenant_id"],
+        session_id=上下文["session_id"],
+        user_id=上下文["user_id"],
+        input_payload={"q": "查付款记录"},
+        config_snapshot_id=上下文["config_snapshot_id"],
+        idempotency_key="submit-1",
+    )
+    await db_session.commit()
+
+    assert 第二次.id == 第一次.id
+
+    总数 = await db_session.scalar(
+        select(func.count())
+        .select_from(AgentTask)
+        .where(
+            AgentTask.tenant_id == 上下文["tenant_id"],
+            AgentTask.idempotency_key == "submit-1",
+        )
+    )
+    assert 总数 == 1, "幂等命中不得落第二行"
+
+
+@pytest.mark.asyncio
+async def test_不同租户同一幂等键互不影响(
+    db_session: AsyncSession, 上下文: dict[str, uuid.UUID]
+) -> None:
+    """幂等键作用域**含** ``tenant_id`` —— 不同租户用同一个键互不相干。"""
+    manager = TaskManager()
+
+    甲 = await manager.create_task(
+        db_session,
+        tenant_id=上下文["tenant_id"],
+        session_id=上下文["session_id"],
+        user_id=上下文["user_id"],
+        input_payload={},
+        config_snapshot_id=上下文["config_snapshot_id"],
+        idempotency_key="submit-1",
+    )
+    乙租户 = await seed_tenant(db_session)
+    乙 = await manager.create_task(
+        db_session,
+        tenant_id=乙租户.id,
+        session_id=上下文["session_id"],
+        user_id=上下文["user_id"],
+        input_payload={},
+        config_snapshot_id=上下文["config_snapshot_id"],
+        idempotency_key="submit-1",
+    )
+    await db_session.commit()
+
+    assert 甲.id != 乙.id
+
+
+@pytest.mark.asyncio
+async def test_幂等键跨会话复用被拒(
+    db_session: AsyncSession, 上下文: dict[str, uuid.UUID]
+) -> None:
+    """同一键但 ``session_id`` 不同 ⇒ 抛 ``TaskIdempotencyConflictError``。
+
+    **静默放行不可接受** —— 那会让第二次提交的消息落到第一个会话的 Task 里
+    （ADR-0035 D4）。
+    """
+    manager = TaskManager()
+
+    await manager.create_task(
+        db_session,
+        tenant_id=上下文["tenant_id"],
+        session_id=上下文["session_id"],
+        user_id=上下文["user_id"],
+        input_payload={},
+        config_snapshot_id=上下文["config_snapshot_id"],
+        idempotency_key="submit-1",
+    )
+    await db_session.commit()
+
+    别的会话 = await seed_session(db_session, await seed_tenant(db_session))
+    await db_session.commit()
+
+    with pytest.raises(TaskIdempotencyConflictError) as 异常信息:
+        await manager.create_task(
+            db_session,
+            tenant_id=上下文["tenant_id"],
+            session_id=别的会话.id,
+            user_id=上下文["user_id"],
+            input_payload={},
+            config_snapshot_id=上下文["config_snapshot_id"],
+            idempotency_key="submit-1",
+        )
+
+    assert 异常信息.value.details["reason"] == "SESSION_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_并发幂等建任务只产生一条(
+    concurrent_sessions: tuple[AsyncSession, AsyncSession],
+) -> None:
+    """**真并发**下同一 ``(tenant_id, idempotency_key)`` 只产生一条 Task。
+
+    与 :func:`test_并发幂等建运行只产生一条` 同一手法：**同步插入点** +
+    **成功方先 commit** —— 否则「后到者的 INSERT 根本没发生」，
+    「撞约束读回」这条路径一次都跑不到（变异检验发现过的假并发）。
+    """
+    会话甲, 会话乙 = concurrent_sessions
+
+    # 在**并发夹具自己的库**里造前置数据
+    tenant = await seed_tenant(会话甲)
+    user = await seed_user(会话甲, tenant)
+    snapshot = await seed_config_snapshot(会话甲, tenant)
+    agent_session = await seed_session(会话甲, tenant, user=user)
+    await 会话甲.commit()
+
+    起跑 = asyncio.Barrier(2)
+
+    class _同步插入仓储(TaskRepository):
+        """在真正 INSERT 之前等双方到齐的仓储。"""
+
+        async def create(self, session: AsyncSession, **kwargs: Any) -> TaskRecord:
+            await 起跑.wait()
+            return await super().create(session, **kwargs)
+
+    manager = TaskManager(tasks=_同步插入仓储())
+
+    async def _建(会话: AsyncSession) -> uuid.UUID | None:
+        try:
+            记录 = await manager.create_task(
+                会话,
+                tenant_id=tenant.id,
+                session_id=agent_session.id,
+                user_id=user.id,
+                input_payload={},
+                config_snapshot_id=snapshot.id,
+                idempotency_key="submit-1",
+            )
+        except Exception:
+            await 会话.rollback()
+            return None
+        await 会话.commit()
+        return 记录.id
+
+    结果甲, 结果乙 = await asyncio.wait_for(
+        asyncio.gather(_建(会话甲), _建(会话乙)),
+        timeout=30,
+    )
+
+    assert 结果甲 is not None and 结果乙 is not None, (
+        f"两个并发调用都应拿到 Task（撞约束的一方读回既有 Task）："
+        f"甲={结果甲!r} 乙={结果乙!r}"
+    )
+    assert 结果甲 == 结果乙, f"两次必须返回同一个 Task：甲={结果甲} 乙={结果乙}"
+
+    总数 = await 会话甲.scalar(
+        select(func.count())
+        .select_from(AgentTask)
+        .where(
+            AgentTask.tenant_id == tenant.id,
+            AgentTask.idempotency_key == "submit-1",
+        )
+    )
+    assert 总数 == 1
 
 
 @pytest.mark.asyncio

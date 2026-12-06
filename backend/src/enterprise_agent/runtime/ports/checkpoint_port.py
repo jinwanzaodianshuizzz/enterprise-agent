@@ -81,7 +81,8 @@ class CheckpointRefInfo:
 
     :param id: 引用记录标识。
     :param task_id: 任务标识。
-    :param run_id: 执行尝试标识。
+    :param run_id: **本次登记关联到的**执行尝试标识（ADR-0036 D5）——
+        引用行本身不再持有 ``run_id``。
     :param thread_id: 与 LangGraph Checkpointer 关联的线程标识。
     :param checkpoint_id: Checkpointer 侧的 checkpoint 标识。
     :param checkpoint_ns: Checkpointer 侧的命名空间（可为空）。
@@ -120,11 +121,14 @@ class CheckpointRefPort(Protocol):
         而不是报错（ADR-0033 D3 修订）。幂等键就是那条唯一约束，
         **不新增任何列**。
 
-        **调用方责任** —— **不得用旧 Run 的 checkpoint id 在新 Run 登记**：
-        幂等命中要求既有行指向**同一个 Task 与同一个 Run**；跨 Run 复用
-        同一个 checkpoint id 属于**冲突**（抛 ``DUPLICATE_REFERENCE``），
-        因为引用行把 checkpoint 与**某一次执行尝试**绑定
-        （ADR-0033 D3 修订「幂等覆盖的范围」段）。
+        **跨 Run 复用是允许的**（ADR-0036 D2）—— 引用行**不再持有**
+        ``run_id``，「引用 ↔ Run」是**多对多**关系。因此用**另一个 Run**
+        （同一个 Task）登记同一个 checkpoint id **不是冲突**，只是多一条
+        关联行。这正是故障恢复的动作：新 Run 接着旧 Run 的进度继续。
+
+        **仍然是冲突的** —— 同一个 ``(thread_id, checkpoint_id)`` 被登记到
+        **另一个任务**（抛 ``DUPLICATE_REFERENCE``）：那不是重放，
+        恢复流程按 Task 找引用时会拿到别的任务的进度。
 
         :param task_id: 任务标识。
         :param run_id: 执行尝试标识。
@@ -158,12 +162,13 @@ class CheckpointReferenceError(EnterpriseAgentError):
       另一个会话的 Checkpoint，恢复时会串；
     * ``run_id`` 不属于该 Task（或与其不同租户）—— 落库行的租户取自 Task，
       ``run_id`` 却指向别的租户会让「租户归属钉死在数据本身」只钉了一半；
-    * 同一 ``(thread_id, checkpoint_id)`` **已被登记到另一个执行尝试** ——
-      那不是幂等重放，而是两条不同登记撞了同一个键
+    * 同一 ``(thread_id, checkpoint_id)`` **已被登记到另一个任务** ——
+      那不是幂等重放，而是**串了任务**：恢复流程按 Task 找引用时会拿到
+      别的任务的进度
       （**普通的重复登记不抛这个异常**：登记是幂等的，重复调用返回既有行，
       见 :meth:`CheckpointRefPort.register_reference`）；
-      —— 最典型的成因是**调用方拿旧 Run 的 checkpoint id 去新 Run 登记**，
-      那是**调用方 bug**（LangGraph 每次写入产生新 checkpoint id）；
+      —— 注意：**跨 Run 复用同一个 checkpoint id 不再是冲突**
+      （ADR-0036 D2），引用与 Run 已解耦；
     * 入参标识符不是合法 UUID —— Ports 通道传的是字符串，转换失败要
       明确失败而不是落库一个坏引用。
 

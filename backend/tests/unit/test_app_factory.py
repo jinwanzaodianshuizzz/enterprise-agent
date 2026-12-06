@@ -16,6 +16,9 @@ from enterprise_agent.infrastructure.config.settings import Environment, Setting
 from .. import settings
 from .._support.asgi import asgi_client
 
+#: 生产环境必需的令牌签名密钥（≥ 32 字符）——Phase 1.1 · ADR-0037 D5 的启动期护栏要求。
+生产令牌密钥 = "k" * 40
+
 pytestmark = pytest.mark.unit
 
 
@@ -101,7 +104,7 @@ def test_生产环境不注册文档路由() -> None:
     """生产环境关闭 OpenAPI 文档端点。"""
     app = create_app(
         settings.build_app_settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             enable_openapi_docs=None,
             database_url=settings.测试占位连接串,
         )

@@ -52,7 +52,7 @@ def test_外键集合与设计文档一致(conn: psycopg.Connection) -> None:
 
 
 def test_外键数量符合预期(conn: psycopg.Connection) -> None:
-    assert len(EXPECTED_FOREIGN_KEYS) == 122
+    assert len(EXPECTED_FOREIGN_KEYS) == 123
 
 
 @pytest.mark.parametrize("fk", EXPECTED_FOREIGN_KEYS, ids=lambda fk: f"{fk.table}.{fk.column}")

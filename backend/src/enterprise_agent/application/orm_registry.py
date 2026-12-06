@@ -6,14 +6,16 @@
 代价是**被引用的目标表必须已经登记在同一份元数据里**，否则 SQLAlchemy 在
 flush 时抛 ``NoReferencedTableError``。
 
-首批 13 张表 + 切片 A 增补的 ``runtime.session_lock``（共 **14 张**）构成一个
+首批 13 张表 + 切片 A 增补的 ``runtime.session_lock``
++ Phase 2.0 前置增补的 ``runtime.execution_checkpoint_run_ref``
++ Phase 1.1 增补的 ``iam.role`` / ``iam.user_role``（共 **17 张**）构成一个
 **闭合的外键引用集合**：
 
 * ``runtime.*`` 表引用 ``iam.tenant`` / ``iam.user`` / ``app.config_*``；
 * ``app.config_*`` 表引用 ``iam.tenant`` / ``iam.user``；
 * ``iam.user`` 自引用 ``iam.user.created_by``。
 
-因此「只导入要用的那一个模型模块」**不够** —— 必须把 14 张表**整体登记**。
+因此「只导入要用的那一个模型模块」**不够** —— 必须把 17 张表**整体登记**。
 
 **清单形态**：**显式 import 清单**（工单 #17 第 6 条的实施口径裁决）——
 清单逐条写出、可评审；漏导入会因跨 Schema 外键字符串解析失败而**立刻失败**，
@@ -37,15 +39,21 @@ flush 时抛 ``NoReferencedTableError``。
 
 from __future__ import annotations
 
-# —— 显式导入清单（14 张表）——
+# —— 显式导入清单（17 张表）——
 from enterprise_agent.application.config.models import (
     AgentConfig,
     ConfigRevision,
     ConfigSnapshot,
 )
-from enterprise_agent.application.iam.models import Tenant, User
+from enterprise_agent.application.iam.models import (
+    Role,
+    Tenant,
+    User,
+    UserRole,
+)
 from enterprise_agent.runtime.checkpoint.models import (
     ExecutionCheckpointRef,
+    ExecutionCheckpointRunRef,
 )
 from enterprise_agent.runtime.event.models import AgentEvent
 from enterprise_agent.runtime.outbox.models import OutboxEvent
@@ -63,10 +71,13 @@ __all__ = [
     "ConfigRevision",
     "ConfigSnapshot",
     "ExecutionCheckpointRef",
+    "ExecutionCheckpointRunRef",
     "OutboxEvent",
+    "Role",
     "SessionLock",
     "Tenant",
     "User",
+    "UserRole",
     "Worker",
     "WorkerLease",
 ]

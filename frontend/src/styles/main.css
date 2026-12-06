@@ -1,0 +1,51 @@
+/* 全局基础样式 —— 只做最小必要的事。 */
+
+:root {
+  --skeleton-gap: 16px;
+  color-scheme: light dark;
+}
+
+body {
+  margin: 0;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+}
+
+.skeleton-page {
+  min-height: 100vh;
+}
+
+.skeleton-page__header {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--el-border-color-light);
+}
+
+.skeleton-page__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.skeleton-page__body {
+  padding: var(--skeleton-gap);
+}
+
+.skeleton-page__card {
+  max-width: 640px;
+}
+
+.skeleton-page__alert {
+  margin-top: var(--skeleton-gap);
+}
+
+.skeleton-page__note {
+  margin-bottom: 0;
+  color: var(--el-text-color-secondary);
+  line-height: 1.7;
+}

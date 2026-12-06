@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.application.api.errors import (
     UnhandledExceptionMiddleware,
@@ -29,10 +30,16 @@ from enterprise_agent.application.api.middleware import (
 )
 from enterprise_agent.application.api.routers import health as health_routers
 from enterprise_agent.application.api.routers import v1 as v1_routers
+from enterprise_agent.application.iam.auth_service import AuthService
 from enterprise_agent.application.iam.identity import (
     IdentityProvider,
     StaticDevelopmentIdentity,
 )
+from enterprise_agent.application.iam.token_identity import (
+    CompositeIdentityProvider,
+    TokenIdentityProvider,
+)
+from enterprise_agent.application.iam.tokens import TokenIssuer
 from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.harness.engine.limits import ExecutionLimits
 from enterprise_agent.harness.graph.builder import MIN_RECURSION_LIMIT, build_state_graph
@@ -45,6 +52,7 @@ from enterprise_agent.infrastructure.lifecycle import (
     ProcessPhase,
     ProcessPhaseTracker,
     ResourceManager,
+    ResourceState,
 )
 from enterprise_agent.infrastructure.logging.setup import configure_logging
 from enterprise_agent.infrastructure.redis.health import RedisProbe
@@ -64,13 +72,16 @@ class AgentRuntime:
     """装配好的 Agent 运行时组件。
 
     :param engine: Agent 执行引擎。
-    :param identity_provider: 身份提供方；**未配置开发态身份时为 ``None``**
-        （接入层据此返回 503「身份提供方未装配」）。
+    :param identity_provider: 身份提供方；**既未配置开发态身份、也未启用
+        令牌身份时为 ``None``**（接入层据此返回 503「身份提供方未装配」）。
+    :param auth_service: 登录服务；**令牌身份未启用时为 ``None``**
+        （接入层据此返回 503「登录服务未装配」）。
     :param chat_model: 模型实现 —— 关闭期需要释放它的 HTTP 客户端。
     """
 
     engine: AgentEngine
     identity_provider: IdentityProvider | None
+    auth_service: AuthService | None
     chat_model: OpenAICompatibleChatModel
 
 
@@ -91,7 +102,11 @@ def build_chat_model(settings: Settings) -> OpenAICompatibleChatModel:
     )
 
 
-async def assemble_agent_runtime(settings: Settings) -> AgentRuntime:
+async def assemble_agent_runtime(
+    settings: Settings,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> AgentRuntime:
     """**启动期**构图、编译并装配 Agent 运行时。
 
     **顺序**（规格 §7.3）：构造模型实现 → 构图 → 编译 → 装配。
@@ -112,6 +127,8 @@ async def assemble_agent_runtime(settings: Settings) -> AgentRuntime:
     「所有请求都 400」的运行时炸点跑起来。
 
     :param settings: 进程配置。
+    :param session_factory: 数据库会话工厂；``None`` 表示数据库未启用
+        —— 此时**令牌身份无法装配**（校验令牌要回查用户）。
     :return: 装配好的组件。
     :raises Exception: 构图 / 编译失败**原样抛出** —— 由 lifespan 转成启动失败。
     :raises ValueError: 迭代上限低于本图所需的最小值。
@@ -144,17 +161,48 @@ async def assemble_agent_runtime(settings: Settings) -> AgentRuntime:
         ),
     )
 
-    # **身份提供方仅在开发态身份已配置时装配** —— 未配置时装配出来
-    # 的是一个「必然失败」的对象，不如**不装配**：接入层据此返回
-    # 503「身份提供方未装配」，与「身份已装配但未配置」的理由可区分
-    # （规格 §13.6）。
-    identity_provider: IdentityProvider | None = None
+    # —— 身份提供方（Phase 1.1 · ADR-0037 D6）——
+    #
+    # **两条路**：
+    # * **Bearer 令牌**（优先）—— 需要 ``EA_AUTH_TOKEN_SECRET`` 与数据库；
+    # * **开发态静态身份**（回退）—— 需要 ``EA_DEV_IDENTITY_*``。
+    #
+    # **生产环境只有令牌一条路** —— 开发态身份在生产**不装配**
+    # （``Settings`` 的启动期护栏），所以「回退」在生产**自动不存在**，
+    # 不需要额外的环境判断分支。
+    development_provider: IdentityProvider | None = None
     if settings.dev_identity_tenant_id.strip() and settings.dev_identity_user_id.strip():
-        identity_provider = StaticDevelopmentIdentity(settings)
+        development_provider = StaticDevelopmentIdentity(settings)
+
+    token_provider: IdentityProvider | None = None
+    auth_service: AuthService | None = None
+    secret = settings.auth_token_secret
+    secret_text = secret.get_secret_value() if secret is not None else ""
+    if secret_text.strip() and session_factory is not None:
+        tokens = TokenIssuer(
+            secret=secret_text,
+            issuer=settings.auth_token_issuer,
+            ttl_seconds=settings.auth_token_ttl_seconds,
+        )
+        token_provider = TokenIdentityProvider(
+            tokens=tokens, session_factory=session_factory
+        )
+        auth_service = AuthService(tokens=tokens)
+
+    # **两者都没有时装配出来的是一个「必然失败」的对象**，不如**不装配**：
+    # 接入层据此返回 503「身份提供方未装配」，与「身份已装配但未配置」
+    # 的理由可区分（规格 §13.6）。
+    identity_provider: IdentityProvider | None = None
+    if token_provider is not None or development_provider is not None:
+        identity_provider = CompositeIdentityProvider(
+            token_provider=token_provider,
+            development_provider=development_provider,
+        )
 
     return AgentRuntime(
         engine=engine,
         identity_provider=identity_provider,
+        auth_service=auth_service,
         chat_model=chat_model,
     )
 
@@ -257,8 +305,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 不把流量打进来。
         #
         # **失败时释放已建立的资源** —— 不留半启动的进程。
+        # **会话工厂** —— 令牌身份要回查用户，必须能开数据库会话。
+        # 数据库未启用时是 ``None``（令牌身份随之不装配）。
+        # **两种 RuntimeError 必须分开**：
+        # * 「资源集合里**没有**数据库资源」→ **装配异常**（500）——
+        #   `build_resources` 按角色装配，API 角色**一定**带数据库资源；
+        #   缺了就是装配代码坏了，静默降级会把真实缺陷藏起来；
+        # * 「数据库资源**未启用**」（没配 ``EA_DATABASE_URL``）→ 正常
+        #   状态 —— 开发 / 单元测试环境可以不配数据库（规格 §五）。
+        #   此时令牌身份**无法装配**（校验令牌要回查用户）。
+        session_factory: async_sessionmaker[AsyncSession] | None = None
+        db_resource = find_database_resource(resources)
+        if db_resource.state is ResourceState.ACTIVE:
+            session_factory = db_resource.session_factory
+
         try:
-            agent_runtime = await assemble_agent_runtime(resolved)
+            agent_runtime = await assemble_agent_runtime(
+                resolved, session_factory=session_factory
+            )
         except Exception:
             logger.exception("Agent 运行时装配失败，开始释放已建立资源")
             phase_tracker.mark_failed()
@@ -267,6 +331,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         app.state.agent_engine = agent_runtime.engine
         app.state.identity_provider = agent_runtime.identity_provider
+        # 登录服务挂在状态上 —— 登录端点据此取用（未启用令牌身份时为 None
+        # ⇒ 依赖注入返回 503「登录服务未装配」）。
+        app.state.auth_service = agent_runtime.auth_service
         # 模型实现挂在状态上 —— 关闭期要释放它的 HTTP 客户端。
         app.state.chat_model = agent_runtime.chat_model
 
@@ -299,6 +366,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.redis = None
             app.state.agent_engine = None
             app.state.identity_provider = None
+            app.state.auth_service = None
             app.state.chat_model = None
             phase_tracker.advance(ProcessPhase.STOPPED)
 

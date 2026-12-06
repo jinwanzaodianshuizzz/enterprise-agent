@@ -55,12 +55,15 @@ class AgentService:
         query: str,
         request_id: str,
         metadata: Mapping[str, Any] | None = None,
+        bearer_token: str | None = None,
     ) -> dict[str, Any]:
         """执行一次 Agent 交互并返回响应字典。
 
         :param query: 用户输入。
         :param request_id: 请求追踪 ID —— 与日志、错误信封同源。
         :param metadata: 调用方自带的轻量上下文；**只透传**。
+        :param bearer_token: 请求携带的 Bearer 令牌 —— 透传给身份提供方
+            （Phase 1.1 · ADR-0037 D6）。
         :return: 响应字典 —— ``usage`` 为 ``None`` 时**省略该字段**
             （不返回 ``null`` 占位）。
         :raises AgentValidationError: ``query`` 为空白串（**400**）。
@@ -76,7 +79,7 @@ class AgentService:
         if not isinstance(query, str) or not query.strip():
             raise AgentValidationError("query 不能为空")
 
-        identity = await self._identity_provider.current_identity()
+        identity = await self._identity_provider.current_identity(bearer_token)
 
         context = ExecutionContext(
             tenant_id=identity.tenant_id,

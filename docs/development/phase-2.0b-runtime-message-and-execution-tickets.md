@@ -19,7 +19,7 @@
 | `EA-2B0-T01` | 消息契约模型与事件类型枚举 | 无（可立即开始） | Runtime | ⬜ 未开始 |
 | `EA-2B0-T02` | RabbitMQ 基础设施适配器 + `aio-pika` 引入 | 无（可立即开始） | Infrastructure | ⬜ 未开始 |
 | `EA-2B0-T03` | MQ 窄接口（Ports） | T01、T02 | Runtime | ⬜ 未开始 |
-| `EA-2B0-T04` | `V0002` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ⬜ 未开始 |
+| `EA-2B0-T04` | `V0003` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ⬜ 未开始 |
 | `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ⬜ 未开始 |
 | `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ⬜ 未开始 |
 | `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06 | 组合层 / Runtime | ⬜ 未开始 |
@@ -38,7 +38,7 @@
 ## 二、阻塞图与推荐实施顺序
 
 ```text
-        T01（消息契约）        T02（MQ 适配器）      T04（V0002 Schema）
+        T01（消息契约）        T02（MQ 适配器）      T04（V0003 Schema）
               │                       │                       │
               └──────┬────────────────┴───────────┬───────────┘
                      ▼                            ▼
@@ -207,7 +207,7 @@
 
 ---
 
-### EA-2B0-T04：`V0002` Schema 变更（`outbox_event`）
+### EA-2B0-T04：`V0003` Schema 变更（`outbox_event`）
 
 **1. 实施目标**
 
@@ -222,7 +222,8 @@
 
 **3. 修改文件或模块范围**
 
-- 新增：`backend/scripts/sql/V0002__outbox_event_idempotency_and_contract.sql`
+- 新增：`backend/scripts/sql/V0003__outbox_event_idempotency_and_contract.sql`
+  （**版本号顺延** —— `V0002` 已被 Phase 2.0 前置占用，见 ADR-0035 D7）
 - 修改：`backend/src/enterprise_agent/runtime/outbox/models.py`（ORM 同步）
 - 修改：`backend/src/enterprise_agent/infrastructure/database/orm.py`（如需新的命名辅助）
 - 修改测试：`backend/tests/unit/test_orm_models.py`（若守卫需放宽）
@@ -253,7 +254,7 @@
 
 **7. 验收标准**
 
-- [ ] `V0002` 脚本存在且被 `init_db.sql` 引入；
+- [ ] `V0003` 脚本存在且被 `init_db.sql` 引入；
 - [ ] ORM ↔ DDL 守卫全绿；
 - [ ] `agent_task` / `agent_run` 的 DDL **零变更**。
 

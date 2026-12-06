@@ -273,6 +273,13 @@ Checkpointer 侧标识（`checkpoint_id` 已在签名里）；**若复核结论�
   现状挂账见 [`docs/development/README.md`](
   ../development/README.md)「切片 A 补充修订」段。
 
+  > **⚠ 本段已被 [ADR-0036](0036-checkpoint-reference-run-decoupling.md)
+  > D1 / D2 取代（2026-12-06）** —— 「跨 Run 复用属于冲突、按调用方 bug
+  > 处理」的处置**已作废**：引用与 Run **已解耦**，跨 Run 复用**允许**
+  > （只补一条关联行），「冲突」收窄为「同一幂等键指向**另一个任务**」。
+  > 上述段落保留作为**决策过程**的记录 —— 它解释了「当时为什么那样判」，
+  > 以及「后来为什么改」。
+
   **影响** —— `CheckpointReferenceError` 的 ``DUPLICATE_REFERENCE``
   **保留但语义收窄**：不再表示「重复登记」，只表示「同一幂等键指向了
   **另一个**执行尝试」或「撞了唯一约束却读不回既有行」；Harness 侧按该

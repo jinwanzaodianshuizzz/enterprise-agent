@@ -434,6 +434,43 @@ def _rule_production_forbids_dev_identity(view: _FieldView) -> str | None:
     return None
 
 
+def _rule_production_requires_token_secret(view: _FieldView) -> str | None:
+    """生产环境**必须**配置令牌签名密钥，且长度 ≥ 32（Phase 1.1 · ADR-0037 D5）。
+
+    **为什么是拒绝启动而不是运行期告警**：生产环境没有令牌密钥就没有
+    身份来源 —— 每个请求都会 401，而根因只是「少配一个环境变量」。
+    与既有 production 护栏同构：**默认拒绝，例外需显式声明**。
+
+    **为什么有长度下限** —— HS256 的密钥强度取决于**密钥长度**；
+    32 字符是基本的熵门槛。太短的密钥让令牌可被离线穷举伪造。
+
+    :param view: 字段视图。
+    :return: 违规消息；合规时返回 ``None``。
+    """
+    if _get_environment(view) is not Environment.PRODUCTION:
+        return None
+    if view.has_error("auth_token_secret"):
+        return None
+    value = view.get("auth_token_secret")
+    if value is None:
+        return (
+            "生产环境必须配置 EA_AUTH_TOKEN_SECRET"
+            "（Phase 1.1 · ADR-0037 D5）"
+        )
+    secret_text = value.get_secret_value() if hasattr(value, "get_secret_value") else str(value)
+    if not secret_text.strip():
+        return (
+            "生产环境必须配置 EA_AUTH_TOKEN_SECRET"
+            "（Phase 1.1 · ADR-0037 D5）"
+        )
+    if len(secret_text) < 32:
+        return (
+            f"EA_AUTH_TOKEN_SECRET 长度不得少于 32 字符（当前 {len(secret_text)}）"
+            "（Phase 1.1 · ADR-0037 D5）"
+        )
+    return None
+
+
 #: 全部模型级规则 —— **一处**求值，顺序即报告顺序。
 MODEL_LEVEL_RULES: tuple[Callable[[_FieldView], str | None], ...] = (
     _rule_production_requires_database,
@@ -441,6 +478,7 @@ MODEL_LEVEL_RULES: tuple[Callable[[_FieldView], str | None], ...] = (
     _rule_production_forbids_openapi,
     _rule_testing_local_only,
     _rule_production_forbids_dev_identity,
+    _rule_production_requires_token_secret,
 )
 
 
@@ -722,6 +760,30 @@ class Settings(BaseSettings):
     agent_execution_timeout_seconds: float = Field(default=120.0, gt=0)
     #: 用户输入 ``query`` 的长度上限。
     agent_max_query_length: int = Field(default=4000, ge=1)
+
+    # —— 认证与令牌（Phase 1.1 · ADR-0037 D5）——
+    #
+    # **为什么是进程级配置而不是数据库表**：令牌密钥是**部署形态**
+    # （一个部署一套），不是业务数据；``app.config_*`` 是 Agent 运行时配置，
+    # 语义完全不同（``CLAUDE.md`` §5.4）。
+    #: 令牌签名密钥。**机密** —— 用 ``SecretStr`` 承载，脱敏视图里只出现掩码。
+    #:
+    #: **``production`` 必填且长度 ≥ 32** —— 由模型级规则
+    #: ``_rule_production_requires_token_secret`` 守住（拒绝启动）。
+    #: 留空 = 未启用令牌身份（开发态身份仍然可用）。
+    auth_token_secret: SecretStr | None = None
+    #: 令牌有效期（秒）。
+    auth_token_ttl_seconds: int = Field(default=3600, ge=60)
+    #: 令牌 ``iss`` 声明值 —— 校验时必须一致。
+    auth_token_issuer: str = "enterprise-agent"
+    #: PBKDF2 迭代次数（口令哈希）。
+    #:
+    #: 默认 600000 —— OWASP 对 PBKDF2-HMAC-SHA256 的建议值。
+    #: 提高它**只影响新口令的哈希耗时**，存量口令按各自哈希串里记录的
+    #: 迭代次数校验，不受影响。
+    auth_password_hash_iterations: int = Field(default=600000, ge=10000)
+    #: 口令最小长度（种子脚本与将来的注册端点使用）。
+    auth_password_min_length: int = Field(default=8, ge=1)
 
     # —— 开发态身份（Phase 1.0 · ADR-0026 D6）——
     #

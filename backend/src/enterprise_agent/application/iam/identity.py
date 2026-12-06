@@ -68,11 +68,20 @@ class AuthenticatedIdentity:
 
 @runtime_checkable
 class IdentityProvider(Protocol):
-    """「当前请求的可信身份是谁」的窄接口。"""
+    """「当前请求的可信身份是谁」的窄接口。
 
-    async def current_identity(self) -> AuthenticatedIdentity:
+    **Phase 1.1 起接受可选的 Bearer 令牌**（ADR-0037 D6）—— 协议是
+    「本次请求是谁」的**唯一**入口，要让它看见令牌，最自然的做法就是把
+    令牌**作为参数**传进来；另开旁路会让「令牌身份」与「静态身份」
+    两套语义并存。
+    """
+
+    async def current_identity(
+        self, bearer_token: str | None = None
+    ) -> AuthenticatedIdentity:
         """取当前请求的可信身份。
 
+        :param bearer_token: 请求携带的 Bearer 令牌；``None`` 表示没带。
         :raises IdentityUnavailableError: 身份源不可用（未装配 / 未配置）。
         """
         ...
@@ -102,11 +111,18 @@ class StaticDevelopmentIdentity:
         """租户与用户**都**配置了才算已配置 —— 半个身份没有意义。"""
         return bool(self._tenant_id) and bool(self._user_id)
 
-    async def current_identity(self) -> AuthenticatedIdentity:
+    async def current_identity(
+        self, bearer_token: str | None = None
+    ) -> AuthenticatedIdentity:
         """返回静态身份。
 
+        **忽略 ``bearer_token``** —— 开发态身份是**写死**的，
+        优先级由组合身份提供方决定（Bearer 令牌优先）。
+
+        :param bearer_token: 请求携带的 Bearer 令牌（本实现不用）。
         :raises IdentityUnavailableError: 未配置开发态身份。
         """
+        del bearer_token
         if not self.is_configured:
             raise IdentityUnavailableError(
                 "身份提供方未配置开发态身份，相关能力当前不可用",

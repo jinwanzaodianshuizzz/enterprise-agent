@@ -173,15 +173,18 @@ def test_ensure_run的签名含幂等所需参数() -> None:
 
 
 def test_create_task预留了幂等键与消息契约参数位() -> None:
-    """``create_task`` 预留**业务幂等键**与**消息契约**两个参数位。
+    """``create_task`` 的**业务幂等键**与**消息契约**两个参数位。
 
-    规格 §10.3 / §10.4：Task 业务幂等键**待独立裁决**（不新增数据库列），
-    消息契约属切片 B —— 两处都**只留参数位**，当前实现忽略。
+    **幂等键已实现**（ADR-0035）—— 作用域 ``(tenant_id, idempotency_key)``，
+    命中返回既有 Task，跨会话复用报冲突；实现细节见
+    ``tests/unit/test_task_idempotency.py``。
+
+    **消息契约仍只是参数位** —— 属切片 B，当前实现忽略。
     """
     参数 = inspect.signature(TaskManager.create_task).parameters
 
-    assert "idempotency_key" in 参数, "缺少 Task 业务幂等键预留位"
-    assert 参数["idempotency_key"].default is None, "幂等键预留位默认值必须是 None"
+    assert "idempotency_key" in 参数, "缺少 Task 业务幂等键参数位"
+    assert 参数["idempotency_key"].default is None, "幂等键参数默认值必须是 None"
     assert "message_contract" in 参数, "缺少消息契约预留位"
     assert 参数["message_contract"].default is None, "消息契约预留位默认值必须是 None"
 

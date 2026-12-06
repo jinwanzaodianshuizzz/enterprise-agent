@@ -3,7 +3,7 @@
 校验内容：
 
 * 5 个业务 Schema 存在；
-* Phase 0.2B 初始 DDL 的 **41 张表**全部存在，且不多不少；
+* 初始 DDL 的 **42 张表**全部存在，且不多不少；
 * ``app.skill_definition`` **有意不预建**（ADR-0017 六，延后至 Phase 4）；
 * **逐表逐列**核对列名 / 类型 / 可空 / 默认值（不只数表数量）；
 * 逐表核对主键定义。
@@ -22,7 +22,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
 CREATED_TABLES = sorted(SPEC.created_tables)
-EXPECTED_TABLE_COUNT = 41
+EXPECTED_TABLE_COUNT = 42
 
 
 def test_五个业务schema齐全(conn: psycopg.Connection) -> None:
@@ -31,9 +31,9 @@ def test_五个业务schema齐全(conn: psycopg.Connection) -> None:
     assert catalog.list_schemas(conn) == set(BUSINESS_SCHEMAS)
 
 
-def test_初始表数量为41(conn: psycopg.Connection) -> None:
-    """Phase 0.2B 初始 DDL 恰好创建 41 张表（设计文档 42 张减去有意延期的 1 张）。"""
-    assert EXPECTED_TABLE_COUNT == 41
+def test_初始表数量为42(conn: psycopg.Connection) -> None:
+    """初始 DDL 恰好创建 42 张表（设计文档 43 张减去有意延期的 1 张）。"""
+    assert EXPECTED_TABLE_COUNT == 42
     assert len(CREATED_TABLES) == EXPECTED_TABLE_COUNT
     assert len(catalog.list_tables(conn)) == EXPECTED_TABLE_COUNT
 
@@ -93,7 +93,7 @@ def test_主键定义与设计文档一致(conn: psycopg.Connection, table: str)
 
 
 def test_每张表都有主键(conn: psycopg.Connection) -> None:
-    """41 张表都必须有主键（ADR-0015 一：UUIDv7 主键）。"""
+    """42 张表都必须有主键（ADR-0015 一：UUIDv7 主键）。"""
     primary_keys = catalog.list_primary_keys(conn)
     missing = sorted(set(CREATED_TABLES) - set(primary_keys))
     assert missing == []

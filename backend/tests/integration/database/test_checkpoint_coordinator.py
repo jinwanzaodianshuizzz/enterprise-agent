@@ -34,15 +34,20 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 # 导入即把全部映射模型登记进共享 MetaData —— 跨 Schema 外键的目标表
 # 必须已登记，否则 flush 时抛 NoReferencedTableError。
 import enterprise_agent.application.orm_registry  # noqa: F401
-from enterprise_agent.application.iam.models import Tenant
+from enterprise_agent.application.config.models import ConfigSnapshot
+from enterprise_agent.application.iam.models import Tenant, User
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
-from enterprise_agent.runtime.checkpoint.models import ExecutionCheckpointRef
+from enterprise_agent.runtime.checkpoint.models import (
+    ExecutionCheckpointRef,
+    ExecutionCheckpointRunRef,
+)
 from enterprise_agent.runtime.checkpoint.repository import (
     CheckpointRefRecord,
     CheckpointRefRepository,
 )
 from enterprise_agent.runtime.ports.checkpoint_port import CheckpointReferenceError
+from enterprise_agent.runtime.session.models import AgentSession
 from enterprise_agent.runtime.task.models import AgentTask
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
 
@@ -76,6 +81,7 @@ async def 上下文(
 
     return {
         "tenant_id": tenant.id,
+        "user_id": user.id,
         "session_id": agent_session.id,
         "thread_id": agent_session.thread_id,
         "task_id": task.id,
@@ -179,15 +185,17 @@ async def test_重复登记返回既有行(
 
 
 @pytest.mark.asyncio
-async def test_幂等键撞到另一个执行尝试时抛领域异常(
+async def test_跨Run复用同一个checkpoint允许并补关联行(
     协调器: CheckpointCoordinator,
     上下文: dict[str, uuid.UUID],
     standalone_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """同一 ``(thread_id, checkpoint_id)`` 登记到**另一个 Run** → 领域异常。
+    """同一 ``(thread_id, checkpoint_id)`` 登记到**另一个 Run** → **允许**。
 
-    那不是「同一个请求重放」，而是两条不同登记撞了同一个键 ——
-    恢复流程按 ``run_id`` 取引用时会指向错误的执行尝试。
+    **引用与 Run 已解耦**（ADR-0036 D1 / D2）—— 引用行不再持有 ``run_id``；
+    跨 Run 复用只**补一条关联行**，**不是冲突**。
+
+    这正是**故障恢复**的动作：新 Run 接着旧 Run 的进度继续。
     """
     await 协调器.register_reference(
         task_id=str(上下文["task_id"]),
@@ -207,9 +215,72 @@ async def test_幂等键撞到另一个执行尝试时抛领域异常(
         await 会话.commit()
         另一个run_id = 另一个run.id
 
+    视图 = await 协调器.register_reference(
+        task_id=str(上下文["task_id"]),
+        run_id=str(另一个run_id),
+        thread_id=str(上下文["thread_id"]),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+
+    assert 视图.run_id == str(另一个run_id)
+
+    async with read_session(standalone_session_factory) as 会话:
+        引用行们 = (await 会话.execute(select(ExecutionCheckpointRef))).scalars().all()
+        关联行们 = (
+            await 会话.execute(select(ExecutionCheckpointRunRef))
+        ).scalars().all()
+
+    assert len(引用行们) == 1, "跨 Run 复用不得新建引用行"
+    assert len(关联行们) == 2, "跨 Run 复用必须补一条关联行"
+    assert {行.run_id for 行 in 关联行们} == {上下文["run_id"], 另一个run_id}
+
+
+@pytest.mark.asyncio
+async def test_跨Task复用同一个checkpoint抛领域异常(
+    协调器: CheckpointCoordinator,
+    上下文: dict[str, uuid.UUID],
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """同一 ``(thread_id, checkpoint_id)`` 登记到**另一个 Task** → 领域异常。
+
+    **跨 Task 才是冲突** —— 恢复流程按 Task 找引用；拿到别的任务的进度，
+    比跨 Run 复用严重得多（ADR-0036 D2）。
+    """
+    await 协调器.register_reference(
+        task_id=str(上下文["task_id"]),
+        run_id=str(上下文["run_id"]),
+        thread_id=str(上下文["thread_id"]),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+
+    # 另一个 Task（同一会话与线程）。
+    async with standalone_session_factory() as 会话:
+        tenant = await 会话.get(Tenant, 上下文["tenant_id"])
+        agent_session = await 会话.get(AgentSession, 上下文["session_id"])
+        user = await 会话.get(User, 上下文["user_id"])
+        原task = await 会话.get(AgentTask, 上下文["task_id"])
+        assert tenant is not None and agent_session is not None and user is not None
+        assert 原task is not None
+        # **复用**既有配置快照 —— 同租户下再建一份会撞 ``agent_config``
+        # 的部分唯一索引（租户内 ``(config_type, name)`` 唯一）。
+        snapshot = await 会话.get(ConfigSnapshot, 原task.config_snapshot_id)
+        assert snapshot is not None
+        另一个task = await seed_task(
+            会话, tenant, user=user, agent_session=agent_session, snapshot=snapshot
+        )
+        await 会话.commit()
+        另一个task_id = 另一个task.id
+        另一个run = await seed_run(会话, tenant, task=另一个task)
+        await 会话.commit()
+        另一个run_id = 另一个run.id
+
     with pytest.raises(CheckpointReferenceError) as 异常信息:
         await 协调器.register_reference(
-            task_id=str(上下文["task_id"]),
+            task_id=str(另一个task_id),
             run_id=str(另一个run_id),
             thread_id=str(上下文["thread_id"]),
             checkpoint_id="cp-1",

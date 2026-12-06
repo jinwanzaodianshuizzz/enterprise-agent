@@ -121,7 +121,7 @@ def test_部分唯一索引集合与设计文档一致(conn: psycopg.Connection)
 
 
 def test_唯一约束数量符合预期() -> None:
-    assert len(PLAIN_UNIQUES) == 25
+    assert len(PLAIN_UNIQUES) == 27
     assert len(PARTIAL_UNIQUES) == 15
 
 

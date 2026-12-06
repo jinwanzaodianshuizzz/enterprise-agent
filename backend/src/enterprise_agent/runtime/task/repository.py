@@ -40,6 +40,9 @@ class TaskRecord:
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+    #: **Task 业务幂等键**（ADR-0035 D1）—— 可空；``None`` 表示该 Task
+    #: 不参与幂等去重。
+    idempotency_key: str | None
 
 
 def _to_record(obj: AgentTask) -> TaskRecord:
@@ -57,6 +60,7 @@ def _to_record(obj: AgentTask) -> TaskRecord:
         created_at=obj.created_at,
         updated_at=obj.updated_at,
         completed_at=obj.completed_at,
+        idempotency_key=obj.idempotency_key,
     )
 
 
@@ -84,6 +88,7 @@ class TaskRepository(Repository[AgentTask, TaskRecord]):
         user_id: uuid.UUID,
         input_payload: dict[str, Any],
         config_snapshot_id: uuid.UUID,
+        idempotency_key: str | None = None,
     ) -> TaskRecord:
         """新建 Task。
 
@@ -91,7 +96,13 @@ class TaskRepository(Repository[AgentTask, TaskRecord]):
         内部 ``flush()`` 只是把 INSERT 送到数据库并回填服务端生成的列，
         **不等于提交**。
 
+        **幂等键的唯一性由数据库保证** —— ``(tenant_id, idempotency_key)``
+        上的唯一约束（ADR-0035 D5）。本方法**不做「先查后插」的预检**
+        （那是读-改-写，并发下必然漏判）；幂等逻辑在 Manager 层
+        （先查 → 撞约束 → SAVEPOINT → 再查）。
+
         :param session: 外部传入的会话。
+        :param idempotency_key: Task 业务幂等键；``None`` 表示不参与去重。
         """
         obj = AgentTask(
             tenant_id=tenant_id,
@@ -100,10 +111,32 @@ class TaskRepository(Repository[AgentTask, TaskRecord]):
             input_payload=input_payload,
             config_snapshot_id=config_snapshot_id,
             status=TaskStatus.QUEUED.value,
+            idempotency_key=idempotency_key,
         )
         session.add(obj)
         await session.flush()
         return _to_record(obj)
+
+    async def find_by_idempotency_key(
+        self,
+        session: AsyncSession,
+        tenant_id: uuid.UUID,
+        idempotency_key: str,
+    ) -> TaskRecord | None:
+        """按 ``(tenant_id, idempotency_key)`` 查找 Task。
+
+        **幂等键作用域含 ``tenant_id``**（ADR-0035 D1）—— 不同租户用同一个
+        键互不相干。``tenant_id`` 是**查询条件**而非可选参数：
+        跨租户读写在数据层就被挡住。
+        """
+        result = await session.execute(
+            select(AgentTask).where(
+                AgentTask.tenant_id == tenant_id,
+                AgentTask.idempotency_key == idempotency_key,
+            )
+        )
+        obj = result.scalar_one_or_none()
+        return None if obj is None else _to_record(obj)
 
     async def list_by_session(
         self, session: AsyncSession, session_id: uuid.UUID

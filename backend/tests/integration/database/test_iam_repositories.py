@@ -27,8 +27,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import enterprise_agent.application.orm_registry  # noqa: F401
 from enterprise_agent.application.iam.models import User, UserStatus
 from enterprise_agent.application.iam.repository import (
+    RoleRepository,
     TenantRepository,
     UserRepository,
+    UserRoleRepository,
 )
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.shared.exceptions import ResourceNotFoundError
@@ -301,3 +303,129 @@ async def test_用户仓储写入在事务正常退出后可见(
         found = await repo.find_by_username(session, tenant_id, "alice")
         assert found is not None
         assert found.display_name == "应当可见"
+
+
+# --------------------------------------------------------------------------------------
+# Role / UserRole Repository（Phase 1.1 · ADR-0037 D12）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_角色仓储读写与按编码查找(db_session: AsyncSession) -> None:
+    """新建角色后可按 ``(tenant_id, code)`` 找回。"""
+    repo = RoleRepository()
+    tenant = await seed_tenant(db_session)
+
+    created = await repo.create(
+        db_session, tenant_id=tenant.id, code="tenant_admin", name="租户管理员"
+    )
+    await db_session.commit()
+
+    assert created.code == "tenant_admin"
+    assert created.status == "ACTIVE"
+    assert created.is_system is False
+
+    found = await repo.find_by_code(db_session, tenant.id, "tenant_admin")
+    assert found is not None
+    assert found.id == created.id
+
+    assert await repo.find_by_code(db_session, tenant.id, "不存在") is None
+
+
+@pytest.mark.asyncio
+async def test_同租户内重复角色编码由数据库唯一约束拒绝(
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """``(tenant_id, code)`` 唯一由**数据库**保证 —— 仓储不做预检。"""
+    async with standalone_session_factory() as session:
+        tenant = await seed_tenant(session)
+        repo = RoleRepository()
+        await repo.create(
+            session, tenant_id=tenant.id, code="tenant_admin", name="租户管理员"
+        )
+        await session.commit()
+
+        with pytest.raises(IntegrityError):
+            await repo.create(
+                session, tenant_id=tenant.id, code="tenant_admin", name="重复"
+            )
+            await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_用户角色关联与角色编码查询(db_session: AsyncSession) -> None:
+    """关联行建好后，按用户查出其**角色编码**列表。"""
+    roles = RoleRepository()
+    user_roles = UserRoleRepository()
+    users = UserRepository()
+    tenant = await seed_tenant(db_session)
+    user = await users.create(
+        db_session, tenant_id=tenant.id, username="alice", display_name="Alice"
+    )
+    admin = await roles.create(
+        db_session, tenant_id=tenant.id, code="tenant_admin", name="租户管理员"
+    )
+    reader = await roles.create(
+        db_session, tenant_id=tenant.id, code="reader", name="只读"
+    )
+    await user_roles.create(
+        db_session, user_id=user.id, role_id=admin.id, tenant_id=tenant.id
+    )
+    await user_roles.create(
+        db_session, user_id=user.id, role_id=reader.id, tenant_id=tenant.id
+    )
+    await db_session.commit()
+
+    编码们 = await user_roles.list_role_codes(db_session, tenant.id, user.id)
+    assert 编码们 == ["reader", "tenant_admin"]
+
+
+@pytest.mark.asyncio
+async def test_角色编码查询按租户隔离(db_session: AsyncSession) -> None:
+    """**冗余的** ``tenant_id`` 列在此生效 —— 别的租户查不到。"""
+    roles = RoleRepository()
+    user_roles = UserRoleRepository()
+    users = UserRepository()
+    tenant_a = await seed_tenant(db_session)
+    tenant_b = await seed_tenant(db_session)
+    user = await users.create(
+        db_session, tenant_id=tenant_a.id, username="alice", display_name="Alice"
+    )
+    role = await roles.create(
+        db_session, tenant_id=tenant_a.id, code="tenant_admin", name="租户管理员"
+    )
+    await user_roles.create(
+        db_session, user_id=user.id, role_id=role.id, tenant_id=tenant_a.id
+    )
+    await db_session.commit()
+
+    assert await user_roles.list_role_codes(db_session, tenant_a.id, user.id) == [
+        "tenant_admin"
+    ]
+    assert await user_roles.list_role_codes(db_session, tenant_b.id, user.id) == []
+
+
+@pytest.mark.asyncio
+async def test_认证专用记录含口令散列且普通记录不含(db_session: AsyncSession) -> None:
+    """**认证专用**入口带口令哈希；普通入口**不带**。
+
+    这是「谁能看到口令哈希」在**类型上**的显式化（CLAUDE.md §4 红线 11）。
+    """
+    users = UserRepository()
+    tenant = await seed_tenant(db_session)
+    await users.create(
+        db_session,
+        tenant_id=tenant.id,
+        username="alice",
+        display_name="Alice",
+        password_hash="pbkdf2_sha256$1$c2FsdA==$aGFzaA==",
+    )
+    await db_session.commit()
+
+    认证记录 = await users.find_credentials_by_username(db_session, tenant.id, "alice")
+    assert 认证记录 is not None
+    assert 认证记录.password_hash is not None
+
+    from enterprise_agent.application.iam.repository import UserRecord
+
+    assert "password_hash" not in UserRecord.__dataclass_fields__

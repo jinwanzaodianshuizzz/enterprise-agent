@@ -39,10 +39,15 @@ class 假身份提供方:
             permissions=("read",),
         )
         self.调用次数 = 0
+        #: 收到的 Bearer 令牌 —— 断言「令牌被透传到身份提供方」。
+        self.收到的令牌: list[str | None] = []
 
-    async def current_identity(self) -> AuthenticatedIdentity:
+    async def current_identity(
+        self, bearer_token: str | None = None
+    ) -> AuthenticatedIdentity:
         """返回固定身份。"""
         self.调用次数 += 1
+        self.收到的令牌.append(bearer_token)
         return self.身份
 
 
@@ -245,7 +250,9 @@ async def test_身份异常原样上抛() -> None:
     """身份提供方抛出的异常原样上抛 —— 服务层不改写身份语义。"""
 
     class 炸裂提供方:
-        async def current_identity(self) -> AuthenticatedIdentity:
+        async def current_identity(
+            self, bearer_token: str | None = None
+        ) -> AuthenticatedIdentity:
             raise RuntimeError("身份源炸了")
 
     服务 = AgentService(

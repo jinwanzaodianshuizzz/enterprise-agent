@@ -17,6 +17,14 @@
 -- 幂等性：表 / 序列 / 索引用 IF NOT EXISTS；延后回填的 ALTER TABLE ADD CONSTRAINT
 --       用 DO 块做存在性判断。重复执行安全。
 --
+-- ⚠ 2026-12-06 前向兼容修正（docs/adr/0036-checkpoint-reference-run-decoupling.md
+--   「修订」段）：本脚本中 ``execution_checkpoint_ref`` 上原有一条以 ``run_id``
+--   为列的索引。该列已被 V0002 删除（Checkpoint 引用与 Run 解耦），而删列会
+--   连带删掉该索引 —— 于是「重复执行 init_db.sql」时原语句会因列不存在而失败，
+--   破坏 init_db.sql 的幂等性。索引已改为按 ``task_id`` 建立（真实用途：
+--   恢复协调按 Task 找最近 Checkpoint）。**这是本脚本唯一的改动**，
+--   对全新初始化的库**结构等价**。
+--
 -- 外键策略：跨 Schema 外键启用；全部 ON DELETE RESTRICT（ADR-0015 默认项 5、6）。
 -- 枚举载体：text + CHECK 约束，不使用 PostgreSQL 原生 ENUM（ADR-0015 默认项 3）。
 -- =====================================================================
@@ -935,7 +943,14 @@ CREATE INDEX IF NOT EXISTS idx_worker_last_heartbeat_at ON runtime.worker (last_
 CREATE INDEX IF NOT EXISTS idx_worker_pool_type_status ON runtime.worker (pool_type, status);
 CREATE INDEX IF NOT EXISTS idx_tool_execution_task_id_run_id ON runtime.tool_execution (task_id, run_id);
 CREATE INDEX IF NOT EXISTS idx_tool_execution_tool_name_created_at ON runtime.tool_execution (tool_name, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_execution_checkpoint_ref_run_id_created_at ON runtime.execution_checkpoint_ref (run_id, created_at DESC);
+-- ⚠ 2026-12-06 前向兼容修正（见 docs/adr/0036-checkpoint-reference-run-decoupling.md
+--   「修订」段）：此处**原为** ``idx_execution_checkpoint_ref_run_id_created_at``，
+--   建立在 ``execution_checkpoint_ref.run_id`` 上。该列已被 V0002 删除
+--   （Checkpoint 引用与 Run 解耦），而删列会**连带删掉**这条索引 ——
+--   于是「重复执行 init_db.sql」时本语句会因列不存在而失败。
+--   改为按 ``task_id`` 建索引：恢复协调按 Task 找最近 Checkpoint
+--   （ADR-0036 影响①）是这条索引的**真实**用途。
+CREATE INDEX IF NOT EXISTS idx_execution_checkpoint_ref_task_id_created_at ON runtime.execution_checkpoint_ref (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_permission_category ON iam.permission (category);
 CREATE INDEX IF NOT EXISTS idx_role_tenant_id_status ON iam.role (tenant_id, status);
 CREATE INDEX IF NOT EXISTS idx_user_tenant_id_status ON iam.user (tenant_id, status);

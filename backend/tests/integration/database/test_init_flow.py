@@ -2,7 +2,7 @@
 
 校验内容：
 
-* 在**全新的空库**上执行 ``init_db.sql`` 成功，初始化后结构完整（5 Schema + 41 表）；
+* 在**全新的空库**上执行 ``init_db.sql`` 成功，初始化后结构完整（5 Schema + 42 表）；
 * ``init_db.sql`` 的 psql ``\\ir`` 引入机制正常工作（版本化脚本真的被执行了）；
 * 初始化**幂等**：重复执行不报错、不改变结构；
 * 初始化**非破坏性**：已有数据不会被清空（不会对有数据的库做重置）；
@@ -29,7 +29,7 @@ from .paths import BUSINESS_SCHEMAS, INIT_SQL, REPO_ROOT, VERSIONED_SQL_DIR
 pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
-EXPECTED_TABLE_COUNT = 41
+EXPECTED_TABLE_COUNT = 42
 
 
 def _count_objects(url: str) -> tuple[set[str], set[str]]:
@@ -40,7 +40,7 @@ def _count_objects(url: str) -> tuple[set[str], set[str]]:
 
 
 def test_空库初始化成功且结构完整(create_database, psql_binary: str) -> None:
-    """全新空库执行 init_db.sql → 成功；随后 5 个 Schema + 41 张表齐全。"""
+    """全新空库执行 init_db.sql → 成功；随后 5 个 Schema + 42 张表齐全。"""
     _, url = create_database()
     result = run_psql(url, INIT_SQL, psql=psql_binary)
     assert result.returncode == 0, f"初始化失败：\n{result.stdout}\n{result.stderr}"

@@ -34,6 +34,8 @@ from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinato
 from enterprise_agent.runtime.checkpoint.repository import (
     CheckpointRefRecord,
     CheckpointRefRepository,
+    CheckpointRunRefRecord,
+    CheckpointRunRefRepository,
 )
 from enterprise_agent.runtime.ports.checkpoint_port import (
     CheckpointReferenceError,
@@ -128,17 +130,23 @@ class _假驱动异常(Exception):
 
 
 class 假Run仓储:
-    """``RunRepository`` 的最小替身。"""
+    """``RunRepository`` 的最小替身。
 
-    def __init__(self, 记录: RunRecord | None) -> None:
-        self.记录 = 记录
+    **支持多条 Run** —— 解耦之后「另一个 Run 登记同一个 checkpoint」
+    是**正常路径**（ADR-0036 D2），用例需要同时存在两条 Run。
+    """
+
+    def __init__(self, 记录: RunRecord | None, *其它: RunRecord) -> None:
+        self.记录们: list[RunRecord] = [记录] if 记录 is not None else []
+        self.记录们.extend(其它)
         self.查询: list[uuid.UUID] = []
 
     async def find_by_id(self, session: Any, entity_id: uuid.UUID) -> RunRecord | None:
         self.查询.append(entity_id)
-        if self.记录 is None or self.记录.id != entity_id:
-            return None
-        return self.记录
+        for 记录 in self.记录们:
+            if 记录.id == entity_id:
+                return 记录
+        return None
 
 
 class 假引用仓储:
@@ -151,7 +159,6 @@ class 假引用仓储:
     def __init__(self) -> None:
         self.创建参数: list[dict[str, Any]] = []
         self.已创建: list[CheckpointRefRecord] = []
-        self.按Run: list[CheckpointRefRecord] = []
         self.按Checkpoint: CheckpointRefRecord | None = None
         self.撞约束: str | None = None
         #: **第一次** ``find_by_checkpoint`` 返回 ``None`` —— 模拟并发窗口：
@@ -168,7 +175,6 @@ class 假引用仓储:
         *,
         tenant_id: uuid.UUID,
         task_id: uuid.UUID,
-        run_id: uuid.UUID,
         thread_id: uuid.UUID,
         checkpoint_id: str,
         checkpoint_ns: str | None = None,
@@ -179,7 +185,6 @@ class 假引用仓储:
             {
                 "tenant_id": tenant_id,
                 "task_id": task_id,
-                "run_id": run_id,
                 "thread_id": thread_id,
                 "checkpoint_id": checkpoint_id,
                 "checkpoint_ns": checkpoint_ns,
@@ -193,7 +198,6 @@ class 假引用仓储:
         记录 = _造引用记录(
             tenant_id=tenant_id,
             task_id=task_id,
-            run_id=run_id,
             thread_id=thread_id,
             checkpoint_id=checkpoint_id,
             checkpoint_ns=checkpoint_ns,
@@ -202,8 +206,10 @@ class 假引用仓储:
         self.已创建.append(记录)
         return 记录
 
-    async def list_by_run(self, session: Any, run_id: uuid.UUID) -> list[CheckpointRefRecord]:
-        return list(self.按Run)
+    async def list_by_ids(
+        self, session: Any, ref_ids: list[uuid.UUID]
+    ) -> list[CheckpointRefRecord]:
+        return [记录 for 记录 in self.已创建 if 记录.id in ref_ids]
 
     async def find_by_checkpoint(
         self, session: Any, thread_id: uuid.UUID, checkpoint_id: str
@@ -217,6 +223,60 @@ class 假引用仓储:
         if 记录.thread_id != thread_id or 记录.checkpoint_id != checkpoint_id:
             return None
         return 记录
+
+
+class 假关联仓储:
+    """``CheckpointRunRefRepository`` 的最小替身 —— 记录关联行。
+
+    **为什么需要** —— 解耦之后「引用 ↔ Run」是**多对多**关系，
+    关联行有自己的仓储（ADR-0036 D1 / D8）。
+    """
+
+    def __init__(self) -> None:
+        self.已创建: list[CheckpointRunRefRecord] = []
+        #: 预先置入的关联行（按 ``(checkpoint_ref_id, run_id)`` 索引）。
+        self.关联: dict[tuple[uuid.UUID, uuid.UUID], CheckpointRunRefRecord] = {}
+        self.撞约束: str | None = None
+        self.保存点深度: list[int] = []
+
+    async def create(
+        self,
+        session: Any,
+        *,
+        checkpoint_ref_id: uuid.UUID,
+        run_id: uuid.UUID,
+    ) -> CheckpointRunRefRecord:
+        self.保存点深度.append(getattr(session, "保存点深度", 0))
+        if self.撞约束 is not None:
+            raise IntegrityError("INSERT", {}, _假驱动异常(self.撞约束))
+        记录 = CheckpointRunRefRecord(
+            id=uuid.uuid4(),
+            checkpoint_ref_id=checkpoint_ref_id,
+            run_id=run_id,
+            created_at=datetime.now(UTC),
+        )
+        self.已创建.append(记录)
+        self.关联[(checkpoint_ref_id, run_id)] = 记录
+        return 记录
+
+    async def find_by_ref_and_run(
+        self, session: Any, checkpoint_ref_id: uuid.UUID, run_id: uuid.UUID
+    ) -> CheckpointRunRefRecord | None:
+        return self.关联.get((checkpoint_ref_id, run_id))
+
+    async def list_by_ref(
+        self, session: Any, checkpoint_ref_id: uuid.UUID
+    ) -> list[CheckpointRunRefRecord]:
+        return [
+            记录
+            for 记录 in self.已创建
+            if 记录.checkpoint_ref_id == checkpoint_ref_id
+        ]
+
+    async def list_ref_ids_by_run(
+        self, session: Any, run_id: uuid.UUID
+    ) -> list[uuid.UUID]:
+        return [记录.checkpoint_ref_id for 记录 in self.已创建 if 记录.run_id == run_id]
 
 
 def _造Task记录(
@@ -240,6 +300,7 @@ def _造Task记录(
         created_at=时刻,
         updated_at=时刻,
         completed_at=None,
+        idempotency_key=None,
     )
 
 
@@ -286,18 +347,16 @@ def _造引用记录(
     *,
     tenant_id: uuid.UUID,
     task_id: uuid.UUID,
-    run_id: uuid.UUID,
     thread_id: uuid.UUID,
     checkpoint_id: str,
     checkpoint_ns: str | None = None,
     checkpoint_metadata: dict[str, Any] | None = None,
 ) -> CheckpointRefRecord:
-    """造一条引用记录。"""
+    """造一条引用记录（**不含** ``run_id`` —— 解耦后引用行不带它）。"""
     return CheckpointRefRecord(
         id=uuid.uuid4(),
         tenant_id=tenant_id,
         task_id=task_id,
-        run_id=run_id,
         thread_id=thread_id,
         checkpoint_id=checkpoint_id,
         checkpoint_ns=checkpoint_ns,
@@ -312,6 +371,8 @@ def _造协调器(
     会话: SessionRecord | None,
     run: RunRecord | None = None,
     引用仓储: 假引用仓储 | None = None,
+    关联仓储: 假关联仓储 | None = None,
+    其它runs: tuple[RunRecord, ...] = (),
 ) -> tuple[CheckpointCoordinator, 假引用仓储]:
     """装配一个协调器（注入替身仓储）。
 
@@ -329,9 +390,10 @@ def _造协调器(
         # 这里用 cast 表达「类型上按仓储对待」—— 生产代码的类型标注与三个
         # Manager 保持一致（收具体仓储类型，不为测试另开 Protocol）。
         refs=cast(CheckpointRefRepository, 引用),
+        run_refs=cast(CheckpointRunRefRepository, 关联仓储 or 假关联仓储()),
         tasks=cast(TaskRepository, 假Task仓储(task)),
         agent_sessions=cast(SessionRepository, 假Session仓储(会话)),
-        runs=cast(RunRepository, 假Run仓储(run)),
+        runs=cast(RunRepository, 假Run仓储(run, *其它runs)),
     )
     return 协调器, 引用
 
@@ -408,21 +470,28 @@ async def test_登记引用返回引用视图() -> None:
 
 @pytest.mark.asyncio
 async def test_按Run列出引用() -> None:
-    """按 ``run_id`` 列出引用，返回 ports 层视图（逐字段）。"""
+    """按 ``run_id`` 列出引用，返回 ports 层视图（逐字段）。
+
+    **实现改走关联表**（ADR-0036 D6）—— 引用行不再持有 ``run_id``，
+    「某个 Run 的引用」= 关联表里该 Run 的关联行所指的那些引用行。
+    """
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
     run = _造Run记录(task=任务)
-    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
+    关联仓储 = 假关联仓储()
+    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run, 关联仓储=关联仓储)
     记录 = _造引用记录(
         tenant_id=任务.tenant_id,
         task_id=任务.id,
-        run_id=run.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
         checkpoint_ns="ns",
         checkpoint_metadata={"attempt": 1},
     )
-    引用.按Run = [记录]
+    引用.已创建.append(记录)
+    await 关联仓储.create(
+        假会话(), checkpoint_ref_id=记录.id, run_id=run.id
+    )
 
     视图们 = await 协调器.list_by_run(run_id=str(run.id))
 
@@ -430,7 +499,7 @@ async def test_按Run列出引用() -> None:
     视图 = 视图们[0]
     assert 视图.id == str(记录.id)
     assert 视图.task_id == str(记录.task_id)
-    assert 视图.run_id == str(记录.run_id)
+    assert 视图.run_id == str(run.id)
     assert 视图.thread_id == str(记录.thread_id)
     assert 视图.checkpoint_id == "cp-1"
     assert 视图.checkpoint_ns == "ns"
@@ -443,15 +512,21 @@ async def test_按Checkpoint查找引用命中与未命中() -> None:
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
     run = _造Run记录(task=任务)
-    协调器, 引用 = _造协调器(task=任务, 会话=会话, run=run)
     记录 = _造引用记录(
         tenant_id=任务.tenant_id,
         task_id=任务.id,
-        run_id=run.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
     )
+    引用 = 假引用仓储()
     引用.按Checkpoint = 记录
+    关联仓储 = 假关联仓储()
+    await 关联仓储.create(
+        假会话(), checkpoint_ref_id=记录.id, run_id=run.id
+    )
+    协调器, 引用 = _造协调器(
+        task=任务, 会话=会话, run=run, 引用仓储=引用, 关联仓储=关联仓储
+    )
 
     命中 = await 协调器.find_by_checkpoint(
         thread_id=str(会话.thread_id), checkpoint_id="cp-1"
@@ -463,7 +538,7 @@ async def test_按Checkpoint查找引用命中与未命中() -> None:
     assert 命中 is not None
     assert 命中.id == str(记录.id)
     assert 命中.task_id == str(记录.task_id)
-    assert 命中.run_id == str(记录.run_id)
+    assert 命中.run_id == str(run.id)
     assert 命中.thread_id == str(记录.thread_id)
     assert 命中.checkpoint_id == "cp-1"
     assert 命中.checkpoint_ns == 记录.checkpoint_ns
@@ -595,7 +670,6 @@ async def test_重复登记先查命中返回既有行() -> None:
     既有 = _造引用记录(
         tenant_id=任务.tenant_id,
         task_id=任务.id,
-        run_id=run.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
     )
@@ -635,7 +709,6 @@ async def test_撞唯一约束后读回既有行() -> None:
     既有 = _造引用记录(
         tenant_id=任务.tenant_id,
         task_id=任务.id,
-        run_id=run.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
     )
@@ -659,37 +732,92 @@ async def test_撞唯一约束后读回既有行() -> None:
 
 
 @pytest.mark.asyncio
-async def test_幂等键撞到另一个执行尝试时抛领域异常() -> None:
-    """同一 ``(thread_id, checkpoint_id)`` 已登记到**别的 Run** → 领域异常。
+async def test_跨Run复用同一个checkpoint不再冲突() -> None:
+    """同一 ``(thread_id, checkpoint_id)`` 被**另一个 Run** 登记 → **允许**。
 
-    那不是「同一个请求重放」，而是两条不同登记撞了同一个键 ——
-    恢复流程按 ``run_id`` 取引用时会指向错误的执行尝试。
+    **引用与 Run 已解耦**（ADR-0036 D2）—— 引用行不再持有 ``run_id``，
+    跨 Run 复用只**补一条关联行**，**不是冲突**。
+
+    这正是**故障恢复**的动作：新 Run 接着旧 Run 的进度继续。
+    旧口径（按 Run 冲突）是切片 A 的挂账项，本用例是它的**反向**断言。
     """
     任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
     run = _造Run记录(task=任务)
     别的run = _造Run记录(task=任务)
     引用仓储 = 假引用仓储()
-    引用仓储.按Checkpoint = _造引用记录(
+    既有 = _造引用记录(
         tenant_id=任务.tenant_id,
         task_id=任务.id,
-        run_id=别的run.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
     )
-    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+    引用仓储.按Checkpoint = 既有
+    关联仓储 = 假关联仓储()
+    协调器, _ = _造协调器(
+        task=任务,
+        会话=会话,
+        run=run,
+        引用仓储=引用仓储,
+        关联仓储=关联仓储,
+        其它runs=(别的run,),
+    )
 
-    with pytest.raises(CheckpointReferenceError) as 异常信息:
-        await 协调器.register_reference(
-            task_id=str(任务.id),
-            run_id=str(run.id),
-            thread_id=str(会话.thread_id),
-            checkpoint_id="cp-1",
-            checkpoint_ns=None,
-            metadata=None,
-        )
+    视图 = await 协调器.register_reference(
+        task_id=str(任务.id),
+        run_id=str(别的run.id),
+        thread_id=str(会话.thread_id),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
 
-    assert 异常信息.value.details["reason"] == "DUPLICATE_REFERENCE"
+    assert 视图.id == str(既有.id), "跨 Run 复用必须复用同一个引用行"
+    assert 引用仓储.创建参数 == [], "跨 Run 复用不得新建引用行"
+    assert len(关联仓储.已创建) == 1, "跨 Run 复用必须补一条关联行"
+    assert 关联仓储.已创建[0].checkpoint_ref_id == 既有.id
+    assert 关联仓储.已创建[0].run_id == 别的run.id
+
+
+@pytest.mark.asyncio
+async def test_跨Run复用重复登记同一Run是幂等的() -> None:
+    """同一个 Run 重复登记同一个 checkpoint → 关联行**不重复**插入。"""
+    任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    既有 = _造引用记录(
+        tenant_id=任务.tenant_id,
+        task_id=任务.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+    )
+    引用仓储.按Checkpoint = 既有
+    关联仓储 = 假关联仓储()
+    协调器, _ = _造协调器(
+        task=任务, 会话=会话, run=run, 引用仓储=引用仓储, 关联仓储=关联仓储
+    )
+
+    await 协调器.register_reference(
+        task_id=str(任务.id),
+        run_id=str(run.id),
+        thread_id=str(会话.thread_id),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+
+    assert len(关联仓储.已创建) == 1
+    # 再登记一次 —— 关联行已存在，不得重复插入。
+    await 协调器.register_reference(
+        task_id=str(任务.id),
+        run_id=str(run.id),
+        thread_id=str(会话.thread_id),
+        checkpoint_id="cp-1",
+        checkpoint_ns=None,
+        metadata=None,
+    )
+    assert len(关联仓储.已创建) == 1, "同一 (引用, Run) 关联不得重复插入"
 
 
 @pytest.mark.asyncio
@@ -723,23 +851,57 @@ async def test_撞约束但读不回既有行时抛领域异常() -> None:
 
 
 @pytest.mark.asyncio
-async def test_读回的行指向另一个执行尝试时抛领域异常() -> None:
-    """**读回路径**上的跨 Run 冲突 → 领域异常（不是幂等命中）。
+async def test_读回的行指向另一个任务时抛领域异常() -> None:
+    """**读回路径**上的跨任务冲突 → 领域异常（不是幂等命中）。
 
     与「先查命中」路径的冲突判定是**两处**调用点 —— 读回路径同样要挡住
-    「同一幂等键指向另一个执行尝试」。
+    「同一幂等键指向另一个任务」。
+
+    **跨任务才是冲突** —— 恢复流程按 Task 找引用；拿到别的任务的进度，
+    比跨 Run 复用严重得多（ADR-0036 D2）。
     """
     任务 = _造Task记录()
+    别的任务 = _造Task记录()
     会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
     run = _造Run记录(task=任务)
-    别的run = _造Run记录(task=任务)
     引用仓储 = 假引用仓储()
     引用仓储.先查未命中 = True
     引用仓储.撞约束 = "execution_checkpoint_ref_thread_id_checkpoint_id_key"
     引用仓储.按Checkpoint = _造引用记录(
-        tenant_id=任务.tenant_id,
-        task_id=任务.id,
-        run_id=别的run.id,
+        tenant_id=别的任务.tenant_id,
+        task_id=别的任务.id,
+        thread_id=会话.thread_id,
+        checkpoint_id="cp-1",
+    )
+    协调器, _ = _造协调器(task=任务, 会话=会话, run=run, 引用仓储=引用仓储)
+
+    with pytest.raises(CheckpointReferenceError) as 异常信息:
+        await 协调器.register_reference(
+            task_id=str(任务.id),
+            run_id=str(run.id),
+            thread_id=str(会话.thread_id),
+            checkpoint_id="cp-1",
+            checkpoint_ns=None,
+            metadata=None,
+        )
+
+    assert 异常信息.value.details["reason"] == "DUPLICATE_REFERENCE"
+
+
+@pytest.mark.asyncio
+async def test_先查命中但属于另一个任务时抛领域异常() -> None:
+    """「先查命中」路径上的跨任务冲突 → 领域异常。
+
+    与 :func:`test_读回的行指向另一个任务时抛领域异常` 是**两处**调用点。
+    """
+    任务 = _造Task记录()
+    别的任务 = _造Task记录()
+    会话 = _造Session记录(会话标识=任务.session_id, 线程标识=uuid.uuid4())
+    run = _造Run记录(task=任务)
+    引用仓储 = 假引用仓储()
+    引用仓储.按Checkpoint = _造引用记录(
+        tenant_id=别的任务.tenant_id,
+        task_id=别的任务.id,
         thread_id=会话.thread_id,
         checkpoint_id="cp-1",
     )

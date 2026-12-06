@@ -13,12 +13,15 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
 
 from enterprise_agent.infrastructure.config.settings import Environment, Settings
+
+#: 生产环境必需的令牌签名密钥（≥ 32 字符）——Phase 1.1 · ADR-0037 D5 的启动期护栏要求。
+生产令牌密钥 = "k" * 40
 
 pytestmark = pytest.mark.unit
 
@@ -147,7 +150,11 @@ def test_空字符串来源白名单回落到默认值(monkeypatch: pytest.Monke
 
 def test_生产环境默认关闭文档与错误细节() -> None:
     """生产环境：OpenAPI 关闭、JSON 日志开启、错误细节不外泄。"""
-    配置 = Settings(environment=Environment.PRODUCTION, database_url=测试连接串)
+    配置 = Settings(
+        environment=Environment.PRODUCTION,
+        auth_token_secret=生产令牌密钥,
+        database_url=测试连接串,
+    )
 
     assert 配置.openapi_docs_enabled is False
     assert 配置.use_json_logging is True
@@ -166,7 +173,7 @@ def test_生产环境拒绝通配来源加凭据() -> None:
     """生产环境禁止「``*`` + 携带凭据」组合（ADR-0020 D7）。"""
     with pytest.raises(ValidationError):
         Settings(
-                environment=Environment.PRODUCTION,
+                environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             cors_origins=["*"],
             cors_allow_credentials=True,
         )
@@ -175,7 +182,7 @@ def test_生产环境拒绝通配来源加凭据() -> None:
 def test_生产环境允许通配来源但关闭凭据() -> None:
     """关闭凭据后，「``*`` + 生产」是允许的。"""
     配置 = Settings(
-        environment=Environment.PRODUCTION,
+        environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
         cors_origins=["*"],
         cors_allow_credentials=False,
         database_url=测试连接串,
@@ -262,7 +269,7 @@ def test_数据库连接串格式非法时拒绝启动(连接串: str, 关键词
 def test_生产环境必须配置数据库连接串() -> None:
     """生产环境缺连接串直接拒绝启动（ADR-0022 D2）。"""
     with pytest.raises(ValidationError):
-        Settings(environment=Environment.PRODUCTION)
+        Settings(environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥)
 
 
 def test_连接池参数可配置() -> None:
@@ -312,7 +319,7 @@ def test_env文件不被加载(tmp_path, monkeypatch) -> None:  # type: ignore[n
 def test_生产缺数据库连接串的错误点名变量名() -> None:
     """错误消息必须点名**是哪个变量** —— 不用翻源码定位（规格 D8）。"""
     with pytest.raises(ValidationError) as 异常:
-        Settings(environment=Environment.PRODUCTION)
+        Settings(environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥)
 
     文本 = str(异常.value)
     assert "EA_DATABASE_URL" in 文本
@@ -349,7 +356,7 @@ def test_生产CORS禁令的错误点名两个变量() -> None:
     """生产环境禁止「通配来源 + 携带凭据」（ADR-0020 D7）。"""
     with pytest.raises(ValidationError) as 异常:
         Settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             cors_origins=["*"],
             cors_allow_credentials=True,
         )
@@ -376,7 +383,7 @@ def test_字段级错误与模型级错误共存不互吞() -> None:
     模型级规则**根本没被执行**。本用例钉住聚合行为：两类错误一次性报出。
     """
     with pytest.raises(ValidationError) as 异常:
-        Settings(environment=Environment.PRODUCTION, redis_url="http://tester:pw@h:6379/0")
+        Settings(environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥, redis_url="http://tester:pw@h:6379/0")
 
     明细 = 异常.value.errors()
     字段级 = [错误 for 错误 in 明细 if 错误["loc"]]
@@ -445,7 +452,17 @@ def test_环境矩阵的开关三行(
     环境: Environment, 文档: bool, 日志: bool, 细节: bool
 ) -> None:
     """环境矩阵的每一格都有实现与用例对应（规格 D5）。"""
-    配置 = Settings(environment=环境, database_url=测试连接串)
+    配置 = Settings(
+        environment=环境,
+        database_url=测试连接串,
+        # 生产环境必须配令牌密钥（Phase 1.1 护栏）—— 非生产环境配不配都行。
+        **cast(
+            Any,
+            {"auth_token_secret": 生产令牌密钥}
+            if 环境 is Environment.PRODUCTION
+            else {},
+        ),
+    )
 
     assert 配置.openapi_docs_enabled is 文档
     assert 配置.use_json_logging is 日志
@@ -458,6 +475,12 @@ def test_开发与生产环境的连接目标不受本机限制(环境: Environm
     配置 = Settings(
         environment=环境,
         database_url="postgresql://tester:pw@db.example.com:5432/test_db",
+        **cast(
+            Any,
+            {"auth_token_secret": 生产令牌密钥}
+            if 环境 is Environment.PRODUCTION
+            else {},
+        ),
     )
 
     assert 配置.database_url is not None
@@ -535,7 +558,7 @@ def test_生产环境拒绝显式开启文档() -> None:
     """
     with pytest.raises(ValidationError) as 异常:
         Settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             database_url=测试连接串,
             enable_openapi_docs=True,
         )
@@ -548,7 +571,7 @@ def test_生产环境拒绝显式开启文档() -> None:
 def test_生产环境文档留空即通过() -> None:
     """留空 = 由环境自动决定 = 生产关闭文档（不是错误）。"""
     配置 = Settings(
-        environment=Environment.PRODUCTION,
+        environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
         database_url=测试连接串,
         enable_openapi_docs=None,
     )
@@ -698,7 +721,7 @@ def test_生产环境配置开发态身份被拒绝(字段名: str, 值: Any) ->
     """
     with pytest.raises(ValidationError) as 异常:
         Settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             database_url=测试连接串,
             **{字段名: 值},
         )
@@ -710,7 +733,11 @@ def test_生产环境配置开发态身份被拒绝(字段名: str, 值: Any) ->
 
 def test_生产环境未配置开发态身份则通过() -> None:
     """生产环境不配开发态身份 → 正常构造。"""
-    配置 = Settings(environment=Environment.PRODUCTION, database_url=测试连接串)
+    配置 = Settings(
+        environment=Environment.PRODUCTION,
+        auth_token_secret=生产令牌密钥,
+        database_url=测试连接串,
+    )
 
     assert 配置.dev_identity_tenant_id == ""
 
@@ -731,13 +758,13 @@ def test_既有生产护栏未被破坏() -> None:
     """新增的第五条模型级规则**不得**削弱既有的四条（规格 §14.2 场景 #9 同批）。"""
     # 护栏一：生产必填数据库连接串
     with pytest.raises(ValidationError) as 异常:
-        Settings(environment=Environment.PRODUCTION)
+        Settings(environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥)
     assert "EA_DATABASE_URL" in str(异常.value)
 
     # 护栏二：CORS 通配 + 凭据
     with pytest.raises(ValidationError) as 异常:
         Settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             database_url=测试连接串,
             cors_origins=["*"],
             cors_allow_credentials=True,
@@ -747,7 +774,7 @@ def test_既有生产护栏未被破坏() -> None:
     # 护栏三：显式开启 OpenAPI
     with pytest.raises(ValidationError) as 异常:
         Settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             database_url=测试连接串,
             enable_openapi_docs=True,
         )

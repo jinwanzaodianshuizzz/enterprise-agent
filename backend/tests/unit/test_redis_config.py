@@ -14,6 +14,9 @@ from pydantic import ValidationError
 
 from enterprise_agent.infrastructure.config.settings import Environment, Settings
 
+#: 生产环境必需的令牌签名密钥（≥ 32 字符）——Phase 1.1 · ADR-0037 D5 的启动期护栏要求。
+生产令牌密钥 = "k" * 40
+
 pytestmark = pytest.mark.unit
 
 #: 测试用连接串（**不是真实凭据**，仅用于配置解析与脱敏断言）。
@@ -108,7 +111,7 @@ def test_生产环境不强制配置Redis() -> None:
     这与数据库「生产必填」是**有意的差别**（基线 §13.4 / Spec D2）：
     强制必填只会制造「为了启动而配置一个用不上的依赖」的假仪式。
     """
-    配置 = Settings(environment=Environment.PRODUCTION, database_url="postgresql://u:p@h:5432/d")
+    配置 = Settings(environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥, database_url="postgresql://u:p@h:5432/d")
 
     assert 配置.redis_url is None
 
@@ -117,7 +120,7 @@ def test_生产环境配置了非法Redis连接串同样被拒绝() -> None:
     """生产环境配置了 Redis 时，格式校验同样生效。"""
     with pytest.raises(ValidationError):
         Settings(
-            environment=Environment.PRODUCTION,
+            environment=Environment.PRODUCTION, auth_token_secret=生产令牌密钥,
             database_url="postgresql://u:p@h:5432/d",
             redis_url="ftp://127.0.0.1:6379/0",
         )
