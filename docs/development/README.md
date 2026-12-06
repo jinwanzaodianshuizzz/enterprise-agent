@@ -299,7 +299,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | ~~Task 级业务幂等键~~ | ✅ 已由 [ADR-0035](adr/0035-task-level-idempotency-key.md) 裁决并实施：作用域 `(tenant_id, idempotency_key)`、命中返回既有 Task、跨会话复用报冲突 | ADR-0035 |
 | ~~Checkpoint 引用与 Run 解耦~~ | ✅ 已由 [ADR-0036](adr/0036-checkpoint-reference-run-decoupling.md) 裁决并实施：引用行去 `run_id`、Run 关系移到关联表、跨 Run 复用由「冲突」改为「允许」 | ADR-0036 |
 | ~~`frontend/` 目录不存在~~ | ✅ **最小骨架已建**（Vue 3 + TS + Element Plus + Vite）；聊天功能属 Phase 1.3 | Phase 2.0 前置 |
-| **Task 幂等键的来源未裁决** | 服务端侧的去重能力已落地（ADR-0035），但**键从哪来**（客户端自取？请求头？服务端按内容派生？）属接入层契约，需与前端一并裁决 —— 在此之前调用方不传该参数即不启用去重 | ADR-0035 影响⑤ |
+| ~~Task 幂等键的来源未裁决~~ | ✅ 已由 [ADR-0038](adr/0038-task-idempotency-key-source.md) 裁决：**客户端提供** + `Idempotency-Key` 请求头 + UUID 格式 + **服务端不做内容派生**；读取点随**未来的 Task 创建端点**落地（`POST /agent/execute` 不创建 Task，不接） | ADR-0038 |
 | 覆盖率无基线、无阈值 | Skill §12.2：需先建立基线再防下降 | ADR-0028 D5 |
 | **④ e2e 段未起 compose** | 现在能过是因为 e2e **零用例**；用例就位后必须补「起 compose + 健康确认 + 显式 `EA_TEST_*` 地址」三步 | ADR-0028 Further Notes |
 | ~~**`frontend/` 目录不存在**~~ | ✅ **最小骨架已建**（2026-12-06）—— 聊天功能（SSE / 中断）仍属 Phase 1.3 | Phase 2.0 前置 |

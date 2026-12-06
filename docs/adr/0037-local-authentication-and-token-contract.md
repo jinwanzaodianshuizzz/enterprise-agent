@@ -261,13 +261,11 @@ Tool Executor（Phase 4），本期身份对象里 `permissions` 恒为空集，
 路由从 `Authorization` 头取 Bearer 令牌并透传给服务层 ——
 **请求体仍然不接受身份字段**。
 
-### 影响④ · 补充 —— Task 幂等键的**来源**仍未裁决
+### 影响④ · 补充 —— Task 幂等键的**来源**已另行裁决
 
-接入层的**幂等键契约**（客户端从哪拿键、放哪个请求头）**未裁决** ——
-它需要客户端与前端配合，属独立立项，已挂账到
-[`docs/development/README.md`](../development/README.md)「已知待办」。
-
-Phase 1.1 与本 ADR 只提供**服务端侧**的去重能力，不定义键的来源。
+接入层的**幂等键契约**已由 [ADR-0038](0038-task-idempotency-key-source.md)
+裁决（**客户端提供** + `Idempotency-Key` 请求头 + UUID 格式 +
+服务端不做内容派生）。本 ADR 只涉及**身份**，不涉及幂等键。
 
 ### 影响④ —— ORM 映射表数量 **15 → 17**
 

@@ -47,6 +47,7 @@
 - `0034` —— 决策型 ADR（**Accepted**，随 Phase 2.0b 切片 B 落地），Runtime 消息契约、队列拓扑与 RabbitMQ 接入（消息契约用 pydantic 模型：事件类型枚举 + 版本字段 + `extra="forbid"`；拓扑为 topic 交换机 `ea.events` + 队列 `ea.agent.tasks` + 死信队列，消息持久化并开启 publisher confirm；`aio-pika` 引入的三个前置条件与 SDK 归属；`EA_RABBITMQ_*` 配置项清单与启动期护栏；`outbox_event` 的业务幂等约束与事件类型枚举走版本化 SQL 脚本）。
 - `0035` —— 决策型 ADR（**Accepted**），Task 级业务幂等键（幂等键作用域为 `(tenant_id, idempotency_key)` 且列可空；命中返回既有 Task，跨会话复用报冲突；实现为「先查 → 撞唯一约束 → SAVEPOINT 回滚 → 再查」两级保护；唯一约束由数据库保证；变更走 `V0002` 版本化 SQL，切片 B 的 Schema 变更顺延为 `V0003`）。
 - `0036` —— 决策型 ADR（**Accepted**），Checkpoint 引用与 Run 解耦（引用行去掉 `run_id`，Run 关系移到新表 `runtime.execution_checkpoint_run_ref`；跨 Run 复用同一个 checkpoint id 由「冲突」改为「允许」（补关联行），跨 Task 复用仍是冲突；Ports 视图字段集不变；变更走 `V0002` 版本化 SQL 并回填既有引用行）。
+- `0038` —— 决策型 ADR（**Accepted**），Task 幂等键的来源与载体（来源是**客户端**、服务端**不做任何内容派生**；载体是 `Idempotency-Key` **请求头**；格式是 UUID，非法值 → 400、缺失 → 不去重；作用域仍是 `(tenant_id, idempotency_key)`；落点是**未来的 Task 创建端点**，`POST /agent/execute` 不接）
 - `0037` —— 决策型 ADR（**Accepted**），本地登录认证与令牌契约（Phase 1.1）：登录入参为 `tenant_code` + `username` + `password`；口令哈希用标准库 PBKDF2-HMAC-SHA256 且哈希串自带算法标识；令牌为标准库实现的 HS256 JWT、载荷只放身份标识不放角色权限、校验清单九条；`EA_AUTH_*` 五项配置项与 `production` 启动期护栏；身份注入为「Bearer 令牌优先、无令牌回退开发态身份」；每次解析令牌都回查数据库；不新增任何第三方依赖）。
 
 ## ADR 粒度阶梯（ADR-0031 D1 ~ D3）

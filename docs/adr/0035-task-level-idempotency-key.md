@@ -153,12 +153,11 @@ ORM 侧用 `unique_constraint_name("agent_task", "tenant_id", "idempotency_key")
 
 **本 ADR 明确不做**：不引入「自动派生幂等键」的隐式行为 ——
 `idempotency_key` 为 `None` 时**不启用**任何去重。
-**2026-12-06 实施期补充** —— 接入层的**幂等键契约**（客户端从哪拿键、
-放哪个请求头）**仍未裁决**：它需要客户端与前端配合，属独立立项，
-已挂账到 [`docs/development/README.md`](../development/README.md)
-「已知待办」。本 ADR 只提供**服务端侧**的去重能力
-（`create_task(idempotency_key=...)`），不定义键的来源；
-在契约落地前，调用方**不传**该参数即不启用去重。
+**2026-12-06 补充** —— 接入层的**幂等键契约**已由
+[ADR-0038](0038-task-idempotency-key-source.md) 裁决：**来源是客户端**、
+载体是 `Idempotency-Key` **请求头**、格式是 **UUID**、
+**服务端不做任何内容派生**。本 ADR 只提供**服务端侧**的去重能力
+（`create_task(idempotency_key=...)`），键的来源与读取点见 ADR-0038。
 
 
 ## 修订
