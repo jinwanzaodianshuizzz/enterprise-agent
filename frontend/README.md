@@ -17,7 +17,7 @@ Markdown 消息渲染 / 生成中断 / 基础错误展示 —— 全部属 **Pha
 
 ```bash
 npm ci            # 按 lock 文件安装（干净检出用这个）
-npm run dev       # 开发服务器，默认 http://127.0.0.1:5173
+npm run dev       # 开发服务器，默认 http://localhost:5173
 npm run build     # 类型检查 + 打包到 dist/
 npm run preview   # 预览打包产物
 npm run type-check  # 只跑类型检查
