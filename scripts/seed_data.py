@@ -76,17 +76,13 @@ DEFAULT_ADMIN_DISPLAY_NAME = "系统管理员"
 #: 系统预置角色编码 —— 租户管理员（``iam.role.is_system = true``）。
 SYSTEM_ROLE_CODE = "tenant_admin"
 
-#: 口令哈希的迭代次数 —— 与 ``EA_AUTH_PASSWORD_HASH_ITERATIONS`` 默认值一致。
-HASH_ITERATIONS = 600_000
-
-
 def _read_env(name: str, default: str) -> str:
     """读环境变量；未设置或留空 ⇒ 用默认值。"""
     value = os.environ.get(name, "")
     return value.strip() if value.strip() else default
 
 
-async def _seed(session: AsyncSession) -> None:
+async def _seed(session: AsyncSession, settings: Settings) -> None:
     """建（或补齐）默认租户、系统角色与管理员用户。"""
     tenants = TenantRepository()
     users = UserRepository()
@@ -131,13 +127,21 @@ async def _seed(session: AsyncSession) -> None:
             "本脚本**不生成也不打印**默认口令：仓库里出现一个「默认管理员口令」，\n"
             "它迟早会出现在某个演示环境里并被当成生产口令用。"
         )
+    if len(password.strip()) < settings.auth_password_min_length:
+        raise SystemExit(
+            f"{ENV_ADMIN_PASSWORD} 的长度不得少于 "
+            f"{settings.auth_password_min_length} 个字符"
+            "（EA_AUTH_PASSWORD_MIN_LENGTH）。"
+        )
 
     user = await users.create(
         session,
         tenant_id=tenant.id,
         username=admin_username,
         display_name=admin_display_name,
-        password_hash=hash_password(password.strip(), iterations=HASH_ITERATIONS),
+        password_hash=hash_password(
+            password.strip(), iterations=settings.auth_password_hash_iterations
+        ),
         status=UserStatus.ACTIVE.value,
     )
     print(f"已创建用户：{admin_username}")
@@ -163,7 +167,7 @@ async def _main() -> None:
     factory = create_session_factory(engine)
     try:
         async with transaction(factory) as session:
-            await _seed(session)
+            await _seed(session, settings)
     finally:
         await engine.dispose()
 

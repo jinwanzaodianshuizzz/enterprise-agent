@@ -65,15 +65,19 @@ T07 （收尾）
 
 ### EA-2P0-T02：`V0002` 版本化 SQL 脚本
 
-**内容**（顺序敏感，ADR-0036 D7）：
+**内容**（**顺序敏感**，ADR-0036 D7）：
 
 1. `CREATE TABLE IF NOT EXISTS runtime.execution_checkpoint_run_ref`；
-2. `ALTER TABLE runtime.execution_checkpoint_ref DROP CONSTRAINT execution_checkpoint_ref_run_id_fkey`；
-3. `ALTER TABLE runtime.execution_checkpoint_ref DROP COLUMN run_id`；
-4. `ALTER TABLE runtime.agent_task ADD COLUMN idempotency_key text`；
-5. `ALTER TABLE runtime.agent_task ADD CONSTRAINT agent_task_tenant_id_idempotency_key_key UNIQUE (tenant_id, idempotency_key)`；
-6. **回填**：从既有 `execution_checkpoint_ref` 行按 `run_id` 建关联行
-   （`DO` 块 + 存在性判断，保证**幂等**可重复执行）。
+2. **回填**：从既有 `execution_checkpoint_ref` 行按 `run_id` 建关联行
+   （`DO` 块 + 存在性判断，保证**幂等**可重复执行）
+   —— **必须在删列之前**：回填的数据源就是 `run_id` 列；
+3. `ALTER TABLE runtime.execution_checkpoint_ref DROP CONSTRAINT IF EXISTS execution_checkpoint_ref_run_id_fkey`；
+4. `ALTER TABLE runtime.execution_checkpoint_ref DROP COLUMN IF EXISTS run_id`；
+5. `ALTER TABLE runtime.agent_task ADD COLUMN IF NOT EXISTS idempotency_key text`；
+6. `ALTER TABLE runtime.agent_task ADD CONSTRAINT agent_task_tenant_id_idempotency_key_key UNIQUE (tenant_id, idempotency_key)`（`DO` 块 + 存在性判断）。
+
+> **初稿的顺序写错了** —— 把「删列」排在「回填」之前，那样回填无从下手。
+> 已按实施修正（ADR-0036 D7 的修订块同步记录）。
 
 **连带**
 

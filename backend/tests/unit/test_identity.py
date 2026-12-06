@@ -234,3 +234,23 @@ async def test_静态身份忽略令牌参数() -> None:
     身份 = await 提供方.current_identity("令牌值")
 
     assert 身份.tenant_id == "t-1"
+
+
+@pytest.mark.asyncio
+async def test_组合身份带令牌但无令牌来源时401() -> None:
+    """带了令牌却**没有**令牌身份来源 ⇒ **401**，**不静默回退**到开发态身份。
+
+    回退意味着「客户端递了凭据，服务端却拿另一个身份替他办事」——
+    与「身份由服务端注入」这条纪律相悖（CLAUDE.md §4 红线 6）。
+    """
+    开发方 = _假令牌提供方(
+        AuthenticatedIdentity(tenant_id="t-1", user_id="u-1", roles=(), permissions=())
+    )
+    组合 = CompositeIdentityProvider(development_provider=开发方)  # type: ignore[arg-type]
+
+    with pytest.raises(AuthenticationError) as 异常信息:
+        await 组合.current_identity("某个令牌")
+
+    assert 异常信息.value.http_status_code == 401
+    assert 异常信息.value.details["reason"] == "TOKEN_PROVIDER_UNAVAILABLE"
+    assert 开发方.收到的令牌 == [], "带令牌时不得落到开发态身份"

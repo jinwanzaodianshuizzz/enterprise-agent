@@ -221,7 +221,7 @@ Authorization: Bearer <token>
 | 登录服务 | `tests/unit/test_iam_auth_service.py`（**新**）+ 集成（真库） |
 | 角色仓储 | `tests/integration/database/test_iam_repositories.py`（扩） |
 | 登录端点 | `tests/integration/api/`（扩） |
-| 身份注入 | `tests/unit/test_iam_identity.py`（扩） |
+| 身份注入 | `tests/unit/test_identity.py`（扩 —— 未另建 `test_iam_identity.py`） |
 | 配置项 | `tests/unit/test_future_resource_contracts.py`（数量断言）、`tests/unit/test_settings*.py` |
 | ORM 映射 | `tests/unit/test_orm_models.py`（映射表数 17） |
 | 架构守卫 | `tests/unit/test_architecture_imports.py`（全量） |

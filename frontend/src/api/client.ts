@@ -9,11 +9,11 @@
  */
 
 /** 探活结果。 */
-export interface 健康状态 {
+export interface HealthStatus {
   /** 是否就绪。 */
-  就绪: boolean
+  ready: boolean
   /** 后端返回的原始载荷（便于排查）。 */
-  原始: unknown
+  raw: unknown
 }
 
 /**
@@ -22,17 +22,17 @@ export interface 健康状态 {
  * @returns 探活结果。
  * @throws 后端不可达或返回非 2xx 时抛 `Error`。
  */
-export async function fetchHealth(): Promise<健康状态> {
-  const 响应 = await fetch('/health/ready', {
+export async function fetchHealth(): Promise<HealthStatus> {
+  const response = await fetch('/health/ready', {
     headers: { Accept: 'application/json' },
   })
 
-  if (!响应.ok) {
-    throw new Error(`健康检查失败：HTTP ${响应.status}`)
+  if (!response.ok) {
+    throw new Error(`健康检查失败：HTTP ${response.status}`)
   }
 
-  const 原始 = (await 响应.json()) as unknown
-  return { 就绪: 提取就绪(原始), 原始 }
+  const raw = (await response.json()) as unknown
+  return { ready: extractReady(raw), raw }
 }
 
 /**
@@ -41,10 +41,10 @@ export async function fetchHealth(): Promise<健康状态> {
  * **载荷形状由后端决定**（`docs/api/` 契约），这里做**宽松解析** ——
  * 形状对不上时按「不可用」处理，而不是抛错让页面崩掉。
  */
-function 提取就绪(载荷: unknown): boolean {
-  if (typeof 载荷 !== 'object' || 载荷 === null) {
+function extractReady(payload: unknown): boolean {
+  if (typeof payload !== 'object' || payload === null) {
     return false
   }
-  const 候选 = 载荷 as Record<string, unknown>
-  return 候选['status'] === 'ready' || 候选['ready'] === true
+  const candidate = payload as Record<string, unknown>
+  return candidate['status'] === 'ready' || candidate['ready'] === true
 }

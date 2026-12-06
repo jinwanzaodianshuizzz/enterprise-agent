@@ -1,7 +1,7 @@
 /* 全局基础样式 —— 只做最小必要的事。 */
 
 :root {
-  --骨架-间距: 16px;
+  --skeleton-gap: 16px;
   color-scheme: light dark;
 }
 
@@ -16,35 +16,35 @@ body {
     sans-serif;
 }
 
-.骨架页 {
+.skeleton-page {
   min-height: 100vh;
 }
 
-.骨架页__页头 {
+.skeleton-page__header {
   display: flex;
   align-items: center;
   border-bottom: 1px solid var(--el-border-color-light);
 }
 
-.骨架页__标题 {
+.skeleton-page__title {
   margin: 0;
   font-size: 18px;
   font-weight: 600;
 }
 
-.骨架页__主体 {
-  padding: var(--骨架-间距);
+.skeleton-page__body {
+  padding: var(--skeleton-gap);
 }
 
-.骨架页__卡片 {
+.skeleton-page__card {
   max-width: 640px;
 }
 
-.骨架页__告警 {
-  margin-top: var(--骨架-间距);
+.skeleton-page__alert {
+  margin-top: var(--skeleton-gap);
 }
 
-.骨架页__说明 {
+.skeleton-page__note {
   margin-bottom: 0;
   color: var(--el-text-color-secondary);
   line-height: 1.7;

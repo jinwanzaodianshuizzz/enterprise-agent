@@ -405,7 +405,20 @@ class CheckpointCoordinator:
                 )
                 return record
         except IntegrityError as exc:
-            if not is_unique_violation(exc, _UNIQUE_CONSTRAINT_NAME):
+            # **两条唯一约束都要认** —— 引用行的 ``(thread_id, checkpoint_id)``
+            # 与关联行的 ``(checkpoint_ref_id, run_id)``。
+            #
+            # 撞关联行约束的路径：并发窗口里另一个请求**已经**把同一个
+            # ``(thread_id, checkpoint_id)`` 关联到了同一个 Run；
+            # 本事务先建引用行、再建关联行时撞上。两条约束的处置**相同**
+            # （回滚保存点 → 读回 → 走「补关联行」的幂等路径）。
+            #
+            # **只认其中一条的后果** —— 撞关联行约束时裸 ``IntegrityError``
+            # 会穿出 Ports 边界（违 ADR-0033 D3）。
+            if not (
+                is_unique_violation(exc, _UNIQUE_CONSTRAINT_NAME)
+                or is_unique_violation(exc, _RUN_REF_UNIQUE_CONSTRAINT_NAME)
+            ):
                 # 撞的是**别的**完整性故障（外键违规等）—— 原样抛出。
                 raise
             # **原始异常在 except 块结束时被 Python 删除** —— 需要留到块外

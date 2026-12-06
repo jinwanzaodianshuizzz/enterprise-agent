@@ -156,11 +156,23 @@ class CompositeIdentityProvider:
     ) -> AuthenticatedIdentity:
         """按优先级解析身份。
 
+        **带令牌时**只看令牌身份 —— **不静默回退**到开发态身份。
+        回退意味着「客户端明明递了凭据，服务端却拿另一个身份替他办事」，
+        那与「身份由服务端注入」这条纪律相悖（`CLAUDE.md` §4 红线 6）。
+
         :param bearer_token: 请求携带的 Bearer 令牌。
         :return: 可信身份。
-        :raises AuthenticationError: 令牌身份不可用且无开发态身份可回退。
+        :raises AuthenticationError: 带了令牌但令牌身份不可用；
+            或既无令牌、也无开发态身份可回退。
         """
-        if bearer_token and self._token_provider is not None:
+        if bearer_token:
+            if self._token_provider is None:
+                # **带了令牌却没有令牌身份来源** —— 部署形态问题
+                # （令牌身份未启用），但对调用方就是「你的凭据用不了」。
+                raise AuthenticationError(
+                    "访问令牌无效",
+                    details={"reason": "TOKEN_PROVIDER_UNAVAILABLE"},
+                )
             return await self._token_provider.current_identity(bearer_token)
         if self._development_provider is not None:
             return await self._development_provider.current_identity(bearer_token)

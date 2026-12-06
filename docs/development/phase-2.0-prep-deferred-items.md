@@ -150,8 +150,7 @@ Phase 1.1 交付的登录端点**没有东西可验证**（只能靠 curl）。
 frontend/
 ├── package.json
 ├── package-lock.json
-├── tsconfig.json
-├── tsconfig.node.json
+├── tsconfig.json      # **单文件** —— vite.config.ts 也在 include 里
 ├── vite.config.ts
 ├── index.html
 ├── .gitignore
@@ -163,6 +162,17 @@ frontend/
     ├── api/          # 后端调用封装（骨架阶段仅一个健康检查探活）
     └── styles/
 ```
+
+> **为什么只有一份 `tsconfig.json`** —— Vite 模板惯用
+> `tsconfig.json` + `tsconfig.node.json` 两份（一份给应用代码、
+> 一份给构建配置）。本骨架只有一个应用代码目录与一个构建配置文件，
+> 拆两份反而要维护两处 `include`；`vite.config.ts` 直接进
+> `tsconfig.json` 的 `include` 即可。
+
+> **标识符一律英文** —— 与 `CLAUDE.md` §6.1 规则⑨一致：
+> 前端的 **JS / TS 变量、函数、类型成员**全部英文；
+> **CSS 类名也用英文**（BEM 风格的 `kebab-case`）。
+> 界面**文案**仍是中文（面向中文用户）。
 
 ### 3.5 验收
 

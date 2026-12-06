@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -165,18 +166,21 @@ def _解析检查(name: str, body: str) -> DdlCheck:
     return DdlCheck(name=name, predicate=body.strip(), values=取值)
 
 
-def 版本脚本列表(path: Path | None = None) -> list[Path]:
+def 版本脚本列表(path: Path | Sequence[Path] | None = None) -> list[Path]:
     """按**版本号升序**返回要解析的脚本。
 
     **为什么排序** —— 变更脚本的语义是「在前一版本的结构上继续改」，
     顺序错了结论就错了（先删列再删约束会失败）。
 
-    :param path: 指定单个脚本；``None`` 时取 ``scripts/sql/`` 下全部 ``V*.sql``。
+    :param path: 指定脚本（单个或一组）；``None`` 时取 ``scripts/sql/`` 下
+        全部 ``V*.sql``。
     :return: 脚本路径列表。
     """
-    if path is not None:
+    if path is None:
+        return sorted(版本脚本目录.glob("V*.sql"), key=_版本号排序键)
+    if isinstance(path, Path):
         return [path]
-    return sorted(版本脚本目录.glob("V*.sql"), key=_版本号排序键)
+    return sorted(path, key=_版本号排序键)
 
 
 def _版本号排序键(path: Path) -> tuple[int, str]:
@@ -190,13 +194,17 @@ def _版本号排序键(path: Path) -> tuple[int, str]:
     return (版本号, path.name)
 
 
-def parse_ddl(path: Path | None = None) -> dict[str, DdlTable]:
+def parse_ddl(path: Path | Sequence[Path] | None = None) -> dict[str, DdlTable]:
     """解析 DDL 脚本，返回 ``{"schema.table": DdlTable}``。
 
     **按版本号升序**读取全部版本脚本：先解析 ``CREATE TABLE``，
     再**逐个版本**应用其 ``ALTER TABLE`` 变更（顺序敏感）。
 
     只解析表结构相关语句；索引、序列、函数、``DO`` 块等其他语句忽略。
+
+    :param path: 指定脚本（单个或一组）；``None`` 时取 ``scripts/sql/`` 下
+        全部 ``V*.sql``。
+    :return: ``{"schema.table": DdlTable}``。
     """
     脚本列表 = 版本脚本列表(path)
 
@@ -305,141 +313,178 @@ def _替换表(表集合: dict[str, DdlTable], 键: str, 表: DdlTable) -> None:
 def _应用alter语句(脚本: str, 表集合: dict[str, DdlTable]) -> None:
     """把一个版本脚本里的 ``ALTER TABLE`` 变更应用到表集合。
 
-    **应用顺序固定**：删约束 → 加列 → 加唯一约束 → 删列 → 补外键。
+    **按源码位置顺序应用** —— 不是「按语句类型分轮处理」。
+    分轮处理（先处理所有删约束、再处理所有加列……）会破坏**同一个脚本内**
+    的先后关系：「先 ADD CONSTRAINT 再 DROP CONSTRAINT」在分轮模式下
+    会变成「删约束在前、加约束在后」—— 结果是约束**留在**解析结果里，
+    与真实库不一致。
 
-    * **删约束先于删列** —— 依赖被删列的外键必须先摘掉；
-    * **删列先于补外键** —— 删列时一并摘掉引用该列的外键，
-      否则补外键的扫描会把「指向已删列」的外键又加回来。
+    **跨脚本的顺序**由 :func:`版本脚本列表` 保证（按版本号升序）；
+    **脚本内的顺序**由本函数保证（按 ``match.start()`` 排序）。
 
     :param 脚本: 单个版本脚本的文本。
     :param 表集合: 原地更新的表集合。
     """
+    动作们: list[tuple[int, str, tuple[str, ...]]] = []
     for 匹配 in _删除约束.finditer(脚本):
-        schema, 表名, 约束名 = 匹配.groups()
-        键 = f"{schema}.{表名}"
-        表 = 表集合.get(键)
-        if 表 is None:
-            continue
-        _替换表(
-            表集合,
-            键,
-            DdlTable(
-                schema=表.schema,
-                name=表.name,
-                columns=表.columns,
-                primary_key=表.primary_key,
-                uniques=tuple(唯一 for 唯一 in 表.uniques if 唯一.name != 约束名),
-                foreign_keys=tuple(
-                    外键 for 外键 in 表.foreign_keys if 外键.name != 约束名
-                ),
-                checks=tuple(检查 for 检查 in 表.checks if 检查.name != 约束名),
-            ),
-        )
-
+        动作们.append((匹配.start(), "删除约束", 匹配.groups()))
     for 匹配 in _新增列.finditer(脚本):
-        schema, 表名, 列名, 类型, 尾部 = 匹配.groups()
-        键 = f"{schema}.{表名}"
-        表 = 表集合.get(键)
-        if 表 is None:
-            continue
-        新列 = _解析列(列名, 类型, 尾部)
-        if any(列.name == 列名 for 列 in 表.columns):
-            continue
-        _替换表(
-            表集合,
-            键,
-            DdlTable(
-                schema=表.schema,
-                name=表.name,
-                columns=(*表.columns, 新列),
-                primary_key=表.primary_key,
-                uniques=表.uniques,
-                foreign_keys=表.foreign_keys,
-                checks=表.checks,
-            ),
-        )
-
+        动作们.append((匹配.start(), "新增列", 匹配.groups()))
     for 匹配 in _新增唯一.finditer(脚本):
-        schema, 表名, 约束名, 列清单 = 匹配.groups()
-        键 = f"{schema}.{表名}"
-        表 = 表集合.get(键)
-        if 表 is None:
-            continue
-        _替换表(
-            表集合,
-            键,
-            DdlTable(
-                schema=表.schema,
-                name=表.name,
-                columns=表.columns,
-                primary_key=表.primary_key,
-                uniques=(*表.uniques, DdlUnique(name=约束名, columns=_拆分列清单(列清单))),
-                foreign_keys=表.foreign_keys,
-                checks=表.checks,
-            ),
-        )
-
+        动作们.append((匹配.start(), "新增唯一", 匹配.groups()))
     for 匹配 in _删除列.finditer(脚本):
-        schema, 表名, 列名 = 匹配.groups()
-        键 = f"{schema}.{表名}"
-        表 = 表集合.get(键)
-        if 表 is None:
-            continue
-        _替换表(
-            表集合,
-            键,
-            DdlTable(
-                schema=表.schema,
-                name=表.name,
-                columns=tuple(列 for 列 in 表.columns if 列.name != 列名),
-                primary_key=表.primary_key,
-                uniques=tuple(
-                    唯一
-                    for 唯一 in 表.uniques
-                    if 列名 not in 唯一.columns
-                ),
-                foreign_keys=tuple(
-                    外键 for 外键 in 表.foreign_keys if 列名 not in 外键.columns
-                ),
-                checks=表.checks,
-            ),
-        )
-
-    _并入延后外键(脚本, 表集合)
-
-
-def _并入延后外键(脚本: str, 表集合: dict[str, DdlTable]) -> None:
-    """把 ``ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`` 并入已解析的表。
-
-    循环依赖外键（父表先建、子表回指）在 DDL 里是建表后的 ``ALTER TABLE``，
-    不在 ``CREATE TABLE`` 体内 —— 只扫 ``CREATE TABLE`` 会漏掉它们。
-    """
+        动作们.append((匹配.start(), "删除列", 匹配.groups()))
     for 匹配 in _延后外键.finditer(脚本):
-        schema, 表名, 约束名, 列清单, 目标表, 目标列, 删除行为 = 匹配.groups()
-        键 = f"{schema}.{表名}"
-        表 = 表集合.get(键)
-        if 表 is None:
-            continue
-        新外键 = DdlForeignKey(
-            name=约束名,
-            columns=_拆分列清单(列清单),
-            target_table=目标表,
-            target_columns=_拆分列清单(目标列),
-            ondelete=删除行为,
-        )
-        _替换表(
-            表集合,
-            键,
-            DdlTable(
-                schema=表.schema,
-                name=表.name,
-                columns=表.columns,
-                primary_key=表.primary_key,
-                uniques=表.uniques,
-                foreign_keys=(*表.foreign_keys, 新外键),
-                checks=表.checks,
-            ),
-        )
+        动作们.append((匹配.start(), "新增外键", 匹配.groups()))
+
+    for _, 动作, 参数 in sorted(动作们, key=lambda 项: 项[0]):
+        if 动作 == "删除约束":
+            _删约束(表集合, *参数)
+        elif 动作 == "新增列":
+            _加列(表集合, *参数)
+        elif 动作 == "新增唯一":
+            _加唯一(表集合, *参数)
+        elif 动作 == "删除列":
+            _删列(表集合, *参数)
+        else:
+            _加外键(表集合, *参数)
+
+
+def _删约束(表集合: dict[str, DdlTable], schema: str, 表名: str, 约束名: str) -> None:
+    """删掉一条约束（唯一约束 / 外键 / 检查约束，按名字匹配）。"""
+    键 = f"{schema}.{表名}"
+    表 = 表集合.get(键)
+    if 表 is None:
+        return
+    _替换表(
+        表集合,
+        键,
+        DdlTable(
+            schema=表.schema,
+            name=表.name,
+            columns=表.columns,
+            primary_key=表.primary_key,
+            uniques=tuple(唯一 for 唯一 in 表.uniques if 唯一.name != 约束名),
+            foreign_keys=tuple(外键 for 外键 in 表.foreign_keys if 外键.name != 约束名),
+            checks=tuple(检查 for 检查 in 表.checks if 检查.name != 约束名),
+        ),
+    )
+
+
+def _加列(
+    表集合: dict[str, DdlTable],
+    schema: str,
+    表名: str,
+    列名: str,
+    类型: str,
+    尾部: str,
+) -> None:
+    """加一列（已存在则跳过 —— ``ADD COLUMN IF NOT EXISTS`` 的语义）。"""
+    键 = f"{schema}.{表名}"
+    表 = 表集合.get(键)
+    if 表 is None:
+        return
+    if any(列.name == 列名 for 列 in 表.columns):
+        return
+    新列 = _解析列(列名, 类型, 尾部)
+    _替换表(
+        表集合,
+        键,
+        DdlTable(
+            schema=表.schema,
+            name=表.name,
+            columns=(*表.columns, 新列),
+            primary_key=表.primary_key,
+            uniques=表.uniques,
+            foreign_keys=表.foreign_keys,
+            checks=表.checks,
+        ),
+    )
+
+
+def _加唯一(
+    表集合: dict[str, DdlTable], schema: str, 表名: str, 约束名: str, 列清单: str
+) -> None:
+    """加一条唯一约束（``ADD CONSTRAINT ... UNIQUE``）。"""
+    键 = f"{schema}.{表名}"
+    表 = 表集合.get(键)
+    if 表 is None:
+        return
+    _替换表(
+        表集合,
+        键,
+        DdlTable(
+            schema=表.schema,
+            name=表.name,
+            columns=表.columns,
+            primary_key=表.primary_key,
+            uniques=(*表.uniques, DdlUnique(name=约束名, columns=_拆分列清单(列清单))),
+            foreign_keys=表.foreign_keys,
+            checks=表.checks,
+        ),
+    )
+
+
+def _删列(表集合: dict[str, DdlTable], schema: str, 表名: str, 列名: str) -> None:
+    """删一列 —— **连带摘掉引用该列的唯一约束与外键**。
+
+    **为什么要连带** —— 留着指向已删列的外键，解析结果就与真实库不符
+    （真实库里那列已经不存在，外键也不可能还在）。
+    """
+    键 = f"{schema}.{表名}"
+    表 = 表集合.get(键)
+    if 表 is None:
+        return
+    _替换表(
+        表集合,
+        键,
+        DdlTable(
+            schema=表.schema,
+            name=表.name,
+            columns=tuple(列 for 列 in 表.columns if 列.name != 列名),
+            primary_key=表.primary_key,
+            uniques=tuple(唯一 for 唯一 in 表.uniques if 列名 not in 唯一.columns),
+            foreign_keys=tuple(外键 for 外键 in 表.foreign_keys if 列名 not in 外键.columns),
+            checks=表.checks,
+        ),
+    )
+
+
+def _加外键(
+    表集合: dict[str, DdlTable],
+    schema: str,
+    表名: str,
+    约束名: str,
+    列清单: str,
+    目标表: str,
+    目标列: str,
+    删除行为: str | None,
+) -> None:
+    """加一条外键（``ADD CONSTRAINT ... FOREIGN KEY``）。"""
+    键 = f"{schema}.{表名}"
+    表 = 表集合.get(键)
+    if 表 is None:
+        return
+    新外键 = DdlForeignKey(
+        name=约束名,
+        columns=_拆分列清单(列清单),
+        target_table=目标表,
+        target_columns=_拆分列清单(目标列),
+        ondelete=删除行为,
+    )
+    _替换表(
+        表集合,
+        键,
+        DdlTable(
+            schema=表.schema,
+            name=表.name,
+            columns=表.columns,
+            primary_key=表.primary_key,
+            uniques=表.uniques,
+            foreign_keys=(*表.foreign_keys, 新外键),
+            checks=表.checks,
+        ),
+    )
 
 
 def 归一化DDL类型(type_sql: str) -> str:

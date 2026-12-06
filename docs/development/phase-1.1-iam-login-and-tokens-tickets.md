@@ -96,7 +96,8 @@ T04 ───────────┘        ▲
 `IdentityProvider` 协议**增可选参数** `bearer_token`，
 `StaticDevelopmentIdentity` 随之调整。
 
-**必跑**：`tests/unit/test_iam_identity.py`
+**必跑**：`tests/unit/test_identity.py`（**扩已有文件**，未另建
+`test_iam_identity.py` —— 身份相关的单测原本就在那里，拆开会割裂）
 
 ---
 

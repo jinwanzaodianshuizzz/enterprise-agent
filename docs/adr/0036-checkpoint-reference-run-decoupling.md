@@ -128,17 +128,30 @@ Worker 在图执行中途崩溃 → 恢复流程为同一个 Task **创建一个
 （一个改 `agent_task`、一个改 `execution_checkpoint_ref` 并新增一张关联表），
 放在一个脚本里更符合「一次收口」的语义。
 
-**脚本内容**（顺序敏感）：
+**脚本内容**（**顺序敏感**）：
 
 1. `CREATE TABLE runtime.execution_checkpoint_run_ref`；
-2. `ALTER TABLE runtime.execution_checkpoint_ref DROP COLUMN run_id`
-   **并** `DROP CONSTRAINT execution_checkpoint_ref_run_id_fkey`；
-3. 从既有引用行**回填**关联表（按 `run_id` 建关联行）——
+2. **从既有引用行回填**关联表（按 `run_id` 建关联行）——
    **不是可选步骤**：既有数据里的引用行必须保留其 Run 归属，
-   否则历史引用会「失联」。
+   否则历史引用会「失联」；
+3. `ALTER TABLE runtime.execution_checkpoint_ref DROP CONSTRAINT
+   execution_checkpoint_ref_run_id_fkey`；
+4. `ALTER TABLE runtime.execution_checkpoint_ref DROP COLUMN run_id`。
+
+> **⚠ 回填必须在删列**之前**（2026-12-06 实施期修正）** —— 回填的
+> **数据源就是 ``run_id`` 列**；先删列再回填，那一列已经不存在，
+> 脚本必然失败。初稿把「删列」排在「回填」之前是**笔误**，
+> 实现按「先建表 → 先回填 → 再删约束 → 再删列」执行（见
+> `scripts/sql/V0002__runtime_data_layer.sql`）。
 
 **回填用 `DO` 块做存在性判断**（与 `V0001` 里循环 FK 回填同一手法），
-保证脚本**幂等**可重复执行。
+保证脚本**幂等**可重复执行；判据是「``run_id`` 列是否还存在」——
+列已删说明回填**已经发生过**，跳过即可。
+
+**索引** —— 关联表的两列都是外键，各自建索引（架构守卫要求
+「外键列有索引」）：`(run_id)` 与 `(checkpoint_ref_id)`；
+引用表新增 `(task_id, created_at DESC)`（恢复协调按 Task 找最近
+Checkpoint，ADR-0036 影响①）。
 
 ### D8 —— 关联表纳入 ORM 映射
 
