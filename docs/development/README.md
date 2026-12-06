@@ -101,14 +101,13 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 （去掉 SAVEPOINT / 读回路径改直接抛 / 去掉跨 Run 冲突判定 —— 各自都会让
 对应用例失败）。验收记录见提交 `1304e13`。
 
-> **挂账（切片 C 前需再裁决一次）** —— 「**跨 Run** 复用同一个 checkpoint id」
-> （崩溃恢复后走新 Run、却去登记旧 Run 留下的 checkpoint id）现按**冲突**
-> 处理：抛 `DUPLICATE_REFERENCE`，并把「**调用方不得用旧 Run 的 checkpoint id
-> 在新 Run 登记**」写成 Ports 契约条款。是否改为「引用与 Run 解绑」
-> （引用行只记 thread + checkpoint，Run 关系移到关联表）**属独立裁决**，
-> 需改 `execution_checkpoint_ref` 的 DDL（版本化 SQL + 一致性守护）——
-> **等切片 C 的恢复协调真正需要时再定**（那才有「恢复流程如何按 Run 找
-> checkpoint」的完整场景）。
+> **挂账（已收口 · 2026-12-06）** —— 「**跨 Run** 复用同一个 checkpoint id」
+> （崩溃恢复后走新 Run、却去登记旧 Run 留下的 checkpoint id）原按**冲突**
+> 处理（抛 `DUPLICATE_REFERENCE`），是否改为「引用与 Run 解绑」曾被挂账为
+> 独立裁决。**该挂账已由 [ADR-0036](../adr/0036-checkpoint-reference-run-decoupling.md)
+> 收口并实施**：引用行去 `run_id`，Run 关系移到 `runtime.execution_checkpoint_run_ref`，
+> **跨 Run 复用由「冲突」改为「允许」**（同一个 checkpoint 属于**另一个任务**时
+> 仍是冲突）。下文的「Phase 2.0 前置」小节即该裁决的落地记录。
 
 ### Phase 2.0 前置 · 三项待决项收口（已落地 2026-12-06）
 
@@ -182,6 +181,11 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 > **继续挂账**（独立立项）；④ADR-0034 的 D1 ~ D6 **逐条裁决采纳**；
 > ⑤规格 §10.3 末尾那处**跨 ADR 挂账**（Ports 是否传 `fencing_token`）
 > **收口为 ADR-0033 D4**。
+>
+> ⚠️ **其中 ③ 已被后续裁决取代** —— 「Task 级业务幂等键」**不再挂账**：
+> 服务端侧由 [ADR-0035](../adr/0035-task-level-idempotency-key.md) **实施**、
+> 来源契约由 [ADR-0038](../adr/0038-task-idempotency-key-source.md) **裁决**。
+> 切片 B **不触碰**其既有设计（规格 §7.2 已订正）。
 
 ### Phase 2 关键技术事实（已核实）
 
@@ -212,7 +216,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
   `scheduler` 四个目录**只有 docstring**；第四类 Worker Pool 对应的
   `apps/maintenance_worker/` **目录尚不存在**（ADR-0012 定 Phase 2 创建）。
 - **新增依赖会触碰的断言**：`tests/unit/test_future_resource_contracts.py`
-  逐项比对生产依赖清单与配置项数量（当前 39 项），加 `aio-pika` / `EA_RABBITMQ_*`
+  逐项比对生产依赖清单与配置项数量（当前 44 项），加 `aio-pika` / `EA_RABBITMQ_*`
   须同步改。
 
 ### Phase 2 前置的未决事项

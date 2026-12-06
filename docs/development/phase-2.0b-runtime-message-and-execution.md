@@ -53,7 +53,10 @@
 - **不做恢复扫描** —— Scheduler、Maintenance Worker、失联 Worker 的批量回收属**切片 D**；
   本切片只提供**单个 Worker 进程内**的心跳与失联判定；
 - **不接 Checkpointer** —— 属切片 C；本切片的 Worker 调用 Harness 时**不接** Checkpointer；
-- **不给 `agent_task` 加业务幂等键** —— 规格 §10.3 已裁决继续挂账（独立立项）。
+- **不改 `agent_task` 的幂等键设计** —— 服务端侧能力**已由 ADR-0035 落地**
+  （`create_task` 的 `idempotency_key` 已实现，作用域 `(tenant_id, idempotency_key)`）；
+  键的**来源契约**已由 ADR-0038 裁决（客户端提供 + `Idempotency-Key` 请求头）。
+  本切片**不改**这两处既有设计，只在 §7.2 说明与本切片的边界。
 
 ---
 
@@ -88,7 +91,7 @@
 | `apps/agent_worker/` 只有 docstring | 需新建 | §9 / §13 |
 | 无 lease 生产者、无心跳、无失联判定 | 需新建 | §10 |
 | Task / Run 状态写入**不带执行权条件** | 需新建（不改表） | §10（D6） |
-| `EA_RABBITMQ_*` / Worker 配置项不存在（现 39 项） | 需新建 | §12 |
+| `EA_RABBITMQ_*` / Worker 配置项不存在（现 44 项） | 需新建 | §12 |
 | `compose.test.yaml` 无 rabbitmq-test 实例 | 需新建 | §15 |
 
 ---
@@ -233,9 +236,20 @@ Checkpoint 解耦占用，见 ADR-0035 D7 / ADR-0036 D7）：
 （`idempotency_key` + `UNIQUE(tenant_id, idempotency_key)`，`V0001:734,747`）；
 **可空**让「不提供业务键」与「提供了业务键」两种调用方共存。
 
-**Task 级业务幂等键** —— **不在本切片**（规格 §10.3 裁决：继续挂账，独立立项）。
-`TaskManager.create_task` 的 `idempotency_key` 参数位**保持被忽略**的状态，
-但本切片**不得**再把它标为「切片 B 填充」—— 它属于独立立项（§16.1）。
+**Task 级业务幂等键** —— **已落地，不在本切片的改动范围**。
+服务端侧能力由 [ADR-0035](../adr/0035-task-level-idempotency-key.md) 实施：
+`TaskManager.create_task` 的 `idempotency_key` **已生效**（作用域
+`(tenant_id, idempotency_key)`，命中返回既有 Task，跨会话复用报冲突）。
+键的**来源契约**由 [ADR-0038](../adr/0038-task-idempotency-key-source.md) 裁决：
+**客户端提供** + `Idempotency-Key` 请求头 + UUID 格式，服务端**不做内容派生**。
+
+> **口径订正（2026-12-06）** —— 本节此前写「`create_task` 的 `idempotency_key`
+> 参数位**保持被忽略**」，与代码现状**矛盾**（该参数已被 ADR-0035 实现并生效）。
+> 真正的未落地项是**读取点** —— 幂等键从请求头取出并显式传给 `create_task`
+> 的那一步，随**Task 创建端点**一同落地（ADR-0038 D6 ~ D7；
+> `POST /agent/execute` 是同步执行路径、**不落 Task**，故**不接**）。
+> 本切片只让 Task 落库并发出 Outbox 事件，**不引入** Task 创建端点，
+> 因此**不触碰**幂等键的既有设计。
 
 ---
 
@@ -405,7 +419,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 ```
 
 **为什么不给 Task / Run 加 `fencing_token` 列** —— 加列要改两张核心状态表的 DDL
-（41 张表已定，改表走版本化 SQL + 一致性守护），而**「租约是否仍有效」已经是一个
+（42 张表已定，改表走版本化 SQL + 一致性守护），而**「租约是否仍有效」已经是一个
 等价的判据** —— 租约由 `next_fencing_token` 单调分配、被抢占时换新 token，
 旧 Worker 的 `renew` 必然失败。
 
@@ -477,13 +491,13 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 2. **规则五覆盖组合层** —— `apps/` 下**不得**出现 `import aio_pika`
    （Worker 消费代码必须经 `runtime/ports/` 拿能力）；
 3. **生产依赖清单断言 + 配置项数量断言** —— `tests/unit/test_future_resource_contracts.py`
-   的两项断言须同步更新（配置项现为 **39** 项）。
+   的两项断言须同步更新（配置项现为 **44** 项）。
 
 ---
 
 ## 12. 配置项清单（D6 · ADR-0029 §D4 留给本切片）
 
-新增 `EA_*` 配置项（现 39 项 → 本切片新增 **13** 项 = 52 项）：
+新增 `EA_*` 配置项（现 44 项 → 本切片新增 **13** 项 = 57 项）：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -533,10 +547,10 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D4** | 「不重复执行」的闸门 = **Run 状态机**（`PENDING` 才执行；条件 UPDATE 抢 `RUNNING`），**不新增表列** | §9.4 |
 | **D5** | **改 Schema（`V0003`）**：`outbox_event` 增 `idempotency_key`（可空）+ 条件唯一索引、`event_type` 收敛为 CHECK 枚举、增 `message_version` | ADR-0029 §D1 点的缺口 |
 | **D6** | **执行权校验不改 Task / Run 表** —— 状态回写前校验租约有效性；`fencing_token` 的生产者是 **Lease Manager** | CLAUDE.md §5.9；§10.3 |
-| **D7** | 新增 **13 项** `EA_*` 配置项（39 → 52）；`EA_RABBITMQ_URL` 未配置时 **Worker 拒绝启动**；心跳间隔 **必须 < 租约时长 / 2** | ADR-0029 §D4；§12 |
+| **D7** | 新增 **13 项** `EA_*` 配置项（44 → 57）；`EA_RABBITMQ_URL` 未配置时 **Worker 拒绝启动**；心跳间隔 **必须 < 租约时长 / 2** | ADR-0029 §D4；§12 |
 | **D8** | **`aio-pika` 引入**并同步三处守卫（SDK 归属表 / 规则五覆盖 `apps/` / 依赖与配置项数量断言） | ADR-0029 §影响② |
 | **D9** | **Redis 不进 Worker 资源集合**；`EventPort` 协议本切片**不动**（实现属切片 C） | 现状 + 切片 C 边界 |
-| **D10** | **Task 级业务幂等键继续挂账**（独立立项）—— `create_task` 的 `idempotency_key` 参数位**保持被忽略**，且不再标「切片 B 填充」 | 规格 §10.3 |
+| **D10** | **不改 Task 级业务幂等键的既有设计** —— 服务端侧已由 ADR-0035 实施、来源契约已由 ADR-0038 裁决；本切片**不引入** Task 创建端点，故**不触碰**读取点 | 规格 §7.2 |
 | **D11** | **Worker 角色不含 Scheduler / Maintenance Worker**；失联 Worker 的**批量回收**属切片 D，本切片只做进程内判定 | 切片划分 |
 | **D12** | **Checkpointer 不接入**；Worker 执行不写 `execution_checkpoint_ref` | 切片 C 边界 |
 | **D13** | **执行权校验点落在 Runtime 侧编排层** —— Worker 在**登记与状态写入之前**校验租约有效性；**Ports 签名不变宽**，`CheckpointCoordinator` 不感知执行权 | ADR-0033 D4；CLAUDE.md §5.9 |
@@ -593,7 +607,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | Event Manager 实现、`AgentEvent.seq` 分配改造、SSE Gateway | 切片 C |
 | Checkpointer 接入、恢复协调、Checkpoint 登记的 fencing 校验 | 切片 C |
 | Scheduler、Maintenance Worker、**失联 Worker 的批量回收**、投递失败退避重试 | 切片 D |
-| **Task 级业务幂等键**（用户重复提交） | 独立立项（§10.3） |
+| **Task 级业务幂等键**的**读取点**（从 `Idempotency-Key` 请求头取出并传给 `create_task`） | 随 **Task 创建端点**落地 —— ADR-0038 D6 ~ D7 |
 | 前端（`frontend/` 目录） | Phase 1.3 / 切片 C |
 | 投递器的**退避重试**与 `FAILED` 事件重投 | 切片 D（需要「下次重试时间」列 → Schema 变更） |
 
@@ -620,7 +634,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 6. `backend/src/enterprise_agent/runtime/ports/messaging_port.py` —— MQ 窄接口；
 7. `backend/src/enterprise_agent/runtime/worker/lease_manager.py` —— 执行权编排；
 8. `backend/apps/agent_worker/` —— 进程入口与消费循环；
-9. `backend/scripts/sql/V0003__*.sql` —— `outbox_event` 的幂等键 / 枚举 / 版本列；
+9. `scripts/sql/V0003__*.sql` —— `outbox_event` 的幂等键 / 枚举 / 版本列；
 10. `deploy/compose/compose.test.yaml` —— `rabbitmq-test` 实例；
 11. `backend/apps/assembly.py` —— Worker 组件装配；
 12. `backend/.env.example` + `infrastructure/config/settings.py` —— 配置项。
@@ -631,7 +645,9 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 
 - **本规格的取舍来源** —— 2026-12-06 `/grill-me` 的一轮取舍：
   ①「切片 B 规格」列为下一步；②「outbox 业务幂等约束」**并入本切片**，
-  不单独立项（真实消费场景在切片 B 才存在）；③「Task 级业务幂等键」**继续挂账**。
+  不单独立项（真实消费场景在切片 B 才存在）；③「Task 级业务幂等键」**继续挂账**
+  —— ⚠️ **该取舍已被后续裁决取代**（2026-12-06）：服务端侧由 ADR-0035 实施、
+  来源契约由 ADR-0038 裁决，**不再挂账**。
 - **与切片 A 的衔接** —— 切片 A 留下的三个「留好」位在本文档落地：
   `TaskManager.create_task` 的 `message_contract` 参数位（§7 填充消息契约）、
   `outbox_event` 的业务幂等约束位（§7.2）、`RuntimeExecutionContext` 的
