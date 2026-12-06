@@ -222,7 +222,7 @@
 
 **3. 修改文件或模块范围**
 
-- 新增：`backend/scripts/sql/V0003__outbox_event_idempotency_and_contract.sql`
+- 新增：`scripts/sql/V0003__outbox_event_idempotency_and_contract.sql`
   （**版本号顺延** —— `V0002` 已被 Phase 2.0 前置占用，见 ADR-0035 D7）
 - 修改：`backend/src/enterprise_agent/runtime/outbox/models.py`（ORM 同步）
 - 修改：`backend/src/enterprise_agent/infrastructure/database/orm.py`（如需新的命名辅助）
@@ -244,7 +244,9 @@
   顺序引入；
 - **幂等约束在 ORM 与 DDL 双重落地** —— ORM 侧用**部分索引**表达
   （`postgresql_where`），且**约束名逐字对齐**（ORM ↔ DDL 一致性守卫要求）；
-- **不改 `agent_task` / `agent_run`**（Task 级幂等键不在本切片，规格 §10.3）。
+- **不改 `agent_task` / `agent_run`** —— Task 级业务幂等键的**服务端侧**已由
+  ADR-0035 实施、**来源契约**已由 ADR-0038 裁决；本切片**不触碰**其既有设计
+  （规格 §7.2）。
 
 **6. 测试要求**
 
@@ -415,7 +417,7 @@
 
 **2. 当前代码现状**
 
-- `Settings` 现 **39 项** `EA_*`；**无任何** `EA_RABBITMQ_*` 或 Worker 参数；
+- `Settings` 现 **44 项** `EA_*`；**无任何** `EA_RABBITMQ_*` 或 Worker 参数；
 - `backend/.env.example` 无 RabbitMQ 条目；
 - `apps/assembly.py` 的 `DatabaseSessionProvider` 用
   `build_resources(ProcessRole.WORKER, settings)` —— Worker 角色**只请求数据库**
@@ -426,7 +428,7 @@
 - 修改：`backend/src/enterprise_agent/infrastructure/config/settings.py`（**13 项**）
 - 修改：`backend/.env.example`
 - 修改：`backend/apps/assembly.py`（`assemble_worker_components`）
-- 修改：`backend/tests/unit/test_future_resource_contracts.py`（配置项数量断言 39 → 52）
+- 修改：`backend/tests/unit/test_future_resource_contracts.py`（配置项数量断言 44 → 57）
 - 新增测试：`backend/tests/unit/test_worker_settings.py`
 
 **4. 前置依赖** —— T02、T06。
@@ -445,7 +447,7 @@
 - 单元：缺 `EA_RABBITMQ_URL` → **Worker 装配抛错**；
 - 单元：心跳间隔越界 → **抛错**；
 - 单元：`redacted()` 视图里口令是 `***`；
-- 单元：配置项数量断言同步（39 → 52）。
+- 单元：配置项数量断言同步（44 → 57）。
 
 **7. 验收标准**
 
@@ -506,7 +508,7 @@
 
 - `docs/adr/` 最新编号 `0033`；
 - `docs/development/README.md` 的切片表里 **B 行是规划态**（无规格链接、无 ADR 指针）；
-- `CLAUDE.md` §7.2 的配置项清单现为 **39 项**、依赖清单无 `aio-pika`；
+- `CLAUDE.md` §7.2 的配置项清单现为 **44 项**、依赖清单无 `aio-pika`；
 - 规格 §17 的交付物清单逐项待回填。
 
 **3. 修改文件或模块范围**

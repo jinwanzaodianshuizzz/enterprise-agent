@@ -116,7 +116,12 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
 
 ### D4 —— `EA_RABBITMQ_*` 与 Worker 参数：显式配置，缺配置**拒绝启动**
 
-- 新增 **13 项**配置项（现 39 → 52），清单见规格 §12；
+> **修订**：2026-12-06 —— 本条的**基数**已被 Phase 1.1 推高：
+> 配置项总数为 **44** 项（[ADR-0037](0037-local-authentication-and-token-contract.md)
+> 影响①新增 5 项 `EA_AUTH_*`）。**本切片新增 13 项不变**，
+> 故目标总数为 **44 → 57**（原写 39 → 52）。数量口径以**规格 §12** 为准。
+
+- 新增 **13 项**配置项（现 44 → 57），清单见规格 §12；
 - **`EA_RABBITMQ_URL` 未配置时 Worker 进程拒绝启动** —— 与 `EA_DATABASE_URL`
   在 production 的护栏同一口径（生产化必须显式配置，不能靠默认值蒙混）；
 - **`EA_WORKER_HEARTBEAT_INTERVAL_SECONDS` 必须小于
@@ -124,17 +129,29 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
   Worker 会平白失权；
 - 口令用 `SecretStr` 承载，**不得**进日志与事件。
 
-### D5 —— Schema 变更走 `V0002`：`outbox_event` 三处；**Task 级幂等键不在本切片**
+### D5 —— Schema 变更走 `V0003`：`outbox_event` 三处；**不改 Task 级幂等键的既有设计**
 
-`scripts/sql/V0002__*.sql` 三处变更：`idempotency_key`（可空）+ 条件唯一索引
+> **修订**：2026-12-06 —— 本条有**两处**已被后续裁决取代：
+> ①**版本号** —— `V0002` 已被 Phase 2.0 前置占用（Task 业务幂等键与
+> Checkpoint 引用解耦，见 [ADR-0035](0035-task-level-idempotency-key.md) D7），
+> 本切片的 Schema 变更**顺延为 `V0003`**；
+> ②**Task 级幂等键的表述** —— 「不在本切片」**成立**，
+> 但**理由已变**：服务端侧能力已由
+> [ADR-0035](0035-task-level-idempotency-key.md) **实施**
+> （`create_task` 的 `idempotency_key` **已生效**，不再是「保持被忽略」），
+> 键的**来源契约**已由
+> [ADR-0038](0038-task-idempotency-key-source.md) 裁决。
+> 本切片**不触碰**其既有设计。
+
+`scripts/sql/V0003__*.sql` 三处变更：`idempotency_key`（可空）+ 条件唯一索引
 `UNIQUE (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL`；
 `event_type` 收敛为 CHECK 枚举；新增 `message_version`。
 
 - **幂等键可空** —— 让「不提供业务键」与「提供了业务键」的调用方共存，
   参照 `runtime.tool_execution` 的既有做法；
-- **Task 级业务幂等键不在本切片** —— 规格 §10.3 已裁决继续挂账（独立立项），
-  `create_task` 的 `idempotency_key` 参数位**保持被忽略**，也不再标注
-  「切片 B 填充」；
+- **不改 Task 级业务幂等键的既有设计** —— 服务端侧已由 ADR-0035 实施、
+  来源契约已由 ADR-0038 裁决；本切片**不引入** Task 创建端点，
+  故**不触碰**幂等键的**读取点**（ADR-0038 D6 ~ D7）；
 - 改表**不走 Alembic**（ADR-0006），走**版本化 SQL 脚本** + ORM ↔ DDL 一致性守卫。
 
 ### D6 —— 投递器抢占用 `FOR UPDATE SKIP LOCKED`（**不加认领列**），publish 与标记**同事务**
@@ -158,7 +175,7 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
 - **Outbox 的业务幂等约束有了 DB 底座** —— 「同一业务事实不重复入队」从约定变成约束；
 - **投递语义明确为「至少一次」** —— 重复投递是**契约的一部分**而不是意外，
   消费端因此**必须**幂等；
-- **无新依赖之外的代价** —— 新增 `aio-pika` 一个生产依赖；配置项 39 → 52；
+- **无新依赖之外的代价** —— 新增 `aio-pika` 一个生产依赖；配置项 44 → 57；
   `outbox_event` 一处 DDL 变更（版本化脚本）；
 - **挂账项已收口** —— 「Ports 通道是否传递 `fencing_token`」这一跨 ADR 张力
   （ADR-0033 D1 明确 Ports 签名**不传执行权令牌**，而 CLAUDE.md §5.9 要求
@@ -180,7 +197,7 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
 7. `backend/src/enterprise_agent/runtime/messaging/outbox_publisher.py` —— 投递器（D6）。
 8. `backend/src/enterprise_agent/infrastructure/config/settings.py` + `backend/.env.example`
    —— 配置项（D4）。
-9. `backend/scripts/sql/V0002__*.sql` —— Schema 变更（D5）。
+9. `scripts/sql/V0003__*.sql` —— Schema 变更（D5）。
 10. `docs/adr/README.md` —— 索引补录 `0034`。
 11. `docs/development/README.md` —— 台账补记切片 B 规格与本裁决。
 
@@ -192,3 +209,16 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
   [ADR-0033](0033-runtime-ports-session-and-error-contract.md) **D4**
   （校验点落在 Runtime 侧编排层，Ports 签名不变宽）；本 ADR 的 D1 ~ D6
   **均未因此改变**。
+- **2026-12-06 · 实施前口径订正** —— 本 ADR 裁决于 Phase 2.0 前置**之前**，
+  彼后有三项事实变化落地，使本 ADR 的**引用性数值与理由**过期：
+  ①**D4 / 「影响」段的配置项基数** —— Phase 1.1 新增 5 项 `EA_AUTH_*`
+  （[ADR-0037](0037-local-authentication-and-token-contract.md) 影响①），
+  总数 **39 → 44**；本切片仍新增 **13** 项，故为 **44 → 57**。
+  ②**D5 的 Schema 版本号** —— `V0002` 已被 Phase 2.0 前置占用，
+  本切片顺延为 **`V0003`**（[ADR-0035](0035-task-level-idempotency-key.md) D7）。
+  ③**D5 中「Task 级幂等键」的表述** —— 服务端侧已由 ADR-0035 **实施**
+  （不再是「参数位保持被忽略」），来源契约已由
+  [ADR-0038](0038-task-idempotency-key-source.md) 裁决。
+  **三项均只订正引用与理由，D1 ~ D6 的决策本身不变** ——
+  拓扑、契约模型、抢占语义、`SKIP LOCKED` 与「至少一次」语义
+  全部维持原样。
