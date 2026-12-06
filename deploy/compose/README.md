@@ -292,5 +292,5 @@ export EA_REDIS_URL='redis://:redis-test-only-pw@127.0.0.1:16379/0'
 **未验证 / 需注意**：
 
 - 官方 `minio/minio` 镜像在本机拉不下来（HTTP 401），因此**该镜像的 ARM64 变体未实测**；应用侧 MinIO 实际跑在 `milvusdb/minio` 上。若改回官方镜像，请自行复验其架构与启动。
-- 5 个 Schema 与 41 张表由 `scripts/init_db.sql` 创建（**只建空表结构，不含种子数据**）。执行入口见上文「数据库初始化」。
+- 5 个 Schema 与 42 张表由 `scripts/init_db.sql` 创建（**只建空表结构，不含种子数据**）。执行入口见上文「数据库初始化」。
 - 各服务对外协议的深度功能（S3 上传、AMQP 收发、Milvus collection 读写）未在 0.3B 做功能验证 —— 已在 Phase 0.3C 验收阶段全部实测通过。

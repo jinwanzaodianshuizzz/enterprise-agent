@@ -1,6 +1,6 @@
 # 数据库设计文档
 
-- **状态**：**字段级设计定稿** —— 42 张表字段级设计完成，全部裁决项已由 ADR-0015 ~ ADR-0019 收敛；Phase 0.2B 初始 DDL 覆盖 **41 张表**（`app.skill_definition` 延后至 Phase 4，见 §9）
+- **状态**：**字段级设计定稿** —— 43 张表字段级设计完成，全部裁决项已由 ADR-0015 ~ ADR-0019 与 ADR-0035 / ADR-0036 / ADR-0037 收敛；初始 DDL 覆盖 **42 张表**（`app.skill_definition` 延后至 Phase 4，见 §9）
 - **日期**：2026-12-02
 - **裁决依据**：ADR-0015 ~ ADR-0019 共 5 份决策型 ADR
   - [ADR-0015](</docs/adr/0015-database-cross-cutting-conventions.md>) 横切规范与核心 ID 策略
@@ -276,8 +276,8 @@ knowledge.document_access.document_id     → knowledge.document.id
 
 | 项 | 数量 | 说明 |
 |---|---|---|
-| 本文档定义的表 | **42 张** | 与基线 §13.2 ~ §13.6 的表清单一致（见附录 B） |
-| Phase 0.2B 初始 DDL 创建的表 | **41 张** | `app.skill_definition` 有意缺省 |
+| 本文档定义的表 | **43 张** | 与基线 §13.2 ~ §13.6 的表清单一致（见附录 B；Phase 2.0 前置新增 `runtime.execution_checkpoint_run_ref`） |
+| 初始 DDL 创建的表 | **42 张** | `app.skill_definition` 有意缺省 |
 
 **`app.skill_definition` 延后至 Phase 4**：【已裁决 · ADR-0017 六】基线 §13.3 行 1461 标注该表为「**后续**」，`CLAUDE.md` §7 明确第一阶段只定义接口、不实现全部功能 —— 故本轮**只定结构、不落 DDL**，待 Phase 4 业务 Tool 系统与 Skill 体系一并落地时，再通过**版本化 SQL 脚本增量**补建（不改 `init_db.sql`）。
 
@@ -425,16 +425,23 @@ psql -f scripts/init_db.sql
 | `config_snapshot_id` | `uuid` | NOT NULL | — | → `app.config_snapshot.id`；Task 创建时确定本次执行所用配置版本 | 【基线】§12.2 行 1388 |
 | `error_code` | `text` | 可空 | — | 终态失败原因码（统一错误分类枚举） | 【已裁决】§2.2 R6 |
 | `error_message` | `text` | 可空 | — | 面向用户的失败说明 | 【已裁决】§2.2 R6 |
+| `idempotency_key` | `text` | 可空 | — | Task 业务幂等键；`NULL` 表示不参与去重 | 【已裁决】ADR-0035 D1 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 | `updated_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 | `completed_at` | `timestamptz` | 可空 | — | 终态时刻 | 【推导】 |
 
+- **唯一约束**：`(tenant_id, idempotency_key)` —— Task 业务幂等键（【已裁决】ADR-0035 D5）
 - **索引**：
   - `(status, updated_at)` —— Scheduler 扫描超时的 RUNNING Task（基线 §9.6 行 1107）
   - `(tenant_id, created_at DESC)` —— 任务列表
   - `(session_id, created_at)` —— 会话内任务顺序
+  - `(tenant_id, idempotency_key)` —— 幂等查询（先查命中即返回）
 
 **说明**：Task **不含** `attempt` 列 —— `attempt` 属 Run 级（基线 §9.1 行 973、`CLAUDE.md` §5.2）。
+
+**幂等键列可空** —— PostgreSQL 的唯一约束**视多个 `NULL` 互不相同**，
+因此「没有幂等键的 Task」（系统内部创建、种子数据）**不参与去重**，
+且多个这样的 Task 可以共存（【已裁决】ADR-0035 D1）。
 
 ---
 
@@ -670,7 +677,6 @@ psql -f scripts/init_db.sql
 | `id` | `uuid` | NOT NULL | — | 主键 | 【已裁决】ADR-0015 一 |
 | `tenant_id` | `uuid` | NOT NULL | — | | 【已裁决】ADR-0015 二 |
 | `task_id` | `uuid` | NOT NULL | — | → `runtime.agent_task.id` | 【推导】 |
-| `run_id` | `uuid` | NOT NULL | — | → `runtime.agent_run.id` | 【推导】 |
 | `thread_id` | `uuid` | NOT NULL | — | 与 `agent_session.thread_id` 一致；Checkpointer 的关联键 | 【基线】§5.3 |
 | `checkpoint_id` | `text` | NOT NULL | — | LangGraph Checkpointer 的 checkpoint 标识 | 【推导】 |
 | `checkpoint_ns` | `text` | 可空 | — | Checkpointer 的 namespace | 【推导】 |
@@ -678,7 +684,15 @@ psql -f scripts/init_db.sql
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 
 - **唯一约束**：`(thread_id, checkpoint_id)`
-- **索引**：`(run_id, created_at DESC)` —— 恢复时定位最近 Checkpoint（基线 §9.6 行 1119）
+- **索引**：`(task_id, created_at DESC)` —— 恢复时按 Task 定位最近 Checkpoint（【已裁决】ADR-0036 D1）
+
+**引用与 Run 已解耦**（【已裁决】ADR-0036 D1）—— 本表**不含** `run_id`：
+引用行只表达「某个 thread 上的某个 checkpoint 的一次登记」，
+「哪个 Run 用了哪个 checkpoint」由 §2.1.13 的关联表承担。
+
+**为什么** —— 故障恢复要为同一个 Task **新建 Run** 并接着旧 Run 的进度继续，
+那需要**新 Run 引用旧 Run 写下的 checkpoint**；把 ``run_id`` 写死在引用行上
+表达不了「一个 checkpoint 被多个 Run 引用」。
 
 **禁止事项（红线，写入 DDL 注释）**：
 
@@ -690,9 +704,33 @@ psql -f scripts/init_db.sql
 
 ---
 
+#### 2.1.13 `runtime.execution_checkpoint_run_ref`
+
+**职责**：Checkpoint 引用与 Run 的**关联**（【已裁决】ADR-0036 D1）。
+
+**为什么需要独立表** —— §2.1.12 的引用行只记「某个 thread 上的某个
+checkpoint」；「哪个 Run 用了哪个 checkpoint」是**多对多**关系
+（一个 checkpoint 可被多个 Run 引用 —— 重试与恢复；一个 Run 可引用多个
+checkpoint —— 一次执行的多个节点写入），必须有独立的载体。
+
+| 列 | 类型 | 可空 | 默认 | 说明 | 来源 |
+|---|---|---|---|---|---|
+| `id` | `uuid` | NOT NULL | — | 主键 | 【已裁决】ADR-0015 一 |
+| `checkpoint_ref_id` | `uuid` | NOT NULL | — | → `runtime.execution_checkpoint_ref.id` | 【已裁决】ADR-0036 D1 |
+| `run_id` | `uuid` | NOT NULL | — | → `runtime.agent_run.id` | 【已裁决】ADR-0036 D1 |
+| `created_at` | `timestamptz` | NOT NULL | `now()` | 关联关系成立的时刻 | 【已裁决】ADR-0036 D1 |
+
+- **唯一约束**：`(checkpoint_ref_id, run_id)` —— 同一对关系不重复登记
+- **索引**：`(run_id)` —— 按 Run 反查引用（恢复协调的主查询路径）；`(checkpoint_ref_id)`
+
+**不冗余 `tenant_id`** —— 租户归属经引用行可达；冗余一列只会带来
+「两份租户不一致」的新可能（【已裁决】ADR-0036 D3）。
+
+---
+
 ### 2.2 `runtime` Schema 裁决项汇总
 
-**全部 14 项已裁决 · ADR-0019**。
+**全部 16 项已裁决** —— R1 ~ R14 见 ADR-0019，R15 / R16 见 ADR-0035 / ADR-0036。
 
 | # | 裁决项 | 涉及表 | 结论 | 状态 |
 |---|---|---|---|---|
@@ -710,6 +748,8 @@ psql -f scripts/init_db.sql
 | R12 | `error_details` 存储范围 | `tool_execution` | **存储**，经脱敏器过滤；**不存完整堆栈** | 已裁决 · ADR-0019 五 |
 | R13 | `(task_id, seq)` 规范强度 | `agent_event` | 以基线 §11.2 为准；**已回写基线 §13.7** | 已裁决 · 已回写 |
 | R14 | `agent_session` 归档 / 软删除字段 | `agent_session` | **不新增** —— 删除语义统一用状态位；清理走维护任务 | 已裁决 |
+| R15 | Task 业务幂等键 | `agent_task` | **新增** `idempotency_key`（可空）+ 唯一约束 `(tenant_id, idempotency_key)`；命中返回既有 Task，跨会话复用报冲突 | 已裁决 · ADR-0035 |
+| R16 | Checkpoint 引用与 Run 的绑定方式 | `execution_checkpoint_ref` | **解耦** —— 引用行去 `run_id`，Run 关系移到新表 `execution_checkpoint_run_ref`；跨 Run 复用**允许**，跨 Task 复用仍是冲突 | 已裁决 · ADR-0036 |
 
 ### 2.3 `iam` Schema
 
@@ -825,7 +865,7 @@ psql -f scripts/init_db.sql
 - **外键**：`tenant_id` → `iam.tenant.id`；`created_by` → `iam.user.id`
 - **索引**：`(tenant_id, status)`
 
-**`password_hash` 说明**：本列存**不可逆哈希**，非明文。`CLAUDE.md` §4 红线 11 的「凭据不落盘明文」针对的是外部系统凭据（需经 Credential Resolver 解析），本地登录的口令哈希属必要存储，两者不冲突。哈希算法与参数由 `password_hash` 字符串自携带（如 argon2 的 `$argon2id$v=19$m=...`）。
+**`password_hash` 说明**：本列存**不可逆哈希**，非明文。`CLAUDE.md` §4 红线 11 的「凭据不落盘明文」针对的是外部系统凭据（需经 Credential Resolver 解析），本地登录的口令哈希属必要存储，两者不冲突。哈希算法与参数由 `password_hash` 字符串自携带（本期为 `pbkdf2_sha256$<iterations>$<salt>$<hash>`，见 [ADR-0037](../adr/0037-local-authentication-and-token-contract.md) D3）。
 
 **已裁决 · ADR-0016 四**：
 
@@ -1782,24 +1822,32 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 ## 附录 B · 表清单核对
 
 基线 §13.2 ~ §13.6 共 42 张表，与 `CLAUDE.md` §5.4 的 `app` 12 张表清单一致（ADR-0005 已裁决），表清单本身无冲突。
+**Phase 2.0 前置新增 1 张** `runtime.execution_checkpoint_run_ref`（ADR-0036 D1）——
+它承载「Checkpoint 引用 ↔ Run」的多对多关系，是**解耦**所必需的载体。
 
 | Schema | 表数 | 表 |
 |---|---|---|
 | `iam` | 7 | `tenant`、`user`、`role`、`permission`、`user_role`、`role_permission`、`user_department` |
 | `app` | 12 | `agent_config`、`config_revision`、`config_snapshot`、`model_provider`、`model_config`、`prompt_template`、`tool_definition`、`tool_revision`、`tool_permission`、`skill_definition`、`knowledge_base`、`knowledge_permission` |
-| `runtime` | 12 | `agent_session`、`agent_message`、`agent_task`、`agent_run`、`agent_task_context`、`agent_event`、`worker`、`worker_lease`、`session_lock`、`outbox_event`、`tool_execution`、`execution_checkpoint_ref` |
+| `runtime` | 13 | `agent_session`、`agent_message`、`agent_task`、`agent_run`、`agent_task_context`、`agent_event`、`worker`、`worker_lease`、`session_lock`、`outbox_event`、`tool_execution`、`execution_checkpoint_ref`、`execution_checkpoint_run_ref` |
 | `approval` | 4 | `approval_request`、`approval_record`、`approval_policy`、`approval_event` |
 | `knowledge` | 7 | `document`、`document_version`、`document_chunk`、`index_task`、`knowledge_pipeline_run`、`document_tag`、`document_access` |
-| **合计** | **42** | |
+| **合计** | **43** | |
 
-**初始 DDL 覆盖**：Phase 0.2B 的 `init_db.sql` 创建上述 42 张表中的 **41 张**；`app.skill_definition` 按 ADR-0017 六 延后至 **Phase 4**，届时通过版本化 SQL 脚本增量补建（见 §9.1）。
+**初始 DDL 覆盖**：`init_db.sql` 创建上述 43 张表中的 **42 张**；`app.skill_definition` 按 ADR-0017 六 延后至 **Phase 4**，届时通过版本化 SQL 脚本增量补建（见 §9.1）。
+
+**新增表落在哪个脚本** —— `runtime.execution_checkpoint_run_ref` 由
+**`scripts/sql/V0002__runtime_data_layer.sql`** 增量补建（ADR-0036 D7）；
+`V0002` 同时承担 §2.1.3 的 `idempotency_key` 列与唯一约束（ADR-0035 D6）。
 
 ---
 
 ## 附录 C · ORM 模型 ≠ DDL
 
 Phase 0.5C-01 落地了首批 13 张表的 ORM 映射（ADR-0023），
-Phase 2 切片 A 补入 `runtime.session_lock`（共 **14 张**）。这一节说明
+Phase 2 切片 A 补入 `runtime.session_lock`，
+Phase 2.0 前置补入 `runtime.execution_checkpoint_run_ref`，
+Phase 1.1 补入 `iam.role` / `iam.user_role`（共 **17 张**）。这一节说明
 **ORM 模型与本文档描述的 DDL 是什么关系** —— 避免后续开发者误以为
 「改映射等于改表结构」。
 
@@ -1827,27 +1875,31 @@ Phase 2 切片 A 补入 `runtime.session_lock`（共 **14 张**）。这一节�
 - 「DDL 有而 ORM 未映射」的表 → **不失败**（分批映射的中间状态是合法的），
   仅在守卫输出中列出未映射表清单供人工对照。
 
-### 已映射的 14 张表
+### 已映射的 17 张表
 
-`runtime` 9 张（`agent_session` / `agent_task` / `agent_run` / `agent_event` /
+`runtime` 10 张（`agent_session` / `agent_task` / `agent_run` / `agent_event` /
 `worker` / `worker_lease` / `session_lock` / `outbox_event` /
-`execution_checkpoint_ref`）、`iam` 2 张（`tenant` / `user`）、
+`execution_checkpoint_ref` / `execution_checkpoint_run_ref`）、
+`iam` 4 张（`tenant` / `user` / `role` / `user_role`）、
 `app` 3 张（`agent_config` / `config_revision` / `config_snapshot`）。
 
-**其余 28 张表（`iam` 5 张、`app` 9 张、`runtime` 3 张、`approval` 4 张、
+**其余 26 张表（`iam` 3 张、`app` 9 张、`runtime` 2 张、`approval` 4 张、
 `knowledge` 7 张）尚未映射** —— 随对应业务模块落地逐张补
 （ADR-0022 D6、ADR-0023 D1）。
 
-> **口径说明**：这里的 **28** 是相对**文档定义的 42 张表**而言
-> （42 − 14 = 28）；**Phase 0.2B 初始 DDL 实际落库 41 张**
+> **口径说明**：这里的 **26** 是相对**文档定义的 43 张表**而言
+> （43 − 17 = 26）；**初始 DDL 实际落库 42 张**
 > （`app.skill_definition` 按 ADR-0017 六 延后至 Phase 4），
-> 因此**已落库但未映射**的是 **27** 张。
+> 因此**已落库但未映射**的是 **25** 张。
 > 两者相差的正是 `app.skill_definition` —— 它**既未落库、也未映射**，
 > 不属于「待映射」清单里可立即开工的部分。
 >
 > `runtime.session_lock`（Session 互斥的关键表）随 **Phase 2 切片 A**
-> 补齐映射 —— 见
-> [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md)。
+> 补齐映射；`runtime.execution_checkpoint_run_ref` 随 **Phase 2.0 前置**
+> 补齐；`iam.role` / `iam.user_role` 随 **Phase 1.1** 补齐 —— 见
+> [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md)、
+> [`phase-2.0-prep-deferred-items.md`](../development/phase-2.0-prep-deferred-items.md)、
+> [`phase-1.1-iam-login-and-tokens.md`](../development/phase-1.1-iam-login-and-tokens.md)。
 
 ### 几条容易踩的约束
 
@@ -1859,6 +1911,8 @@ Phase 2 切片 A 补入 `runtime.session_lock`（共 **14 张**）。这一节�
    `MetaData` 中，否则 `flush` 抛 `NoReferencedTableError`。
    装配入口是 `application/orm_registry.py` 的**显式导入清单**。
 3. **`execution_checkpoint_ref` 不承载 Graph State**：按 CLAUDE.md §5.3，
-   该表只存 Run 与 Checkpoint 的关联及执行元数据。
+   该表只存 Run 与 Checkpoint 的关联及执行元数据。**引用与 Run 已解耦**
+   （ADR-0036 D1）—— 该表**不含 `run_id`**，「哪个 Run 用了哪个
+   checkpoint」由 `runtime.execution_checkpoint_run_ref` 承担。
 4. **`fencing_token` 无服务端默认值**：由 `SELECT nextval('runtime.fencing_token_seq')`
    显式取得（ADR-0015 的 ID 策略）。

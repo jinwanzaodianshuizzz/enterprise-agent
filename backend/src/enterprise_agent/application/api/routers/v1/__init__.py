@@ -4,7 +4,8 @@
 
 * ``GET  {prefix}`` —— **版本前缀生效性**的信息路由；
 * ``POST {prefix}/agent/execute`` —— **Agent 核心执行运行时**的同步执行端点
-  （Phase 1.0）。
+  （Phase 1.0）；
+* ``POST {prefix}/auth/login`` —— **本地登录并签发令牌**（Phase 1.1）。
 
 **边界**：路由只做校验、鉴权、编排调用与响应转换，
 不在 API 层编写 Agent 业务逻辑（``CLAUDE.md`` §6.1）。
@@ -18,6 +19,7 @@ from fastapi import APIRouter, Request
 
 from enterprise_agent.application.api.deps import get_settings
 from enterprise_agent.application.api.routers.v1 import agent as agent_routers
+from enterprise_agent.application.api.routers.v1 import auth as auth_routers
 
 router = APIRouter(tags=["v1"])
 
@@ -39,6 +41,9 @@ async def version_info(request: Request) -> dict[str, Any]:
 
 #: Agent 执行端点 —— 挂在同一版本前缀之下。
 router.include_router(agent_routers.router)
+
+#: 登录端点 —— 与 Agent 端点同一版本前缀（Phase 1.1）。
+router.include_router(auth_routers.router)
 
 
 __all__ = ["router"]

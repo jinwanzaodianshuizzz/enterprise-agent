@@ -30,9 +30,10 @@
 | — （工程前置） | Phase 0.6-01 | 工程前置 | ✅ 已完成 |
 | — （工程前置） | Phase 0.7-01 | 工程前置 | ✅ 已完成 |
 | **Phase 1** 工程基础与核心 Agent | **Phase 1.0** | 实现（Agent 核心执行运行时） | ✅ 已落地 |
-| **Phase 1** | **Phase 1.1** | 实现（IAM 登录与令牌） | ⬜ 待实施 |
+| **Phase 1** | **Phase 1.1** | 实现（IAM 登录与令牌） | ✅ 已落地（2026-12-06） |
 | **Phase 1** | **Phase 1.2** | 实现（Session 最小持久化） | ⬜ 待实施 |
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ⬜ 待实施 |
+| **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ⬜ 待实施（规格已就绪） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
@@ -108,6 +109,49 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 > 需改 `execution_checkpoint_ref` 的 DDL（版本化 SQL + 一致性守护）——
 > **等切片 C 的恢复协调真正需要时再定**（那才有「恢复流程如何按 Run 找
 > checkpoint」的完整场景）。
+
+### Phase 2.0 前置 · 三项待决项收口（已落地 2026-12-06）
+
+切片 A 遗留的三项待决项一次性收口 —— 规格
+[`phase-2.0-prep-deferred-items.md`](./phase-2.0-prep-deferred-items.md)、
+决策 [ADR-0035](../adr/0035-task-level-idempotency-key.md) /
+[ADR-0036](../adr/0036-checkpoint-reference-run-decoupling.md)：
+
+| 待决项 | 结论 | 落点 |
+|---|---|---|
+| Task 级业务幂等键 | 作用域 `(tenant_id, idempotency_key)`；命中返回既有 Task；跨会话复用报冲突 | `V0002` + `runtime/task/` |
+| Checkpoint 引用与 Run 解耦 | 引用行去 `run_id`；Run 关系移到 `runtime.execution_checkpoint_run_ref`；**跨 Run 复用由「冲突」改为「允许」** | `V0002` + `runtime/checkpoint/` |
+| `frontend/` 脚手架提前 | **最小骨架已建**（Vue 3 + TS + Element Plus + Vite）；聊天功能仍属 Phase 1.3 | `frontend/` |
+
+**连带的口径变化** —— DDL 表数 **41 → 42**（设计文档 42 → 43）；
+ORM 映射 **14 → 15** 张；唯一约束 25 → 27 条；外键 122 → 123 条。
+
+**版本号顺延** —— 本阶段占用 `V0002`，切片 B 的 `outbox_event` 变更
+**顺延为 `V0003`**（[ADR-0035](../adr/0035-task-level-idempotency-key.md) D7）。
+
+**`V0001` 的一处前向兼容修正** —— V0001 里有一条建立在**将被删除的
+`run_id` 列**上的索引；删列会连带删掉它，导致「重复执行 `init_db.sql`」
+失败。索引已改为按 `task_id` 建立（真实用途：恢复协调按 Task 找最近
+Checkpoint）。理由见 [ADR-0036](../adr/0036-checkpoint-reference-run-decoupling.md)
+的「修订」段。
+
+### Phase 1.1 · IAM 登录与令牌（已落地 2026-12-06）
+
+规格 [`phase-1.1-iam-login-and-tokens.md`](./phase-1.1-iam-login-and-tokens.md)、
+决策 [ADR-0037](../adr/0037-local-authentication-and-token-contract.md)：
+
+* `POST {EA_API_PREFIX}/auth/login` —— 租户编码 + 登录名 + 口令换令牌；
+* 口令哈希用**标准库 PBKDF2-HMAC-SHA256**，哈希串**自带算法标识**；
+* 令牌是**标准库实现的 HS256 JWT**，载荷**只放身份标识**；
+* **不新增任何第三方依赖**（`pyproject.toml` 未变）；
+* 身份注入：**Bearer 令牌优先**，无令牌回退开发态身份；
+* 每次解析令牌都**回查数据库**（用户状态 + 角色）—— 禁用用户**立即失效**；
+* 新增 5 项 `EA_AUTH_*` 配置项（配置项总数 **39 → 44**），
+  `production` **必须**配置 `EA_AUTH_TOKEN_SECRET` 且长度 ≥ 32；
+* ORM 映射增 `iam.role` / `iam.user_role`（15 → **17 张**）。
+
+**种子脚本** —— `scripts/seed_data.py`（幂等；口令从环境变量读，
+**不硬编码任何默认口令**）。
 
 ### Phase 2 已确认的三项决策（2026-12-05）
 
@@ -198,6 +242,8 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
 | `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，待实施**（2026-12-06） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
+| `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
+| `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 
 **没有独立阶段文档的子阶段**（以产出物作为阶段产物，追溯链不断裂）：
 
@@ -250,6 +296,9 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | ~~Phase 2 无规格文档~~ | ✅ 切片 A 规格已就绪并**已实施**：[`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md)（含实施决策 D1 ~ D19）+ 票据（EA-2A0-T01 ~ T09）+ [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md) + [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)；**切片 B ~ D 的规格**待各自启动前产出 | 整体计划复核 |
 | ~~ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射）~~ | ✅ `runtime.session_lock` 随切片 A 落地 → 覆盖口径 **13 → 14 张**；其余 27 张按需映射 | 整体计划复核 |
 | CI **尚未在 GitHub Actions 上真实运行过** | ✅ 已由 PR #77 触发：③ 段首次失败于 psql 版本断言（runner 预装 18.7，非 16，已修），**第二次运行全绿**（③ 段真实跑出 1199 passed / 0 跳过） | ADR-0028 Further Notes |
+| ~~Task 级业务幂等键~~ | ✅ 已由 [ADR-0035](adr/0035-task-level-idempotency-key.md) 裁决并实施：作用域 `(tenant_id, idempotency_key)`、命中返回既有 Task、跨会话复用报冲突 | ADR-0035 |
+| ~~Checkpoint 引用与 Run 解耦~~ | ✅ 已由 [ADR-0036](adr/0036-checkpoint-reference-run-decoupling.md) 裁决并实施：引用行去 `run_id`、Run 关系移到关联表、跨 Run 复用由「冲突」改为「允许」 | ADR-0036 |
+| ~~`frontend/` 目录不存在~~ | ✅ **最小骨架已建**（Vue 3 + TS + Element Plus + Vite）；聊天功能属 Phase 1.3 | Phase 2.0 前置 |
 | 覆盖率无基线、无阈值 | Skill §12.2：需先建立基线再防下降 | ADR-0028 D5 |
 | **④ e2e 段未起 compose** | 现在能过是因为 e2e **零用例**；用例就位后必须补「起 compose + 健康确认 + 显式 `EA_TEST_*` 地址」三步 | ADR-0028 Further Notes |
-| **`frontend/` 目录不存在** | Phase 1.3（最小聊天前端）与 Phase 2 切片 C（SSE / 中断）都依赖它；需决定是否把前端脚手架提前 | 2026-12-05 盘点 |
+| ~~**`frontend/` 目录不存在**~~ | ✅ **最小骨架已建**（2026-12-06）—— 聊天功能（SSE / 中断）仍属 Phase 1.3 | Phase 2.0 前置 |

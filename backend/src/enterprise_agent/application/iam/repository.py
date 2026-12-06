@@ -22,10 +22,28 @@ from datetime import datetime
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from enterprise_agent.application.iam.models import Tenant, TenantStatus, User, UserStatus
+from enterprise_agent.application.iam.models import (
+    Role,
+    RoleStatus,
+    Tenant,
+    TenantStatus,
+    User,
+    UserRole,
+    UserStatus,
+)
 from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
 
-__all__ = ["TenantRecord", "TenantRepository", "UserRecord", "UserRepository"]
+__all__ = [
+    "RoleRecord",
+    "RoleRepository",
+    "TenantRecord",
+    "TenantRepository",
+    "UserCredentialsRecord",
+    "UserRecord",
+    "UserRepository",
+    "UserRoleRecord",
+    "UserRoleRepository",
+]
 
 
 @dataclass(frozen=True)
@@ -124,6 +142,24 @@ class TenantRepository(Repository[Tenant, TenantRecord]):
         return None if obj is None else _to_tenant_record(obj)
 
 
+@dataclass(frozen=True)
+class UserCredentialsRecord:
+    """**认证专用**的用户记录 —— 含口令哈希。
+
+    **为什么单独一个类型** —— :class:`UserRecord` **刻意不含**
+    ``password_hash``（凭据不外泄到业务层）；但登录流程**必须**校验口令。
+    单独一个类型让「谁能看到口令哈希」在类型上就是显式的：
+    只有认证流程会把它取出来。
+    """
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    username: str
+    display_name: str
+    password_hash: str | None
+    status: str
+
+
 class UserRepository(Repository[User, UserRecord]):
     """用户仓储。
 
@@ -180,6 +216,29 @@ class UserRepository(Repository[User, UserRecord]):
         )
         obj = result.scalar_one_or_none()
         return None if obj is None else _to_user_record(obj)
+
+    async def find_credentials_by_username(
+        self, session: AsyncSession, tenant_id: uuid.UUID, username: str
+    ) -> UserCredentialsRecord | None:
+        """按 ``(tenant_id, username)`` 取**认证专用**记录（含口令哈希）。
+
+        **只有认证流程用这个入口** —— 其它业务路径一律用
+        :meth:`find_by_username`（拿不到口令哈希）。
+        """
+        result = await session.execute(
+            select(User).where(User.tenant_id == tenant_id, User.username == username)
+        )
+        obj = result.scalar_one_or_none()
+        if obj is None:
+            return None
+        return UserCredentialsRecord(
+            id=obj.id,
+            tenant_id=obj.tenant_id,
+            username=obj.username,
+            display_name=obj.display_name,
+            password_hash=obj.password_hash,
+            status=obj.status,
+        )
 
     async def find_by_email(
         self, session: AsyncSession, tenant_id: uuid.UUID, email: str
@@ -260,3 +319,149 @@ class UserRepository(Repository[User, UserRecord]):
             .values(last_login_at=at)
         )
         return affected_rows(result) == 1
+
+
+@dataclass(frozen=True)
+class RoleRecord:
+    """角色的领域值对象。"""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    code: str
+    name: str
+    description: str | None
+    status: str
+    is_system: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+def _to_role_record(obj: Role) -> RoleRecord:
+    """ORM 对象 → 领域值对象。"""
+    return RoleRecord(
+        id=obj.id,
+        tenant_id=obj.tenant_id,
+        code=obj.code,
+        name=obj.name,
+        description=obj.description,
+        status=obj.status,
+        is_system=obj.is_system,
+        created_at=obj.created_at,
+        updated_at=obj.updated_at,
+    )
+
+
+class RoleRepository(Repository[Role, RoleRecord]):
+    """角色仓储。
+
+    **所有查询都以 ``tenant_id`` 打头** —— 与用户仓储同一口径。
+    """
+
+    model = Role
+    entity_name = "角色"
+
+    def __init__(self) -> None:
+        """构造仓储（转换函数固定为模块内的 ``_to_role_record``）。"""
+        super().__init__(_to_role_record)
+
+    async def create(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        code: str,
+        name: str,
+        description: str | None = None,
+        status: str = RoleStatus.ACTIVE.value,
+        is_system: bool = False,
+    ) -> RoleRecord:
+        """新建角色（**不提交**）。"""
+        obj = Role(
+            tenant_id=tenant_id,
+            code=code,
+            name=name,
+            description=description,
+            status=status,
+            is_system=is_system,
+        )
+        session.add(obj)
+        await session.flush()
+        return _to_role_record(obj)
+
+    async def find_by_code(
+        self, session: AsyncSession, tenant_id: uuid.UUID, code: str
+    ) -> RoleRecord | None:
+        """按 ``(tenant_id, code)`` 查找角色。"""
+        result = await session.execute(
+            select(Role).where(Role.tenant_id == tenant_id, Role.code == code)
+        )
+        obj = result.scalar_one_or_none()
+        return None if obj is None else _to_role_record(obj)
+
+
+@dataclass(frozen=True)
+class UserRoleRecord:
+    """用户↔角色关联的领域值对象。
+
+    **关联行没有独立的业务属性**（ADR-0016 五）—— 值对象只携带复合主键
+    与冗余租户列。
+    """
+
+    user_id: uuid.UUID
+    role_id: uuid.UUID
+    tenant_id: uuid.UUID
+    created_at: datetime
+
+
+def _to_user_role_record(obj: UserRole) -> UserRoleRecord:
+    """ORM 对象 → 领域值对象。"""
+    return UserRoleRecord(
+        user_id=obj.user_id,
+        role_id=obj.role_id,
+        tenant_id=obj.tenant_id,
+        created_at=obj.created_at,
+    )
+
+
+class UserRoleRepository(Repository[UserRole, UserRoleRecord]):
+    """用户↔角色关联仓储。"""
+
+    model = UserRole
+    entity_name = "用户角色关联"
+
+    def __init__(self) -> None:
+        """构造仓储（转换函数固定为模块内的 ``_to_user_role_record``）。"""
+        super().__init__(_to_user_role_record)
+
+    async def create(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        role_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+    ) -> UserRoleRecord:
+        """新建关联行（**不提交**）。
+
+        ``(user_id, role_id)`` 复合主键由**数据库**保证 —— 不做预检。
+        """
+        obj = UserRole(user_id=user_id, role_id=role_id, tenant_id=tenant_id)
+        session.add(obj)
+        await session.flush()
+        return _to_user_role_record(obj)
+
+    async def list_role_codes(
+        self, session: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID
+    ) -> list[str]:
+        """列出某用户在该租户下的**角色编码**（按编码排序）。
+
+        **带 ``tenant_id`` 条件** —— 冗余租户列正是为此存在
+        （设计文档 §2.3.5「授权查询高频按租户过滤」）。
+        """
+        result = await session.execute(
+            select(Role.code)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(UserRole.tenant_id == tenant_id, UserRole.user_id == user_id)
+            .order_by(Role.code)
+        )
+        return [str(code) for code in result.scalars().all()]

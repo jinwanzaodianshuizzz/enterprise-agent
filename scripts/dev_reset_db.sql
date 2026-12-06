@@ -77,6 +77,7 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 --   docker compose -f deploy/compose/compose.yaml exec -T postgres \
 --     psql -U enterprise_agent -d enterprise_agent -f /scripts/dev_reset_db.sql
 \ir sql/V0001__initial_schema.sql
+\ir sql/V0002__runtime_data_layer.sql
 
 
-\echo '>>> 重置完成：41 张表已重建（app.skill_definition 有意缺省，延后至 Phase 4）'
+\echo '>>> 重置完成：42 张表已重建（app.skill_definition 有意缺省，延后至 Phase 4）'

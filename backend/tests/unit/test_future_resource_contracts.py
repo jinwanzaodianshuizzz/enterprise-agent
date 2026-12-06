@@ -193,12 +193,12 @@ def test_未新增生产依赖() -> None:
 
 
 def test_配置项数量断言() -> None:
-    """配置项数量断言 —— Phase 1.0 新增 10 项模型 / 执行 / 身份配置后为 **39** 项。
+    """配置项数量断言 —— Phase 1.1 新增 5 项认证配置后为 **44** 项。
 
     数量断言的作用是「**多一项少一项都要有人看见**」——
     配置面是进程级的唯一入口 silently 增减字段会让部署文档失真。
     """
-    assert len(Settings.model_fields) == 39
+    assert len(Settings.model_fields) == 44
 
 
 def test_未来资源的SDK未出现在依赖声明中() -> None:

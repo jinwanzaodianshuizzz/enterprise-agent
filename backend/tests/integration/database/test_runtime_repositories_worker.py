@@ -31,6 +31,7 @@ from enterprise_agent.infrastructure.database.session import read_session, trans
 from enterprise_agent.runtime.checkpoint.repository import (
     CheckpointRefRecord,
     CheckpointRefRepository,
+    CheckpointRunRefRepository,
 )
 from enterprise_agent.runtime.outbox.models import OutboxStatus
 from enterprise_agent.runtime.outbox.repository import OutboxRepository
@@ -373,8 +374,13 @@ async def test_检查点引用字段不含Graph状态承载列() -> None:
 
 @pytest.mark.asyncio
 async def test_检查点引用读写与按检查点查找(db_session: AsyncSession) -> None:
-    """引用记录可按 Run 列出，也可按 ``(thread_id, checkpoint_id)`` 找回。"""
+    """引用记录可经关联表按 Run 列出，也可按 ``(thread_id, checkpoint_id)`` 找回。
+
+    **引用与 Run 已解耦**（ADR-0036 D1）—— 引用行**不含** ``run_id``；
+    「某个 Run 的引用」经关联表查出。
+    """
     repo = CheckpointRefRepository()
+    run_refs = CheckpointRunRefRepository()
     tenant = await seed_tenant(db_session)
     user = await seed_user(db_session, tenant)
     snapshot = await seed_config_snapshot(db_session, tenant)
@@ -390,18 +396,20 @@ async def test_检查点引用读写与按检查点查找(db_session: AsyncSessi
         db_session,
         tenant_id=tenant.id,
         task_id=task.id,
-        run_id=run.id,
         thread_id=thread_id,
         checkpoint_id="cp-1",
         checkpoint_ns="default",
         checkpoint_metadata={"step": 3},
     )
+    await run_refs.create(db_session, checkpoint_ref_id=created.id, run_id=run.id)
     await db_session.commit()
 
     assert created.checkpoint_id == "cp-1"
     assert created.checkpoint_metadata == {"step": 3}
 
-    listed = await repo.list_by_run(db_session, run.id)
+    ref_ids = await run_refs.list_ref_ids_by_run(db_session, run.id)
+    assert ref_ids == [created.id]
+    listed = await repo.list_by_ids(db_session, ref_ids)
     assert [item.id for item in listed] == [created.id]
 
     found = await repo.find_by_checkpoint(db_session, thread_id, "cp-1")
@@ -409,6 +417,33 @@ async def test_检查点引用读写与按检查点查找(db_session: AsyncSessi
     assert found.id == created.id
 
     assert await repo.find_by_checkpoint(db_session, thread_id, "不存在") is None
+
+
+@pytest.mark.asyncio
+async def test_检查点引用可按任务列出(db_session: AsyncSession) -> None:
+    """按 Task 列出引用 —— 恢复协调的主查询路径（ADR-0036 影响①）。"""
+    repo = CheckpointRefRepository()
+    tenant = await seed_tenant(db_session)
+    user = await seed_user(db_session, tenant)
+    snapshot = await seed_config_snapshot(db_session, tenant)
+    agent_session = await seed_session(db_session, tenant, user=user)
+    task = await seed_task(
+        db_session, tenant, user=user, agent_session=agent_session, snapshot=snapshot
+    )
+    await db_session.commit()
+
+    thread_id = uuid.uuid4()
+    created = await repo.create(
+        db_session,
+        tenant_id=tenant.id,
+        task_id=task.id,
+        thread_id=thread_id,
+        checkpoint_id="cp-task-1",
+    )
+    await db_session.commit()
+
+    listed = await repo.list_by_task(db_session, task.id)
+    assert [item.id for item in listed] == [created.id]
 
 
 @pytest.mark.asyncio
@@ -426,17 +461,15 @@ async def test_检查点引用不自行提交(
         task = await seed_task(
             session, tenant, user=user, agent_session=agent_session, snapshot=snapshot
         )
-        run = await seed_run(session, tenant, task=task)
         created = await repo.create(
             session,
             tenant_id=tenant.id,
             task_id=task.id,
-            run_id=run.id,
             thread_id=uuid.uuid4(),
             checkpoint_id="cp-1",
         )
 
     async with read_session(standalone_session_factory) as session:
-        assert await repo.list_by_run(session, run.id) == []
+        assert await repo.list_by_task(session, created.task_id) == []
         found = await repo.find_by_checkpoint(session, created.thread_id, "cp-1")
         assert found is None

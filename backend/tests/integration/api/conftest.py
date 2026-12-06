@@ -18,3 +18,6 @@ from ..database.conftest import (  # noqa: F401 —— 夹具在此重新导出
     initialized_database,
     psql_binary,
 )
+from ..database.orm_fixtures import (  # noqa: F401 —— 夹具在此重新导出
+    standalone_session_factory,
+)

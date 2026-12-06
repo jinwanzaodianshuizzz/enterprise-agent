@@ -37,9 +37,12 @@ from enterprise_agent.application.config.models import (
     ConfigRevision,
     ConfigSnapshot,
 )
-from enterprise_agent.application.iam.models import Tenant, User
+from enterprise_agent.application.iam.models import Role, Tenant, User, UserRole
 from enterprise_agent.infrastructure.database.orm import metadata
-from enterprise_agent.runtime.checkpoint.models import ExecutionCheckpointRef
+from enterprise_agent.runtime.checkpoint.models import (
+    ExecutionCheckpointRef,
+    ExecutionCheckpointRunRef,
+)
 from enterprise_agent.runtime.event.models import AgentEvent
 from enterprise_agent.runtime.outbox.models import OutboxEvent
 from enterprise_agent.runtime.run.models import AgentRun
@@ -58,15 +61,23 @@ from .._support.ddl import (
 pytestmark = pytest.mark.unit
 
 
-#: 已映射表清单（首批 13 张 + 切片 A 增补的 ``runtime.session_lock`` = **14 张**）。
+#: 已映射表清单（首批 13 张 + 切片 A 增补的 ``runtime.session_lock``
+#: + Phase 2.0 前置增补的 ``runtime.execution_checkpoint_run_ref``
+#: + Phase 1.1 增补的 ``iam.role`` / ``iam.user_role`` = **17 张**）。
 #:
 #: 首批 13 张的来源：Spec D5 + 裁决 —— 因 ``agent_task`` / ``agent_run`` 的 FK
 #: 指向 ``app.config_snapshot`` / ``app.config_revision``，追加 3 张 app 表，
 #: 否则元数据解析必然失败 —— 实测 ``NoReferencedTableError``。
 #: 第 14 张 ``runtime.session_lock`` 由 Phase 2.0A · EA-2A0-T04 增补。
+#: 第 15 张 ``runtime.execution_checkpoint_run_ref`` 由 Phase 2.0 前置 ·
+#: ADR-0036 D8 增补（Checkpoint 引用与 Run 解耦的关联表）。
+#: 第 16 / 17 张 ``iam.role`` / ``iam.user_role`` 由 Phase 1.1 ·
+#: ADR-0037 D12 增补（读取用户的角色编码）。
 首批映射表 = (
     "iam.tenant",
     "iam.user",
+    "iam.role",
+    "iam.user_role",
     "runtime.agent_session",
     "runtime.session_lock",
     "runtime.agent_task",
@@ -75,6 +86,7 @@ pytestmark = pytest.mark.unit
     "runtime.worker",
     "runtime.worker_lease",
     "runtime.execution_checkpoint_ref",
+    "runtime.execution_checkpoint_run_ref",
     "runtime.outbox_event",
     "app.agent_config",
     "app.config_revision",
@@ -105,6 +117,8 @@ def ddl表() -> dict[str, DdlTable]:
 _模型与表名: dict[str, Any] = {
     "iam.tenant": Tenant,
     "iam.user": User,
+    "iam.role": Role,
+    "iam.user_role": UserRole,
     "runtime.agent_session": AgentSession,
     "runtime.session_lock": SessionLock,
     "runtime.agent_task": AgentTask,
@@ -113,6 +127,7 @@ _模型与表名: dict[str, Any] = {
     "runtime.worker": Worker,
     "runtime.worker_lease": WorkerLease,
     "runtime.execution_checkpoint_ref": ExecutionCheckpointRef,
+    "runtime.execution_checkpoint_run_ref": ExecutionCheckpointRunRef,
     "runtime.outbox_event": OutboxEvent,
     "app.agent_config": AgentConfig,
     "app.config_revision": ConfigRevision,
@@ -199,8 +214,8 @@ def test_ddl中其余表一张都没被映射(ddl表: dict[str, DdlTable]) -> No
     """DDL 里**其余所有表**都未被映射（``app.*`` / ``approval.*`` /
     ``knowledge.*`` / 其余 ``runtime.*`` 表）。
 
-    期望值由「DDL 表集合 − 已映射清单」得出 —— DDL 有 41 张表，
-    已映射 14 张，其余 27 张一张都不能多。
+    期望值由「DDL 表集合 − 已映射清单」得出 —— DDL 有 42 张表，
+    已映射 17 张，其余 25 张一张都不能多。
     """
     实际 = set(metadata.tables.keys())
     其余 = set(ddl表.keys()) - set(首批映射表)
@@ -316,11 +331,22 @@ def test_每张表的主键列都没有服务端默认值(表名: str) -> None:
 
 @pytest.mark.parametrize("表名", 首批映射表)
 def test_每张表的主键默认值产出uuidv7(表名: str) -> None:
-    """主键默认值产出 **UUIDv7**（版本位 = 7）。"""
+    """主键默认值产出 **UUIDv7**（版本位 = 7）。
+
+    **例外：复合主键里的外键列** —— ``iam.user_role`` 是纯关联表，
+    主键是 ``(user_id, role_id)`` 两个**外键**（ADR-0016 五），
+    值由应用侧显式赋值，**没有默认值**（给它们造默认值等于让数据库
+    凭空生成一个指向不存在用户的 id）。
+    """
     主键 = _主键约束(metadata.tables[表名])
     assert 主键 is not None
 
     for 列 in 主键.columns:
+        if 列.foreign_keys:
+            assert 列.default is None, (
+                f"{表名}.{列.name} 是外键主键列，不应有默认值"
+            )
+            continue
         默认值 = 列.default
         assert 默认值 is not None, f"{表名}.{列.name} 缺少默认值"
         assert 默认值.is_callable is True
@@ -328,6 +354,27 @@ def test_每张表的主键默认值产出uuidv7(表名: str) -> None:
         生成值 = 默认值.arg(None)
         assert isinstance(生成值, uuid.UUID)
         assert 生成值.version == 7, f"{表名}.{列.name} 默认值不是 UUIDv7"
+
+
+@pytest.mark.parametrize("表名", 首批映射表)
+def test_复合主键的每一列都是外键(表名: str) -> None:
+    """复合主键 ⇒ 每一列都必须是外键（纯关联表，ADR-0016 五）。
+
+    **为什么要这条** —— 复合主键若含非外键列，那一列就得有默认值
+    （否则插入时要显式给值）；而有默认值的代理键与「复合主键」并存
+    是**两种主键设计混用**，守卫必须挡住。
+    """
+    主键 = _主键约束(metadata.tables[表名])
+    assert 主键 is not None
+
+    if len(主键.columns) <= 1:
+        return
+
+    for 列 in 主键.columns:
+        assert 列.foreign_keys, (
+            f"{表名}.{列.name} 是复合主键的一列，但不是外键 —— "
+            f"复合主键只用于纯关联表"
+        )
 
 
 # --------------------------------------------------------------------------------------

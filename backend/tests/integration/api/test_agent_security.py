@@ -44,8 +44,11 @@ class 记录身份提供方:
         """构造记录身份提供方。"""
         self.调用次数 = 0
 
-    async def current_identity(self) -> AuthenticatedIdentity:
+    async def current_identity(
+        self, bearer_token: str | None = None
+    ) -> AuthenticatedIdentity:
         """返回服务端身份。"""
+        del bearer_token
         self.调用次数 += 1
         return AuthenticatedIdentity(tenant_id="t-1", user_id="u-1", roles=("admin",))
 

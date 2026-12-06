@@ -7,6 +7,7 @@ import dataclasses
 import pytest
 
 from enterprise_agent.application.api.exceptions import (
+    AuthenticationError,
     DependencyUnavailableError,
     status_for_exception,
 )
@@ -16,6 +17,7 @@ from enterprise_agent.application.iam.identity import (
     IdentityUnavailableError,
     StaticDevelopmentIdentity,
 )
+from enterprise_agent.application.iam.token_identity import CompositeIdentityProvider
 from enterprise_agent.infrastructure.config.settings import Settings
 
 pytestmark = pytest.mark.unit
@@ -135,3 +137,100 @@ def test_身份对象不可变() -> None:
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         身份.tenant_id = "x"  # type: ignore[misc]
+
+
+# --------------------------------------------------------------------------------------
+# 组 4 · 令牌身份与组合身份（Phase 1.1 · ADR-0037 D6 / D7）
+# --------------------------------------------------------------------------------------
+
+
+class _假令牌提供方:
+    """记录收到的 Bearer 令牌的身份提供方。"""
+
+    def __init__(self, 身份: AuthenticatedIdentity | None = None) -> None:
+        self.身份 = 身份 or AuthenticatedIdentity(
+            tenant_id="t-2", user_id="u-2", roles=("reader",), permissions=()
+        )
+        self.收到的令牌: list[str | None] = []
+
+    async def current_identity(
+        self, bearer_token: str | None = None
+    ) -> AuthenticatedIdentity:
+        self.收到的令牌.append(bearer_token)
+        return self.身份
+
+
+@pytest.mark.asyncio
+async def test_组合身份有令牌时走令牌() -> None:
+    """带 Bearer 令牌 ⇒ **走令牌身份**（优先于开发态身份）。"""
+    令牌方 = _假令牌提供方()
+    开发方 = _假令牌提供方(
+        AuthenticatedIdentity(tenant_id="t-1", user_id="u-1", roles=(), permissions=())
+    )
+    组合 = CompositeIdentityProvider(
+        token_provider=令牌方,  # type: ignore[arg-type]
+        development_provider=开发方,  # type: ignore[arg-type]
+    )
+
+    身份 = await 组合.current_identity("令牌值")
+
+    assert 身份.tenant_id == "t-2"
+    assert 令牌方.收到的令牌 == ["令牌值"]
+    assert 开发方.收到的令牌 == [], "有令牌时不应走开发态身份"
+
+
+@pytest.mark.asyncio
+async def test_组合身份无令牌时回退开发态身份() -> None:
+    """没带令牌 ⇒ 回退到开发态身份。"""
+    令牌方 = _假令牌提供方()
+    开发方 = _假令牌提供方(
+        AuthenticatedIdentity(tenant_id="t-1", user_id="u-1", roles=(), permissions=())
+    )
+    组合 = CompositeIdentityProvider(
+        token_provider=令牌方,  # type: ignore[arg-type]
+        development_provider=开发方,  # type: ignore[arg-type]
+    )
+
+    身份 = await 组合.current_identity(None)
+
+    assert 身份.tenant_id == "t-1"
+    assert 令牌方.收到的令牌 == []
+
+
+@pytest.mark.asyncio
+async def test_组合身份两者都没有时401() -> None:
+    """既无令牌身份、又无开发态身份 ⇒ **401**（不是 503）。
+
+    「没有凭据」是**凭据问题**，不是依赖问题。
+    """
+    组合 = CompositeIdentityProvider()
+
+    with pytest.raises(AuthenticationError) as 异常信息:
+        await 组合.current_identity(None)
+
+    assert 异常信息.value.http_status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_组合身份只有开发态身份时无令牌也可用() -> None:
+    """只装配了开发态身份 ⇒ 无令牌也能拿到身份（开发态的既有行为）。"""
+    开发方 = _假令牌提供方(
+        AuthenticatedIdentity(tenant_id="t-1", user_id="u-1", roles=(), permissions=())
+    )
+    组合 = CompositeIdentityProvider(development_provider=开发方)  # type: ignore[arg-type]
+
+    身份 = await 组合.current_identity(None)
+
+    assert 身份.tenant_id == "t-1"
+
+
+@pytest.mark.asyncio
+async def test_静态身份忽略令牌参数() -> None:
+    """开发态身份**忽略** ``bearer_token`` —— 它是写死的。"""
+    提供方 = StaticDevelopmentIdentity(
+        _配置(dev_identity_tenant_id="t-1", dev_identity_user_id="u-1")
+    )
+
+    身份 = await 提供方.current_identity("令牌值")
+
+    assert 身份.tenant_id == "t-1"

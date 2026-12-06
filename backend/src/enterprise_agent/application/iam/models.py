@@ -19,6 +19,7 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -34,6 +35,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from enterprise_agent.infrastructure.database.orm import (
     Base,
     CommonColumnsMixin,
+    CreatedAtMixin,
     CreatedByMixin,
     TimestampedMixin,
     check_constraint_name,
@@ -45,10 +47,13 @@ from enterprise_agent.infrastructure.database.orm import (
 )
 
 __all__ = [
+    "Role",
+    "RoleStatus",
     "Tenant",
     "TenantStatus",
     "User",
     "UserAuthSource",
+    "UserRole",
     "UserStatus",
 ]
 
@@ -169,4 +174,103 @@ class User(Base, CommonColumnsMixin, TimestampedMixin, CreatedByMixin):
     )
     last_login_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+
+
+class RoleStatus(StrEnum):
+    """角色状态（DDL：``role_status_check``）。"""
+
+    ACTIVE = "ACTIVE"
+    DISABLED = "DISABLED"
+
+
+class Role(Base, CommonColumnsMixin, TimestampedMixin, CreatedByMixin):
+    """角色 —— 租户内的授权主体。
+
+    **租户内自定义**（ADR-0015 二）—— ``code`` 在租户内唯一，跨租户可重复。
+
+    **不设 ``is_superuser`` 字段**（ADR-0016 四）—— 避免与「角色 + 权限码」
+    形成两套并行授权机制。平台运维身份用系统预置角色
+    （``is_system = true``）表达。
+    """
+
+    __tablename__ = "role"
+    __table_args__: Any = (
+        PrimaryKeyConstraint("id", name=primary_key_name("role")),
+        UniqueConstraint(
+            "tenant_id",
+            "code",
+            name=unique_constraint_name("role", "tenant_id", "code"),
+        ),
+        CheckConstraint(
+            enum_check_sqltext("status", RoleStatus),
+            name=check_constraint_name("role", "status"),
+        ),
+        {"schema": "iam"},
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "iam.tenant.id",
+            name=foreign_key_name("role", "tenant_id"),
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text(enum_default_sqltext(RoleStatus.ACTIVE))
+    )
+    #: 系统预置角色（如租户管理员）—— **不可删除**（ADR-0016 三）。
+    is_system: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+
+
+class UserRole(Base, CreatedAtMixin, CreatedByMixin):
+    """用户与角色的关联（纯关联表，**无独立 id** —— 复合主键）。
+
+    **复合主键**（ADR-0016 五）—— ``(user_id, role_id)``，天然防重复授权。
+
+    **冗余 ``tenant_id``** —— 授权查询高频按租户过滤；写入时须保证与
+    ``user`` / ``role`` 的租户一致（由**应用层**校验，不引入触发器）。
+    """
+
+    __tablename__ = "user_role"
+    __table_args__: Any = (
+        PrimaryKeyConstraint(
+            "user_id", "role_id", name=primary_key_name("user_role")
+        ),
+        {"schema": "iam"},
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "iam.user.id",
+            name=foreign_key_name("user_role", "user_id"),
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    role_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "iam.role.id",
+            name=foreign_key_name("user_role", "role_id"),
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "iam.tenant.id",
+            name=foreign_key_name("user_role", "tenant_id"),
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
     )

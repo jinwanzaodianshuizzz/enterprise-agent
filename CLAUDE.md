@@ -366,7 +366,7 @@ enterprise-agent/
 │   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability / redaction
 │   │   └── shared/       enums / exceptions / schemas / utils
 │   └── tests/         unit / integration / e2e / load
-├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端；**尚未创建**）
+├── frontend/        Vue 3 + TypeScript + Element Plus（Phase 1 最小聊天前端；**骨架已建**，聊天功能属 Phase 1.3）
 ├── scripts/         init_db.sql / seed_data.py / startup/
 ├── deploy/          docker / compose / nginx
 └── docs/            architecture / adr / development / database / api / agents
@@ -384,9 +384,10 @@ docstring**，`maintenance_worker` 目录**尚不存在** —— Worker 进程�
 
 以下四组是**当前值**，会随阶段推进更新 —— 是快照，不是长期规范。
 
-**配置项清单**（**当前 39 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
+**配置项清单**（**当前 44 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
 `EA_HEALTH_PROBE_TIMEOUT_SECONDS` 与 `EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，
-Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
+Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`，
+Phase 1.1 新增 5 项 `EA_AUTH_*`）：
 `EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
 `EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
 `EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
@@ -400,7 +401,9 @@ Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
 `EA_MODEL_BASE_URL`、`EA_MODEL_NAME`、`EA_MODEL_API_KEY`、`EA_MODEL_TIMEOUT_SECONDS`、
 `EA_AGENT_MAX_ITERATIONS`、`EA_AGENT_EXECUTION_TIMEOUT_SECONDS`、
 `EA_AGENT_MAX_QUERY_LENGTH`、`EA_DEV_IDENTITY_TENANT_ID`、`EA_DEV_IDENTITY_USER_ID`、
-`EA_DEV_IDENTITY_ROLES`。
+`EA_DEV_IDENTITY_ROLES`、`EA_AUTH_TOKEN_SECRET`、`EA_AUTH_TOKEN_TTL_SECONDS`、
+`EA_AUTH_TOKEN_ISSUER`、`EA_AUTH_PASSWORD_HASH_ITERATIONS`、
+`EA_AUTH_PASSWORD_MIN_LENGTH`。
 
 **环境矩阵摘要**（三环境 = dev / testing / production）：
 `testing` **默认只允许连本机地址**（`127.0.0.1` / `localhost` / `::1`），
@@ -408,11 +411,14 @@ Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`）：
 `production` **必须**配置 `EA_DATABASE_URL`，**禁止** `EA_CORS_ORIGINS=*` 与
 `EA_CORS_ALLOW_CREDENTIALS=true` 同时出现，**禁止**显式开启 OpenAPI 文档。
 
-**ORM 覆盖口径**：`scripts/init_db.sql` 落库 **41 张表**（DDL 设计 42 张，
-`app.skill_definition` 有意延后至 Phase 4），**ORM 只映射 14 张**
-（`runtime/` 9 张 + `application/iam/` 2 张 + `application/config/` 3 张）。
-其余 27 张按需映射 —— **`runtime.session_lock`**（Session 互斥的关键表）
-已随 Phase 2 切片 A 补齐。逐表口径见
+**ORM 覆盖口径**：`scripts/init_db.sql` 落库 **42 张表**（DDL 设计 43 张，
+`app.skill_definition` 有意延后至 Phase 4），**ORM 只映射 17 张**
+（`runtime/` 10 张 + `application/iam/` 4 张 + `application/config/` 3 张）。
+其余 25 张按需映射 —— **`runtime.session_lock`**（Session 互斥的关键表）
+已随 Phase 2 切片 A 补齐，`runtime.execution_checkpoint_run_ref`
+（Checkpoint 引用与 Run 解耦的关联表）随 Phase 2.0 前置补齐，
+`iam.role` / `iam.user_role` 随 Phase 1.1（读取用户角色）补齐。
+逐表口径见
 [`docs/database/database-design.md`](docs/database/database-design.md)。
 
 **依赖现状**：生产依赖为 `uuid6` / `fastapi` / `uvicorn[standard]` / `pydantic` /

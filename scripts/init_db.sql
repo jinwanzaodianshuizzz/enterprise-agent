@@ -73,6 +73,7 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 --     psql -U enterprise_agent -d enterprise_agent -f /scripts/init_db.sql
 -- （走容器入口时脚本位于 /scripts/，\ir 解析为 /scripts/sql/V0001__*.sql。）
 \ir sql/V0001__initial_schema.sql
+\ir sql/V0002__runtime_data_layer.sql
 
 -- =====================================================================
 -- 说明：
@@ -84,6 +85,7 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 -- 2. app.skill_definition **有意缺省** —— 该表按 ADR-0017 六 延后至
 --    Phase 4 随业务 Tool 系统与 Skill 体系一并落地，届时通过新的版本化
 --    脚本增量补建，不修改本脚本。
+--    当前落库 42 张（设计文档 43 张减去这一张）。
 --
 -- 3. 本脚本不含任何种子数据。iam.permission 的权限码目录在设计与 ADR 中
 --    未给出具体清单，故不在此臆造 —— 后续由业务侧种子脚本按实际能力开通

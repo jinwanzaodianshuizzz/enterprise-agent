@@ -3,7 +3,7 @@
 ``init_db.sql`` 是幂等入口，``dev_reset_db.sql`` 是开发期破坏性重置，两者分离
 （ADR-0015 默认项 8）。本文件锁定重置脚本的行为边界：
 
-* 重置后 5 个 Schema 与 41 张表重建完成，结构与初始化入口**一致**；
+* 重置后 5 个 Schema 与 42 张表重建完成，结构与初始化入口**一致**；
 * 重置前写入的业务数据**被清空**（这正是「破坏性」的含义）；
 * 重置**不影响**业务 Schema 之外的对象（如 Checkpointer 所在 Schema、`public`）；
 * 目标库是 ``postgres`` / ``template1`` 时**被脚本守卫拒绝**，
@@ -31,7 +31,7 @@ from .paths import BUSINESS_SCHEMAS, DEV_RESET_SQL, INIT_SQL
 pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 SPEC = load_design_spec()
-EXPECTED_TABLE_COUNT = 41
+EXPECTED_TABLE_COUNT = 42
 
 #: dev_reset_db.sql 明确拒绝执行、且**允许连接**的目标库
 PROTECTED_DATABASES = ("postgres", "template1")

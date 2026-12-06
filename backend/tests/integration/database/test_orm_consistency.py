@@ -6,7 +6,7 @@
 「库里有、ORM 未映射」**不失败** —— 分批映射的中间状态是合法的。
 
 **模型装配入口采用显式导入清单**（工单 #17 第 6 条）：
-本文件**逐个 import** 首批 13 张表所在的模型模块 ——
+本文件**逐个 import** 已映射的 17 张表所在的模型模块 ——
 清单可评审；漏导入会因跨 schema 外键字符串解析失败而**立刻失败**，
 不会静默少比一张表。
 """
@@ -18,7 +18,7 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 
-# —— 显式导入清单（首批 13 张表）——
+# —— 显式导入清单（已映射的 17 张表）——
 from enterprise_agent.application.config.models import (  # noqa: F401
     AgentConfig,
     ConfigRevision,
@@ -40,11 +40,14 @@ from .orm_guard import CatalogSnapshot, build_snapshot, compare_orm_with_catalog
 
 pytestmark = [pytest.mark.integration, pytest.mark.database]
 
-#: 首批映射的 13 张表（Spec D5）。
+#: 已映射的 **17 张**表（首批 13 张 + ``runtime.session_lock``
+#: + ``runtime.execution_checkpoint_run_ref`` + ``iam.role`` / ``iam.user_role``）。
 EXPECTED_TABLES = frozenset(
     {
         "iam.tenant",
         "iam.user",
+        "iam.role",
+        "iam.user_role",
         "runtime.agent_session",
         "runtime.session_lock",
         "runtime.agent_task",
@@ -53,6 +56,7 @@ EXPECTED_TABLES = frozenset(
         "runtime.worker",
         "runtime.worker_lease",
         "runtime.execution_checkpoint_ref",
+        "runtime.execution_checkpoint_run_ref",
         "runtime.outbox_event",
         "app.agent_config",
         "app.config_revision",
@@ -71,8 +75,8 @@ def snapshot(database_url: str) -> Iterator[CatalogSnapshot]:
         连接.close()
 
 
-def test_首批映射表集合恰好13张() -> None:
-    """ORM 映射的表集合**恰好**等于首批 13 张。"""
+def test_已映射表集合恰好17张() -> None:
+    """ORM 映射的表集合**恰好**等于已映射清单（17 张）。"""
     实际 = frozenset(f"{表.schema}.{表.name}" for 表 in metadata.tables.values())
     assert 实际 == EXPECTED_TABLES
 
@@ -160,12 +164,12 @@ def test_反向断言生效_漏映射一列会失败() -> None:
 def test_库里有而ORM未映射不失败(snapshot: CatalogSnapshot) -> None:
     """「DDL 有而 ORM 未映射」**不**导致守卫失败。
 
-    用真实的全量表集合验证：库里远不止 ORM 映射的 13 张，
+    用真实的全量表集合验证：库里远不止 ORM 映射的 17 张，
     但正向断言依然全绿。
     """
     库中表数 = len(snapshot.tables)
     assert 库中表数 > len(EXPECTED_TABLES), (
-        "库里表数应多于首批映射的 13 张 —— 若相等则本用例失去意义"
+        "库里表数应多于已映射的 17 张 —— 若相等则本用例失去意义"
     )
 
     差异 = compare_orm_with_catalog(metadata, snapshot)

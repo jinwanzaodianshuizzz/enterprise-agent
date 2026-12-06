@@ -36,7 +36,11 @@ from typing import Any, Literal
 from enterprise_agent.shared.enums import ErrorCategory
 from enterprise_agent.shared.exceptions import EnterpriseAgentError
 
-__all__ = ["InvalidStateTransitionError", "SessionLockedError"]
+__all__ = [
+    "InvalidStateTransitionError",
+    "SessionLockedError",
+    "TaskIdempotencyConflictError",
+]
 
 #: 受状态机管辖的实体类型。
 #:
@@ -92,6 +96,61 @@ class InvalidStateTransitionError(EnterpriseAgentError):
             message
             if message is not None
             else f"{entity_type} 状态迁移非法：{from_status} → {to_status}",
+            details=merged_details,
+        )
+
+
+class TaskIdempotencyConflictError(EnterpriseAgentError):
+    """Task 业务幂等键冲突 —— 幂等登记未能落到既有 Task 上。
+
+    **两种情形**（``reason`` 区分）：
+
+    * ``SESSION_MISMATCH``（ADR-0035 D4）—— 按 ``(tenant_id,
+      idempotency_key)`` 命中**既有** Task，但既有 Task 的 ``session_id``
+      与本次请求的 ``session_id`` **不同**；
+    * ``REFERENCE_UNREADABLE``（ADR-0035 D3）—— 撞了**正是**那条唯一约束，
+      却读不回既有行（并发方在冲突后回滚）。此时**不得**让裸
+      ``IntegrityError`` 穿出 Runtime 层。
+
+    **为什么第一种不是幂等命中** —— 幂等重放的语义是「**同一次**提交被重复
+    送达」；同一个键横跨两个会话，要么是键的生成策略有问题（键里没带
+    会话维度），要么是客户端状态串了。**静默放行**会让第二次提交的消息
+    **落到第一个会话的 Task 里** —— 用户在自己的会话里看不到那条消息，
+    比直接报错难查得多。
+
+    **诊断字段**：``reason`` / ``idempotency_key`` —— 全部进 ``details``。
+    """
+
+    code = "TASK_IDEMPOTENCY_CONFLICT"
+    category = ErrorCategory.VALIDATION_ERROR
+
+    def __init__(
+        self,
+        *,
+        reason: Literal["SESSION_MISMATCH", "REFERENCE_UNREADABLE"],
+        idempotency_key: str,
+        message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造幂等键冲突异常。
+
+        :param reason: 稳定的冲突原因（供分支判断）。
+        :param idempotency_key: 冲突的业务幂等键。
+        :param message: 覆盖默认的面向调用方安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        # 必填字段最后写入 —— 附加诊断信息不得覆盖它们。
+        merged_details.update(
+            {
+                "reason": reason,
+                "idempotency_key": idempotency_key,
+            }
+        )
+        super().__init__(
+            message
+            if message is not None
+            else "Task 业务幂等键冲突",
             details=merged_details,
         )
 

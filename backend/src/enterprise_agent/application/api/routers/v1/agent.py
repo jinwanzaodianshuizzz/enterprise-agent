@@ -40,6 +40,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from enterprise_agent.application.api.deps import (
     get_agent_engine,
+    get_bearer_token,
     get_identity_provider,
     get_request_id,
     get_settings,
@@ -137,6 +138,7 @@ async def execute_agent(
     engine: AgentEngine = Depends(get_agent_engine),  # noqa: B008
     identity_provider: IdentityProvider = Depends(get_identity_provider),  # noqa: B008
     settings: Settings = Depends(get_settings),  # noqa: B008
+    bearer_token: str | None = Depends(get_bearer_token),
 ) -> dict[str, Any]:
     """执行一次 Agent 交互并返回答复。
 
@@ -152,6 +154,7 @@ async def execute_agent(
         query=body.query,
         request_id=request_id,
         metadata=body.metadata,
+        bearer_token=bearer_token,
     )
 
 

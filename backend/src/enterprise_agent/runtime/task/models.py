@@ -22,6 +22,7 @@ from sqlalchemy import (
     ForeignKey,
     PrimaryKeyConstraint,
     Text,
+    UniqueConstraint,
     Uuid,
     text,
 )
@@ -37,6 +38,7 @@ from enterprise_agent.infrastructure.database.orm import (
     enum_default_sqltext,
     foreign_key_name,
     primary_key_name,
+    unique_constraint_name,
 )
 from enterprise_agent.shared.enums import ErrorCategory
 
@@ -69,6 +71,11 @@ class AgentTask(Base, CommonColumnsMixin, TimestampedMixin):
         CheckConstraint(
             enum_check_sqltext("error_code", ErrorCategory),
             name=check_constraint_name("agent_task", "error_code"),
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "idempotency_key",
+            name=unique_constraint_name("agent_task", "tenant_id", "idempotency_key"),
         ),
         {"schema": "runtime"},
     )
@@ -120,3 +127,9 @@ class AgentTask(Base, CommonColumnsMixin, TimestampedMixin):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: **Task 业务幂等键**（ADR-0035 D1）—— 可空。
+    #:
+    #: 唯一约束 ``(tenant_id, idempotency_key)`` 由**数据库**保证；
+    #: PostgreSQL 的唯一约束视多个 ``NULL`` 互不相同，
+    #: 因此「没有幂等键的 Task」**不参与去重**。
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)

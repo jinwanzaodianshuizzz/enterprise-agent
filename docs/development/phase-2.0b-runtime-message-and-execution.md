@@ -81,8 +81,8 @@
 | 缺口 | 类别 | 本切片处置 |
 |---|---|---|
 | `aio-pika` 未引入；`infrastructure/rabbitmq/` 不存在 | 需新建 | §11 |
-| `event_type` 自由 `Text`、无 CHECK；`payload` 无契约 | 需改 Schema | §7（D5 · `V0002`） |
-| `outbox_event` 无业务幂等约束 | 需改 Schema | §7（D5 · `V0002`） |
+| `event_type` 自由 `Text`、无 CHECK；`payload` 无契约 | 需改 Schema | §7（D5 · `V0003`） |
+| `outbox_event` 无业务幂等约束 | 需改 Schema | §7（D5 · `V0003`） |
 | `OutboxRepository` 无 claim 语义 | 需新建（不改表） | §8（D3） |
 | 消息契约模型不存在 | 需新建 | §7 |
 | `apps/agent_worker/` 只有 docstring | 需新建 | §9 / §13 |
@@ -218,7 +218,9 @@ class TaskDispatchMessage(BaseModel):
 **问题** —— `outbox_event` 只有主键保证，**无业务幂等约束**：同一业务事实
 （如「这个 Task 被创建了」）被写入两次，就会在队列里出现两条消息。
 
-**处置（D5 · 改 Schema）** —— 新增版本化 SQL 脚本 `scripts/sql/V0002__*.sql`：
+**处置（D5 · 改 Schema）** —— 新增版本化 SQL 脚本 `scripts/sql/V0003__*.sql`
+（**版本号顺延** —— `V0002` 已被 Phase 2.0 前置的 Task 幂等键与
+Checkpoint 解耦占用，见 ADR-0035 D7 / ADR-0036 D7）：
 
 | 变更 | 内容 |
 |---|---|
@@ -529,7 +531,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D2** | 拓扑：**topic 交换机 `ea.events`** + 路由键 `task.created` + 队列 `ea.agent.tasks` + 死信 `ea.agent.tasks.dlq`；消息持久化 + **开启 publisher confirm** | ADR-0029 §D4 留给本切片 |
 | **D3** | Outbox 抢占用 `FOR UPDATE SKIP LOCKED`（**不加认领列**），**publish 与标记同事务** → 至少一次投递，消费端幂等兜底 | §8 |
 | **D4** | 「不重复执行」的闸门 = **Run 状态机**（`PENDING` 才执行；条件 UPDATE 抢 `RUNNING`），**不新增表列** | §9.4 |
-| **D5** | **改 Schema（`V0002`）**：`outbox_event` 增 `idempotency_key`（可空）+ 条件唯一索引、`event_type` 收敛为 CHECK 枚举、增 `message_version` | ADR-0029 §D1 点的缺口 |
+| **D5** | **改 Schema（`V0003`）**：`outbox_event` 增 `idempotency_key`（可空）+ 条件唯一索引、`event_type` 收敛为 CHECK 枚举、增 `message_version` | ADR-0029 §D1 点的缺口 |
 | **D6** | **执行权校验不改 Task / Run 表** —— 状态回写前校验租约有效性；`fencing_token` 的生产者是 **Lease Manager** | CLAUDE.md §5.9；§10.3 |
 | **D7** | 新增 **13 项** `EA_*` 配置项（39 → 52）；`EA_RABBITMQ_URL` 未配置时 **Worker 拒绝启动**；心跳间隔 **必须 < 租约时长 / 2** | ADR-0029 §D4；§12 |
 | **D8** | **`aio-pika` 引入**并同步三处守卫（SDK 归属表 / 规则五覆盖 `apps/` / 依赖与配置项数量断言） | ADR-0029 §影响② |
@@ -567,7 +569,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | A9 | Worker **不接 Checkpointer**、不写 `execution_checkpoint_ref` | 单元（源码级断言） |
 | A10 | `apps/` 下**零** `import aio_pika` | 架构守卫（规则五覆盖组合层） |
 | A11 | `EA_RABBITMQ_URL` 未配置 → **Worker 拒绝启动**；心跳间隔 ≥ 租约时长 / 2 → **启动即失败** | 单元 |
-| A12 | 本切片**不改** `agent_task` / `agent_run` 的 DDL（只有 `V0002` 改 `outbox_event`） | 单元（Schema 变更面断言） |
+| A12 | 本切片**不改** `agent_task` / `agent_run` 的 DDL（只有 `V0003` 改 `outbox_event`） | 单元（Schema 变更面断言） |
 
 ### 15.3 改动 → 必跑测试集
 
@@ -577,7 +579,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | `runtime/messaging/` | `tests/unit/test_messaging_contracts.py`、`tests/integration/database/test_outbox_publisher.py` |
 | `runtime/worker/lease_manager.py` | `tests/integration/database/test_worker_lease.py` |
 | `apps/agent_worker/` | `tests/integration/rabbitmq/test_agent_worker.py` |
-| `V0002` SQL | `tests/unit/test_orm_models.py`（ORM ↔ DDL 一致性守卫） |
+| `V0003` SQL | `tests/unit/test_orm_models.py`（ORM ↔ DDL 一致性守卫） |
 | 配置项 | `tests/unit/test_settings_*.py`、`tests/unit/test_future_resource_contracts.py` |
 
 ---
@@ -618,7 +620,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 6. `backend/src/enterprise_agent/runtime/ports/messaging_port.py` —— MQ 窄接口；
 7. `backend/src/enterprise_agent/runtime/worker/lease_manager.py` —— 执行权编排；
 8. `backend/apps/agent_worker/` —— 进程入口与消费循环；
-9. `backend/scripts/sql/V0002__*.sql` —— `outbox_event` 的幂等键 / 枚举 / 版本列；
+9. `backend/scripts/sql/V0003__*.sql` —— `outbox_event` 的幂等键 / 枚举 / 版本列；
 10. `deploy/compose/compose.test.yaml` —— `rabbitmq-test` 实例；
 11. `backend/apps/assembly.py` —— Worker 组件装配；
 12. `backend/.env.example` + `infrastructure/config/settings.py` —— 配置项。

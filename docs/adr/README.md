@@ -45,6 +45,9 @@
 - `0032` —— 决策型 ADR，Runtime 编排内核的状态与并发契约（状态变更集中收口到各域状态机、Task/Run 合法迁移表、Session 互斥以数据库约束兜底且获取不做先查后写、过期锁可抢占并更换 `fencing_token`、锁由 Session Manager 持有且释放幂等并校验持有者）。
 - `0033` —— 决策型 ADR，Runtime Ports 通道的会话来源与失败契约（Ports 实现自己取会话：读写两个会话作用域由组合层用 `transaction()` / `read_session()` 构造注入、事务边界由注入方决定、读路径结构上没有提交能力；跨层传播的失败契约随通道走，异常定义在 `runtime/ports/` 且分支字段枚举化；**2026-12-06 D3 修订**：登记改为幂等——重复登记撞唯一约束时读回既有行返回，幂等键就是既有唯一约束、不新增列，SAVEPOINT 内插入是正确性前提；其它完整性故障仍原样抛出）。
 - `0034` —— 决策型 ADR（**Accepted**，随 Phase 2.0b 切片 B 落地），Runtime 消息契约、队列拓扑与 RabbitMQ 接入（消息契约用 pydantic 模型：事件类型枚举 + 版本字段 + `extra="forbid"`；拓扑为 topic 交换机 `ea.events` + 队列 `ea.agent.tasks` + 死信队列，消息持久化并开启 publisher confirm；`aio-pika` 引入的三个前置条件与 SDK 归属；`EA_RABBITMQ_*` 配置项清单与启动期护栏；`outbox_event` 的业务幂等约束与事件类型枚举走版本化 SQL 脚本）。
+- `0035` —— 决策型 ADR（**Accepted**），Task 级业务幂等键（幂等键作用域为 `(tenant_id, idempotency_key)` 且列可空；命中返回既有 Task，跨会话复用报冲突；实现为「先查 → 撞唯一约束 → SAVEPOINT 回滚 → 再查」两级保护；唯一约束由数据库保证；变更走 `V0002` 版本化 SQL，切片 B 的 Schema 变更顺延为 `V0003`）。
+- `0036` —— 决策型 ADR（**Accepted**），Checkpoint 引用与 Run 解耦（引用行去掉 `run_id`，Run 关系移到新表 `runtime.execution_checkpoint_run_ref`；跨 Run 复用同一个 checkpoint id 由「冲突」改为「允许」（补关联行），跨 Task 复用仍是冲突；Ports 视图字段集不变；变更走 `V0002` 版本化 SQL 并回填既有引用行）。
+- `0037` —— 决策型 ADR（**Accepted**），本地登录认证与令牌契约（Phase 1.1）：登录入参为 `tenant_code` + `username` + `password`；口令哈希用标准库 PBKDF2-HMAC-SHA256 且哈希串自带算法标识；令牌为标准库实现的 HS256 JWT、载荷只放身份标识不放角色权限、校验清单九条；`EA_AUTH_*` 五项配置项与 `production` 启动期护栏；身份注入为「Bearer 令牌优先、无令牌回退开发态身份」；每次解析令牌都回查数据库；不新增任何第三方依赖）。
 
 ## ADR 粒度阶梯（ADR-0031 D1 ~ D3）
 

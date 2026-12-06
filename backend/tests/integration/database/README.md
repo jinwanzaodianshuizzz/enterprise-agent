@@ -34,7 +34,7 @@ cd backend && uv run pytest tests/integration/database -q
 
 | 分组 | 文件 | 内容 |
 |---|---|---|
-| 3.1 结构 | `test_schema_structure.py` | 5 个 Schema；41 张表不多不少；`app.skill_definition` 有意不预建；**逐表逐列**核对列名/类型/可空/默认值；逐表核对主键 |
+| 3.1 结构 | `test_schema_structure.py` | 5 个 Schema；42 张表不多不少；`app.skill_definition` 有意不预建；**逐表逐列**核对列名/类型/可空/默认值；逐表核对主键 |
 | 3.2 外键 | `test_foreign_keys.py` | 外键集合与设计文档完全一致；删除行为均为 `ON DELETE RESTRICT`；FK 列均建索引；**父行不存在时必须拒绝写入**、父行存在时必须写入成功 |
 | 3.3 唯一约束 | `test_unique_constraints.py` | 25 条普通 UNIQUE + 15 条部分唯一索引；每条都做「重复被拒 / 不同值放行」双向验证；`runtime.session_lock` 与 `app.agent_config` 成对部分唯一索引单独点名测试 |
 | 3.4 CHECK | `test_check_constraints.py` | 49 条枚举取值 CHECK + 3 条主体三列式 CHECK；逐条做正反用例；可空列允许 NULL |

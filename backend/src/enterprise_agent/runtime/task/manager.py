@@ -27,6 +27,12 @@
 **不写 Outbox** —— 消息契约属切片 B（ADR-0029 §D4）。本 Manager 只在
 ``create_task`` 的签名上**预留**消息契约参数位（默认 ``None``，
 当前实现忽略并注明「切片 B 填充」）。
+
+**幂等** —— ``create_task`` 的 ``idempotency_key`` **已实现**
+（ADR-0035）：作用域 ``(tenant_id, idempotency_key)``，命中返回既有 Task，
+跨会话复用则报冲突。实现是「先查 → 撞唯一约束 → SAVEPOINT 回滚 → 再查」
+两级保护，与 ``RunManager.ensure_run`` / ``CheckpointCoordinator``
+**同一手法**。
 """
 
 from __future__ import annotations
@@ -34,14 +40,28 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from enterprise_agent.runtime.errors import InvalidStateTransitionError
+from enterprise_agent.infrastructure.database.orm import unique_constraint_name
+from enterprise_agent.infrastructure.database.repository import is_unique_violation
+from enterprise_agent.runtime.errors import (
+    InvalidStateTransitionError,
+    TaskIdempotencyConflictError,
+)
 from enterprise_agent.runtime.task.models import TaskStatus
 from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 from enterprise_agent.runtime.task.status_machine import assert_task_transition
 
 __all__ = ["TaskManager"]
+
+#: ``(tenant_id, idempotency_key)`` 的唯一约束名 —— 撞它才算「重复登记」。
+#:
+#: **由 ORM 的命名函数拼出**，不写死字符串 —— 约束名是 DDL 与 ORM 的共同
+#: 事实，改名要两边一起改（ADR-0023 D6 的「约束名逐字对齐」）。
+_UNIQUE_CONSTRAINT_NAME = unique_constraint_name(
+    "agent_task", "tenant_id", "idempotency_key"
+)
 
 
 class TaskManager:
@@ -71,14 +91,22 @@ class TaskManager:
     ) -> TaskRecord:
         """新建任务（``status = QUEUED``，**不提交** —— 事务边界由调用方划定）。
 
-        **两个预留位（当前实现忽略）**：
+        **幂等语义**（ADR-0035 D1 ~ D4）：
 
-        * ``idempotency_key`` —— **Task 业务幂等键**。基线 §13.7 的正式约束
-          清单里**没有**这一条，「用户重复提交」的幂等属**独立立项**
-          （规格 §10.3）。本切片**不预留表列**、**不实现**幂等 ——
-          参数位留着是为了将来不必改签名。
-        * ``message_contract`` —— **Outbox 消息契约**参数位，属切片 B
-          （ADR-0029 §D4）。
+        * ``idempotency_key`` 为 ``None`` ⇒ **不启用**去重，直接新建；
+        * 命中既有 Task（同一 ``(tenant_id, idempotency_key)``）⇒
+          **返回既有 Task**（重放），不新建、不报错；
+        * 命中但既有 Task 属于**另一个会话** ⇒ 抛
+          :class:`TaskIdempotencyConflictError`（调用方 bug）。
+
+        **实现是「先查 → 撞约束读回」两级保护**（ADR-0035 D3）：
+
+        1. **先查** —— 命中即返回，覆盖绝大多数重试，无异常开销；
+        2. **撞约束读回** —— 未命中则插入；撞唯一约束说明并发窗口里另一个
+           请求刚建过 → **回滚到 SAVEPOINT** → 在同一事务里**再查一次**。
+
+        **SAVEPOINT 是必需的** —— PostgreSQL 撞唯一约束会把整个事务置为
+        failed，不回滚到保存点就无法在同一事务里读回。
 
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :param tenant_id: 租户标识。
@@ -86,20 +114,105 @@ class TaskManager:
         :param user_id: 提交用户标识。
         :param input_payload: 用户提交的输入载荷。
         :param config_snapshot_id: 本次执行使用的配置快照标识。
-        :param idempotency_key: **预留位** —— Task 业务幂等键（当前忽略）。
+        :param idempotency_key: Task 业务幂等键；``None`` 表示不参与去重。
         :param message_contract: **预留位** —— Outbox 消息契约（当前忽略，切片 B 填充）。
         :return: 任务的领域值对象。
+        :raises TaskIdempotencyConflictError: 幂等键被复用到另一个会话；
+            或撞了唯一约束却读不回既有行。
         """
-        # 两个预留位当前被有意忽略 —— 显式读取它们，避免「参数存在但无人用」
-        # 被误读成「忘了用」。实现落地时改这两行即可。
-        del idempotency_key, message_contract
-        return await self._tasks.create(
-            session,
-            tenant_id=tenant_id,
-            session_id=session_id,
-            user_id=user_id,
-            input_payload=input_payload,
-            config_snapshot_id=config_snapshot_id,
+        # ``message_contract`` 当前被有意忽略 —— 显式读取它，避免
+        # 「参数存在但无人用」被误读成「忘了用」。切片 B 填充。
+        del message_contract
+
+        if idempotency_key is None:
+            return await self._tasks.create(
+                session,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                user_id=user_id,
+                input_payload=input_payload,
+                config_snapshot_id=config_snapshot_id,
+            )
+
+        existing = await self._tasks.find_by_idempotency_key(
+            session, tenant_id, idempotency_key
+        )
+        if existing is not None:
+            return self._assert_same_session(
+                existing, session_id=session_id, idempotency_key=idempotency_key
+            )
+
+        conflict: IntegrityError | None = None
+        try:
+            # SAVEPOINT：撞唯一约束后 PostgreSQL 会把整个事务置为 failed，
+            # 回滚到 SAVEPOINT 才能在同一事务里继续「再查一次」。
+            async with session.begin_nested():
+                return await self._tasks.create(
+                    session,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    user_id=user_id,
+                    input_payload=input_payload,
+                    config_snapshot_id=config_snapshot_id,
+                    idempotency_key=idempotency_key,
+                )
+        except IntegrityError as exc:
+            if not is_unique_violation(exc, _UNIQUE_CONSTRAINT_NAME):
+                # 撞的是**别的**完整性故障（外键违规等）—— 原样抛出，
+                # 翻译它们会掩盖真实故障（ADR-0035 D3）。
+                raise
+            # **原始异常在 except 块结束时被 Python 删除** —— 需要留到块外
+            # 抛出，故先存进变量。
+            conflict = exc
+
+        # 撞约束读回：唯一约束保证读到的就是**同一条** Task。
+        existing = await self._tasks.find_by_idempotency_key(
+            session, tenant_id, idempotency_key
+        )
+        if existing is None:
+            # 撞的**正是**那条唯一约束，却读不回既有行（并发方在冲突后回滚，
+            # 或本会话的快照看不到那一条）。**仍翻译成领域异常** —— 裸
+            # ``IntegrityError`` 不得穿出 Runtime 层；原始异常以 ``from``
+            # 链保留，日志里仍能看到它。
+            assert conflict is not None
+            raise TaskIdempotencyConflictError(
+                reason="REFERENCE_UNREADABLE",
+                idempotency_key=idempotency_key,
+                message="Task 业务幂等键已存在但无法读回既有任务",
+            ) from conflict
+        return self._assert_same_session(
+            existing, session_id=session_id, idempotency_key=idempotency_key
+        )
+
+    @staticmethod
+    def _assert_same_session(
+        existing: TaskRecord,
+        *,
+        session_id: uuid.UUID,
+        idempotency_key: str,
+    ) -> TaskRecord:
+        """幂等命中的既有 Task 必须**属于同一个会话**。
+
+        **为什么校验** —— 同一个幂等键横跨两个会话，要么是键的生成策略
+        有问题，要么是客户端状态串了。静默放行会让第二次提交的消息落到
+        第一个会话的 Task 里（ADR-0035 D4）。
+
+        :param existing: 读回的既有 Task 记录。
+        :param session_id: 本次请求的会话标识。
+        :param idempotency_key: 本次请求的业务幂等键。
+        :return: 既有 Task 记录（幂等命中）。
+        :raises TaskIdempotencyConflictError: 既有 Task 属于另一个会话。
+        """
+        if existing.session_id == session_id:
+            return existing
+        raise TaskIdempotencyConflictError(
+            reason="SESSION_MISMATCH",
+            idempotency_key=idempotency_key,
+            details={
+                "existing_task_id": str(existing.id),
+                "existing_session_id": str(existing.session_id),
+                "given_session_id": str(session_id),
+            },
         )
 
     async def list_by_session(

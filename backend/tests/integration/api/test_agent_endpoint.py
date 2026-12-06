@@ -64,8 +64,11 @@ class 假引擎:
 class 假身份提供方:
     """返回固定身份的身份提供方。"""
 
-    async def current_identity(self) -> AuthenticatedIdentity:
+    async def current_identity(
+        self, bearer_token: str | None = None
+    ) -> AuthenticatedIdentity:
         """返回固定身份。"""
+        del bearer_token
         return AuthenticatedIdentity(tenant_id="t-1", user_id="u-1", roles=("admin",))
 
 
