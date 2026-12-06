@@ -42,6 +42,9 @@
 - `0029` —— 决策型 ADR，Phase 2 切片规划与三项关键技术选型（Phase 2 切为四个可独立验收的切片、Outbox 消息契约用 pydantic 模型定义、Checkpointer 接受上游自带连接池）。
 - `0030` —— 决策型 ADR，`CLAUDE.md` §7 的职责边界（§7 只承载常青结构与现状快照、不承载阶段实施记录、被裁剪内容的三个去向、新增两条文档一致性守护）。
 - `0031` —— 决策型 ADR，ADR 粒度阶梯与存量回溯重构（一份 ADR = 一个决策主题、三类内容的归属阶梯、条款编号按文档隔离、30 份存量 ADR 的逐份处置、新增两条文档一致性守护）。
+- `0032` —— 决策型 ADR，Runtime 编排内核的状态与并发契约（状态变更集中收口到各域状态机、Task/Run 合法迁移表、Session 互斥以数据库约束兜底且获取不做先查后写、过期锁可抢占并更换 `fencing_token`、锁由 Session Manager 持有且释放幂等并校验持有者）。
+- `0033` —— 决策型 ADR，Runtime Ports 通道的会话来源与失败契约（Ports 实现自己取会话：读写两个会话作用域由组合层用 `transaction()` / `read_session()` 构造注入、事务边界由注入方决定、读路径结构上没有提交能力；跨层传播的失败契约随通道走，异常定义在 `runtime/ports/` 且分支字段枚举化；**2026-12-06 D3 修订**：登记改为幂等——重复登记撞唯一约束时读回既有行返回，幂等键就是既有唯一约束、不新增列，SAVEPOINT 内插入是正确性前提；其它完整性故障仍原样抛出）。
+- `0034` —— 决策型 ADR（**Accepted**，随 Phase 2.0b 切片 B 落地），Runtime 消息契约、队列拓扑与 RabbitMQ 接入（消息契约用 pydantic 模型：事件类型枚举 + 版本字段 + `extra="forbid"`；拓扑为 topic 交换机 `ea.events` + 队列 `ea.agent.tasks` + 死信队列，消息持久化并开启 publisher confirm；`aio-pika` 引入的三个前置条件与 SDK 归属；`EA_RABBITMQ_*` 配置项清单与启动期护栏；`outbox_event` 的业务幂等约束与事件类型枚举走版本化 SQL 脚本）。
 
 ## ADR 粒度阶梯（ADR-0031 D1 ~ D3）
 

@@ -33,8 +33,8 @@
 | **Phase 1** | **Phase 1.1** | 实现（IAM 登录与令牌） | ⬜ 待实施 |
 | **Phase 1** | **Phase 1.2** | 实现（Session 最小持久化） | ⬜ 待实施 |
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ⬜ 待实施 |
-| **Phase 2** Runtime 与异步执行 | 切片 A（编排内核） | 实现 | ⬜ 待实施 |
-| **Phase 2** | 切片 B（消息与执行） | 实现 | ⬜ 待实施 |
+| **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
+| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ⬜ 待实施（规格已就绪） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -60,14 +60,54 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 | **C 流式与可观测** | Event Manager + SSE Gateway + Checkpointer 接入 + 前端 SSE 流式与生成中断 | RabbitMQ + Redis + Checkpointer | SSE 支持断线重连 |
 | **D 故障恢复** | Scheduler + Maintenance Worker + 故障恢复扫描 | RabbitMQ | Worker 重启后可以恢复任务 |
 
-**切片 A 是唯一无外部依赖的切片**，且 `runtime/` 已有 17 个数据层原子原语
+**切片 A 已落地（2026-12-06）** —— 票据 `EA-2A0-T01 ~ T09` 全部实施完毕：
+Runtime Ports 协议与 DTO、Runtime 领域异常、Task / Run 状态机、
+`runtime.session_lock` ORM 与仓储、`RuntimeExecutionContext`、
+Session / Task / Run 三个 Manager、Checkpoint Coordinator，
+以及 `apps/assembly.py` 的**四组件**装配。架构裁决见
+[ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md)、
+[ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)（Ports 通道的会话与失败契约），
+实施契约见
+[`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md)
+与同目录票据。
+
+**切片 A 是唯一无外部依赖的切片**，且 `runtime/` 已有 **28 个**数据层原子原语
+（口径：**28 个 Repository 自有 public async 方法** + 模块级序列取值函数
+`next_fencing_token` 1 个 = **29 个原子原语**，见规格 §2.4）
 （`claim_queued` / `heartbeat` / `renew` / `release` / `next_seq` /
 `mark_published` 等）可直接复用 —— 是**在其上建编排层**，不是从零写数据访问。
+
+> **勘误（2026-12-05）**：此处原写「**17 个**」，与代码对不上 ——
+> 实测 8 个 Repository 的**自有 public async 方法共 28 个**（另有基类继承的
+> `find_by_id` / `get_by_id` 各 8 个、模块级 `next_fencing_token` 1 个）。
+> 逐条清单见
+> [`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md) §2.4；
+> 同源勘误见
+> [ADR-0029](../adr/0029-phase-2-slicing-and-key-choices.md) 的修订块。
+> 切片划分结论**不受影响**。
 
 **切片 A 的连带事项**：「重复消息不重复创建 Run」需要幂等键设计
 （基线 §6.2 要求 `(task_id, attempt)` 唯一 + Outbox 事件唯一 ID），
 而现有 `outbox_event` 只有主键保证、无业务幂等约束 ——
 该能力在切片 B 才真正用到，但**接口要在切片 A 留好**。
+
+**切片 A 补充修订（2026-12-06 · 登记幂等）** —— Checkpoint 引用的登记语义
+从「撞唯一约束 → 领域异常」改为**幂等**（重复登记返回既有行），裁决见
+[ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) 的
+「修订」段（D3 修订）：幂等键就是表上那条唯一约束、**不新增列**；
+SAVEPOINT 内插入是**正确性前提**（PostgreSQL 撞唯一约束会把整个事务置为
+failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**变异检验**
+（去掉 SAVEPOINT / 读回路径改直接抛 / 去掉跨 Run 冲突判定 —— 各自都会让
+对应用例失败）。验收记录见提交 `1304e13`。
+
+> **挂账（切片 C 前需再裁决一次）** —— 「**跨 Run** 复用同一个 checkpoint id」
+> （崩溃恢复后走新 Run、却去登记旧 Run 留下的 checkpoint id）现按**冲突**
+> 处理：抛 `DUPLICATE_REFERENCE`，并把「**调用方不得用旧 Run 的 checkpoint id
+> 在新 Run 登记**」写成 Ports 契约条款。是否改为「引用与 Run 解绑」
+> （引用行只记 thread + checkpoint，Run 关系移到关联表）**属独立裁决**，
+> 需改 `execution_checkpoint_ref` 的 DDL（版本化 SQL + 一致性守护）——
+> **等切片 C 的恢复协调真正需要时再定**（那才有「恢复流程如何按 Run 找
+> checkpoint」的完整场景）。
 
 ### Phase 2 已确认的三项决策（2026-12-05）
 
@@ -76,6 +116,28 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 | 1 | 切片粒度 | **四切片递进**（见上表），每个切片单独出规格、单独验收 |
 | 2 | Outbox 消息契约 | **用 pydantic 模型定义消息 schema** —— 事件类型枚举 + 版本字段；序列化进 `payload` jsonb。理由：现状 `append()` 收裸 `dict`，`event_type` 是自由 `Text`（无 CHECK、无枚举），**只有存储没有契约**；强类型可校验、可演进 |
 | 3 | Checkpointer 连接池 | **接受上游自带池** —— 装独立包 `langgraph-checkpoint-postgres`，用其自带的 `psycopg-pool`。理由：Checkpointer 的表由它自己管理（ADR-0015 横切约定 9），它内部用自己的池是合理的；自建适配层需重写连接管理、偏离上游、升级时易碎。代价：仓库多一套池（与自建池并存） |
+
+### 切片 B 规格已就绪（2026-12-06）
+
+ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓扑细节与死信策略、
+`EA_RABBITMQ_*` 配置项清单、测试栈 RabbitMQ 实例的端口与口令、Outbox 消息的
+具体类型清单）已由以下两份文档裁决：
+
+- 规格：[`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)
+  （§14 实施决策清单 D1 ~ D13）
+- 裁决：[ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)
+  （**Accepted**，2026-12-06）+ [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+  **D4**（执行权校验点的落位 —— 校验点落在 Runtime 侧编排层，Ports 签名不变宽）
+
+票据：[`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
+（`EA-2B0-T01 ~ T10`，全部未开始）。
+
+> **取舍与裁决来源** —— 2026-12-06 `/grill-me` 一轮 + 用户裁决：
+> ①切片 B 规格列为下一步；②「outbox 业务幂等约束」**并入切片 B**
+> （真实消费场景在切片 B 才存在），不单独立项；③「Task 级业务幂等键」
+> **继续挂账**（独立立项）；④ADR-0034 的 D1 ~ D6 **逐条裁决采纳**；
+> ⑤规格 §10.3 末尾那处**跨 ADR 挂账**（Ports 是否传 `fencing_token`）
+> **收口为 ADR-0033 D4**。
 
 ### Phase 2 关键技术事实（已核实）
 
@@ -134,6 +196,8 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 | `phase-0.7-01-health-check-and-readiness.md` | 规格 | 已实施 | `phase-0.7-01-tickets.md` | ADR-0025 |
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
+| `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，待实施**（2026-12-06） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 
 **没有独立阶段文档的子阶段**（以产出物作为阶段产物，追溯链不断裂）：
 
@@ -183,8 +247,8 @@ SSE 流式与生成中断两项**（ADR-0027 D2）。
 | ~~`CLAUDE.md` §7 随阶段线性膨胀~~ | ✅ 已由 [ADR-0030](../adr/0030-claude-md-section-7-boundary.md) 裁决：§7 只承载常青结构与现状快照，阶段实施记录归 `docs/development/`；新增两条文档一致性守护防复发 | ADR-0030 |
 | ~~ADR 粒度漂移（架构分叉 → 逐表裁决 → 阶段实施期副本）~~ | ✅ 已由 [ADR-0031](../adr/0031-adr-granularity-ladder-and-retrofit.md) 裁决：一份 ADR = 一个决策主题；三类内容各有其家（ADR / 专题文档 / `docs/development/`）；条款编号按文档隔离、ADR 内连续、跨文档引用必须带限定符；30 份存量 ADR 逐份处置；新增两条文档一致性守护（规则七 / 规则八）| ADR-0031 |
 | ~~缺 CI~~ | ✅ 已由 [ADR-0028](../adr/0028-ci-gate-and-doc-consistency-guard.md) 落地 | ADR-0028 |
-| Phase 2 无规格文档 | ⬜ **下一步主战场** —— 切片规划已定（见 §一），待写切片 A 规格 | 整体计划复核 |
-| ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射） | 随切片 A 补 `session_lock`；其余按需 | 整体计划复核 |
+| ~~Phase 2 无规格文档~~ | ✅ 切片 A 规格已就绪并**已实施**：[`phase-2.0a-runtime-orchestration.md`](./phase-2.0a-runtime-orchestration.md)（含实施决策 D1 ~ D19）+ 票据（EA-2A0-T01 ~ T09）+ [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md) + [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)；**切片 B ~ D 的规格**待各自启动前产出 | 整体计划复核 |
+| ~~ORM 只覆盖 13 / 41 张表（`runtime.session_lock` 等关键表未映射）~~ | ✅ `runtime.session_lock` 随切片 A 落地 → 覆盖口径 **13 → 14 张**；其余 27 张按需映射 | 整体计划复核 |
 | CI **尚未在 GitHub Actions 上真实运行过** | ✅ 已由 PR #77 触发：③ 段首次失败于 psql 版本断言（runner 预装 18.7，非 16，已修），**第二次运行全绿**（③ 段真实跑出 1199 passed / 0 跳过） | ADR-0028 Further Notes |
 | 覆盖率无基线、无阈值 | Skill §12.2：需先建立基线再防下降 | ADR-0028 D5 |
 | **④ e2e 段未起 compose** | 现在能过是因为 e2e **零用例**；用例就位后必须补「起 compose + 健康确认 + 显式 `EA_TEST_*` 地址」三步 | ADR-0028 Further Notes |

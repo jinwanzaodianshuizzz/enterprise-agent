@@ -55,6 +55,14 @@
 `next_seq` / `mark_published` 等）可直接复用 ——
 切片 A 是**在其上建编排层**，而不是从零写数据访问。
 
+> **修订**：2026-12-05 —— 上文「**17 个**数据层原子原语」**与代码对不上**：
+> 实测 8 个 Repository 的**自有 public async 方法共 28 个**（含 `create` / `list_*` /
+> `append`），另有基类继承的 `find_by_id` / `get_by_id` 各 8 个、
+> 模块级 `next_fencing_token` 1 个 —— 「17」对不上任何口径。
+> **本 ADR 的切片划分决策不变**（结论「切片 A 是建编排层而非从零写数据访问」依然成立，
+> 只是可复用面比原先记的大）。真实清单见
+> [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md) §2.4。
+
 **切片 A 的连带事项**：「重复消息不重复创建 Run」需要幂等键设计
 （基线 §6.2 要求 `(task_id, attempt)` 唯一 + Outbox 事件唯一 ID），
 而现有 `outbox_event` **只有主键保证、无业务幂等约束**。
@@ -145,3 +153,23 @@
   `infrastructure/future_contracts.py` 已把 `aio_pika` 的归属路径钉死为
   `infrastructure/rabbitmq`；`deploy/compose/compose.test.yaml` 无 RabbitMQ 实例。
 - **待确认**：切片 A 的具体模块划分与状态机边界，随切片 A 规格裁决。
+
+## 修订
+
+- **2026-12-05 · 「17 个数据层原子原语」勘误** —— 本 ADR §D1 与
+  `docs/development/README.md` 均称「`runtime/` 已有 **17 个**数据层原子原语
+  （`claim_queued` / `heartbeat` / `renew` / `release` / `next_seq` / `mark_published` 等）」。
+  **实测对不上**：8 个 Repository 的**自有 public async 方法共 28 个**
+  （含 `create` / `list_*` / `append`），加基类继承的 `find_by_id` / `get_by_id` 各 8 个，
+  加模块级 `next_fencing_token` 1 个 —— 「17」对不上任何口径（最接近的口径勉强凑到 17，
+  但那样会漏掉 `next_seq`）。
+  **本 ADR 的切片划分决策不受影响** —— 结论「切片 A 是建编排层而非从零写数据访问」
+  依然成立，只是可复用面比原先记的大。
+  真实清单见
+  [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md) §2.4。
+- **2026-12-05 · 「待确认：切片 A 的具体模块划分与状态机边界」已闭环** ——
+  该留白由 [ADR-0032](0032-runtime-orchestration-state-and-concurrency-contract.md)
+  D1 / D2（状态机收口与迁移表）、D3 ~ D5（Session 互斥语义）承担架构裁决，
+  实现契约落
+  [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md)
+  §14 实施决策清单 D1 ~ D19。**本 ADR 的四项决策（D1 ~ D4）均未因此改变。**

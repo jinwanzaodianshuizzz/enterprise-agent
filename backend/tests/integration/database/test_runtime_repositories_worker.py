@@ -88,7 +88,13 @@ async def test_Worker仓储读写与按实例号查找(db_session: AsyncSession)
 
 @pytest.mark.asyncio
 async def test_Worker心跳与状态更新按受影响行数判定(db_session: AsyncSession) -> None:
-    """心跳与状态更新都是**条件更新** —— 受影响行数为 ``1`` 才算成功。"""
+    """心跳与状态更新都是**条件更新** —— 受影响行数为 ``1`` 才算成功。
+
+    .. note::
+       **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
+       **不能证伪并发竞态**。Worker 心跳 / Lease 续租释放 / Outbox 投递的真并发
+       断言属 **Phase 2 切片 B**（消息与执行）—— 本切片（编排内核）不涉及。
+    """
     repo = WorkerRepository()
     worker = await repo.create(db_session, pool_type="agent", instance_id="worker-1")
     await db_session.commit()
@@ -133,7 +139,13 @@ async def test_fencing_token由序列显式取值且单调递增(db_session: Asy
 
 @pytest.mark.asyncio
 async def test_租约读写与续租释放按受影响行数判定(db_session: AsyncSession) -> None:
-    """租约续租 / 释放都**带 fencing_token 校验** —— 过期 Worker 不得续租。"""
+    """租约续租 / 释放都**带 fencing_token 校验** —— 过期 Worker 不得续租。
+
+    .. note::
+       **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
+       **不能证伪并发竞态**。Worker 心跳 / Lease 续租释放 / Outbox 投递的真并发
+       断言属 **Phase 2 切片 B**（消息与执行）—— 本切片（编排内核）不涉及。
+    """
     worker_repo = WorkerRepository()
     lease_repo = WorkerLeaseRepository()
     tenant = await seed_tenant(db_session)
@@ -302,7 +314,13 @@ async def test_Outbox写失败时任务状态一并回滚(
 
 @pytest.mark.asyncio
 async def test_Outbox投递状态推进按受影响行数判定(db_session: AsyncSession) -> None:
-    """只有「当前仍是 ``PENDING``」才能被标记 —— 多个投递器并发取同一事件时只有一个成功。"""
+    """只有「当前仍是 ``PENDING``」才能被标记 —— 多个投递器并发取同一事件时只有一个成功。
+
+    .. note::
+       **本用例是顺序调用**，断言的是**条件更新的幂等语义** ——
+       **不能证伪并发竞态**。Worker 心跳 / Lease 续租释放 / Outbox 投递的真并发
+       断言属 **Phase 2 切片 B**（消息与执行）—— 本切片（编排内核）不涉及。
+    """
     repo = OutboxRepository()
     tenant = await seed_tenant(db_session)
 

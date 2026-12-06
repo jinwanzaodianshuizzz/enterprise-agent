@@ -1798,7 +1798,8 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 
 ## 附录 C · ORM 模型 ≠ DDL
 
-Phase 0.5C-01 落地了首批 13 张表的 ORM 映射（ADR-0023）。这一节说明
+Phase 0.5C-01 落地了首批 13 张表的 ORM 映射（ADR-0023），
+Phase 2 切片 A 补入 `runtime.session_lock`（共 **14 张**）。这一节说明
 **ORM 模型与本文档描述的 DDL 是什么关系** —— 避免后续开发者误以为
 「改映射等于改表结构」。
 
@@ -1826,23 +1827,27 @@ Phase 0.5C-01 落地了首批 13 张表的 ORM 映射（ADR-0023）。这一节�
 - 「DDL 有而 ORM 未映射」的表 → **不失败**（分批映射的中间状态是合法的），
   仅在守卫输出中列出未映射表清单供人工对照。
 
-### 首批已映射的 13 张表
+### 已映射的 14 张表
 
-`runtime` 8 张（`agent_session` / `agent_task` / `agent_run` / `agent_event` /
-`worker` / `worker_lease` / `outbox_event` / `execution_checkpoint_ref`）、
-`iam` 2 张（`tenant` / `user`）、`app` 3 张（`agent_config` / `config_revision` /
-`config_snapshot`）。
+`runtime` 9 张（`agent_session` / `agent_task` / `agent_run` / `agent_event` /
+`worker` / `worker_lease` / `session_lock` / `outbox_event` /
+`execution_checkpoint_ref`）、`iam` 2 张（`tenant` / `user`）、
+`app` 3 张（`agent_config` / `config_revision` / `config_snapshot`）。
 
-**其余 29 张表（`iam` 5 张、`app` 9 张、`runtime` 4 张、`approval` 4 张、
+**其余 28 张表（`iam` 5 张、`app` 9 张、`runtime` 3 张、`approval` 4 张、
 `knowledge` 7 张）尚未映射** —— 随对应业务模块落地逐张补
 （ADR-0022 D6、ADR-0023 D1）。
 
-> **口径说明**：这里的 **29** 是相对**文档定义的 42 张表**而言
-> （42 − 13 = 29）；**Phase 0.2B 初始 DDL 实际落库 41 张**
+> **口径说明**：这里的 **28** 是相对**文档定义的 42 张表**而言
+> （42 − 14 = 28）；**Phase 0.2B 初始 DDL 实际落库 41 张**
 > （`app.skill_definition` 按 ADR-0017 六 延后至 Phase 4），
-> 因此**已落库但未映射**的是 **28** 张。
+> 因此**已落库但未映射**的是 **27** 张。
 > 两者相差的正是 `app.skill_definition` —— 它**既未落库、也未映射**，
 > 不属于「待映射」清单里可立即开工的部分。
+>
+> `runtime.session_lock`（Session 互斥的关键表）随 **Phase 2 切片 A**
+> 补齐映射 —— 见
+> [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md)。
 
 ### 几条容易踩的约束
 

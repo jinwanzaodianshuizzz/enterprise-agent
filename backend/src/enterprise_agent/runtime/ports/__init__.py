@@ -10,3 +10,20 @@ Runtime 状态或产生有效的执行副作用。
 ``runtime`` 下的对应子模块（session / task / run / worker / scheduler / lease /
 recovery / checkpoint / event）。
 """
+
+from enterprise_agent.runtime.ports.checkpoint_port import (
+    CheckpointReferenceError,
+    CheckpointReferenceReason,
+    CheckpointRefInfo,
+    CheckpointRefPort,
+)
+from enterprise_agent.runtime.ports.event_port import EventInfo, EventPort
+
+__all__ = [
+    "CheckpointRefInfo",
+    "CheckpointRefPort",
+    "CheckpointReferenceError",
+    "CheckpointReferenceReason",
+    "EventInfo",
+    "EventPort",
+]

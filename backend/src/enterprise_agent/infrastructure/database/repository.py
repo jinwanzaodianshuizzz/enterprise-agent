@@ -82,11 +82,23 @@ class Repository(Generic[M, D]):
     async def find_by_id(self, session: AsyncSession, entity_id: uuid.UUID) -> D | None:
         """按主键查找。
 
+        **为什么用 ``populate_existing=True``** —— ``session.get()`` 默认**返回
+        identity map 里已有的实例**，**不刷新**它的属性。而一次 ``UPDATE`` 会让
+        该实例的列值**过期**（expired）—— 随后的属性访问会触发**惰性加载**，
+        而惰性加载需要 greenlet 上下文，在 DTO 转换这种**同步**调用里会抛
+        ``MissingGreenlet``。
+
+        这不是理论问题：**任何「先 UPDATE 再 find_by_id」的调用序列都会撞上**
+        （实测：UPDATE 之后 ``find_by_id`` 抛 ``MissingGreenlet``，
+        加 ``populate_existing=True`` 即恢复）。``populate_existing=True``
+        让本次查询**无条件刷新**实例属性，代价是一次额外的列读取 ——
+        换来的是「读到的永远是数据库当前值」这条正确性保证。
+
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :param entity_id: 实体主键。
         :return: 领域值对象；不存在时返回 ``None``。
         """
-        obj = await session.get(self.model, entity_id)
+        obj = await session.get(self.model, entity_id, populate_existing=True)
         if obj is None:
             return None
         return self._to_dto(obj)

@@ -104,7 +104,9 @@ enterprise-agent/
 | **Phase 1** | Phase 1.1 | IAM 登录与令牌签发校验 | 未开始 |
 | **Phase 1** | Phase 1.2 | Session 最小持久化 | 未开始 |
 | **Phase 1** | Phase 1.3 | 最小聊天前端（6 项，同步请求-响应） | 未开始 |
-| Phase 2 – 7 | — | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 未开始 |
+| **Phase 2** | **Phase 2.0a** | 切片 A · Runtime 编排内核（Runtime Ports / Session·Task·Run Manager / `session_lock` / Checkpoint Coordinator） | **已落地** |
+| **Phase 2** | **Phase 2.0b** | 切片 B · 消息与执行（RabbitMQ 接入 / Outbox Publisher / Agent Worker / Lease·Heartbeat·Fencing） | 未开始（规格已就绪） |
+| Phase 2 – 7 | — | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 进行中 |
 
 > **基线 Phase 1 尚未完成**：4 个子阶段中仅 Phase 1.0 落地。
 > Phase 1.0 与基线 Phase 1 **不是同一件事**（见
