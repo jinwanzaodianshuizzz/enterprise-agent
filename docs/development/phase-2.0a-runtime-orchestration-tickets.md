@@ -548,6 +548,13 @@ T03（状态机）、T04（锁仓储）、T05（`RuntimeExecutionContext`）。
 - **不得**因此新增数据库列（§14 D2）。
 
 **不写 Outbox**：三个 Manager **均不得**调用 `OutboxRepository.append`
+
+> ⚠️ **该条已被切片 B 第 3 轮修订**（2026-12-06 · 票据 `EA-2B0-T11` · 裁决 D14）——
+> **只有生产者侧** `TaskManager` 写 Outbox；`SessionManager` / `RunManager`
+> **仍不得**调用 `OutboxRepository.append`。
+> 实施记录见
+> [`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
+> 「一·五·四 · 第 3 轮实施记录」。
 （消息契约属切片 B，ADR-0029 §D4）。
 
 **装配**：`apps/assembly.py` 提供产出四个 Runtime 组件

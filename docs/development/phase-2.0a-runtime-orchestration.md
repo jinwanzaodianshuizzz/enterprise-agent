@@ -479,6 +479,13 @@ acquire_session_lock(...)
 
 **三个 Manager 都不写 Outbox**（§14 D14）—— 消息契约是切片 B 的裁决项（ADR-0029 §D4），但 `create_task` 的签名**预留消息契约的位置**（参数位存在，实现留空并注明「切片 B 填充」）。
 
+> ⚠️ **该条已被切片 B 第 3 轮修订**（2026-12-06 · 票据 `EA-2B0-T11` · 裁决 D14）——
+> **只有生产者侧** `TaskManager` 写 Outbox（`create_task` 与事件登记**同事务**）；
+> `SessionManager` / `RunManager` **仍不写**。
+> 实施记录见
+> [`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
+> 「一·五·四 · 第 3 轮实施记录」。
+
 ### 9.2 Session Manager 管锁不管状态
 
 `runtime.agent_session` **没有 `status` 列** —— 基线 §9.1 只定义了 Task 与 Run 的状态，设计文档 §2.1.1 明确「基线未给 Session 定义状态字段」，裁决 R14 进一步确认「**不新增**归档 / 软删除字段 —— 删除语义统一用状态位表达，会话清理走维护任务」。

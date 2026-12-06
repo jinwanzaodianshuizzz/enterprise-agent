@@ -301,6 +301,13 @@ class TaskManager:
         Task ID 是入库后才有的（UUIDv7 由 ORM 在 flush 时生成），
         调用方**不可能**提前知道。
 
+        ⚠️ **``attempt`` 覆盖的语义边界** —— 本方法**每次都新建 Task**
+        （``task_id`` 随之改变），因此调用方传 ``attempt=2`` 表达的是
+        「**这条** Task 从第 2 次尝试开始执行」。
+        「同一 Task 重试、Task ID 不变、attempt 递增」（CLAUDE.md §5.2）
+        是 **Run 层**的语义 —— 由 ``RunManager.ensure_run(task_id, attempt)``
+        承担，**不经过本方法**。
+        
         :param task: 刚落库的 Task 记录。
         :param tenant_id: 本次调用的租户标识。
         :param session_id: 本次调用的会话标识。
@@ -315,13 +322,16 @@ class TaskManager:
                 session_id=session_id,
                 attempt=1,
             )
-        return TaskDispatchMessage(
-            message_version=message_contract.message_version,
-            event_id=message_contract.event_id,
-            tenant_id=tenant_id,
-            task_id=task.id,
-            session_id=session_id,
-            attempt=message_contract.attempt,
+        # **model_copy(update=...) 而非逐字段重建** —— 契约日后新增字段时，
+        # 逐字段重建会**静默丢掉**新字段（用回默认值），而 ``model_copy``
+        # 原样带过去。``update`` 不走校验，但三个被覆盖的值都来自
+        # 本次调用的入参与刚落库的 Task —— 不是不可信输入。
+        return message_contract.model_copy(
+            update={
+                "tenant_id": tenant_id,
+                "task_id": task.id,
+                "session_id": session_id,
+            }
         )
 
     @staticmethod

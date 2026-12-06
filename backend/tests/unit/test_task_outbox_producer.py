@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from typing import cast
 
 import pytest
@@ -43,11 +44,31 @@ from .._support.task_fakes import FakeTaskRepository, FakeWriteSession
 pytestmark = pytest.mark.unit
 
 
-def _造管理器(
-    仓储: FakeTaskRepository, 事件仓储: FakeOutboxRepository
-) -> TaskManager:
-    """装配一个 TaskManager（注入替身仓储）。"""
-    return TaskManager(tasks=仓储, outbox=事件仓储)  # type: ignore[arg-type]
+@dataclass
+class 装配件:
+    """装配好的 Manager 与替身仓储。
+
+    **为什么打成包** —— 每个用例都要「仓储 + 事件仓储 + Manager + 会话」
+    四件套；逐例重复四行装配，读的人要滑过四行才知道用例在测什么。
+    """
+
+    仓储: FakeTaskRepository
+    事件仓储: FakeOutboxRepository
+    管理器: TaskManager
+    会话: AsyncSession
+
+
+@pytest.fixture
+def 装配() -> 装配件:
+    """装配一个 ``TaskManager``（注入替身仓储）与 SAVEPOINT 替身会话。"""
+    仓储 = FakeTaskRepository()
+    事件仓储 = FakeOutboxRepository()
+    return 装配件(
+        仓储=仓储,
+        事件仓储=事件仓储,
+        管理器=TaskManager(tasks=仓储, outbox=事件仓储),  # type: ignore[arg-type]
+        会话=cast(AsyncSession, FakeWriteSession()),
+    )
 
 
 async def _建任务(
@@ -81,53 +102,38 @@ async def _建任务(
 
 
 @pytest.mark.asyncio
-async def test_新建任务同事务登记一条事件() -> None:
+async def test_新建任务同事务登记一条事件(装配: 装配件) -> None:
     """新建 Task ⇒ **恰好一条** Outbox 事件被登记。"""
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
+    记录, 租户id, _会话id = await _建任务(装配.管理器, 装配.会话)
 
-    记录, 租户id, _会话id = await _建任务(管理器, 会话)
-
-    assert len(事件仓储.已登记) == 1, "新建 Task 必须登记一条事件"
-    事件 = 事件仓储.已登记[0]
+    assert len(装配.事件仓储.已登记) == 1, "新建 Task 必须登记一条事件"
+    事件 = 装配.事件仓储.已登记[0]
     assert 事件.tenant_id == 租户id
     assert 事件.aggregate_id == 记录.id
     assert 事件.aggregate_type == "task"
 
 
 @pytest.mark.asyncio
-async def test_契约的event_id逐字等于事件主键() -> None:
+async def test_契约的event_id逐字等于事件主键(装配: 装配件) -> None:
     """契约里的 ``event_id`` 与 ``outbox_event.id`` **必须是同一个**。
 
     消费端拿 ``event_id`` 做投递去重；两处不一致 ⇒ 去重失效，
     同一条消息会被执行两次。
     """
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
+    await _建任务(装配.管理器, 装配.会话)
 
-    await _建任务(管理器, 会话)
-
-    事件 = 事件仓储.已登记[0]
+    事件 = 装配.事件仓储.已登记[0]
     assert isinstance(事件.payload, str)
     契约 = parse_task_dispatch(事件.payload)
     assert 契约.event_id == 事件.id
 
 
 @pytest.mark.asyncio
-async def test_载荷可反序列化回同一个契约对象() -> None:
+async def test_载荷可反序列化回同一个契约对象(装配: 装配件) -> None:
     """载荷是**契约的序列化文本**，能原样解析回契约对象。"""
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
+    记录, 租户id, 会话id = await _建任务(装配.管理器, 装配.会话)
 
-    记录, 租户id, 会话id = await _建任务(管理器, 会话)
-
-    事件 = 事件仓储.已登记[0]
+    事件 = 装配.事件仓储.已登记[0]
     assert isinstance(事件.payload, str), "载荷必须是契约的序列化文本，不是裸 dict"
     契约 = parse_task_dispatch(事件.payload)
     assert 契约.task_id == 记录.id
@@ -138,32 +144,22 @@ async def test_载荷可反序列化回同一个契约对象() -> None:
 
 
 @pytest.mark.asyncio
-async def test_事件类型与路由键与规格拓扑一致() -> None:
+async def test_事件类型与路由键与规格拓扑一致(装配: 装配件) -> None:
     """事件类型与路由键必须与规格 §11.1 **逐字**一致。"""
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
+    await _建任务(装配.管理器, 装配.会话)
 
-    await _建任务(管理器, 会话)
-
-    事件 = 事件仓储.已登记[0]
+    事件 = 装配.事件仓储.已登记[0]
     assert 事件.event_type == OutboxEventType.TASK_CREATED.value
     assert 事件.routing_key == "task.created"
     assert 事件.message_version == 1
 
 
 @pytest.mark.asyncio
-async def test_事件幂等键为任务标识() -> None:
+async def test_事件幂等键为任务标识(装配: 装配件) -> None:
     """事件另设业务幂等键 = Task ID（租户内唯一）。"""
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
+    记录, _, _ = await _建任务(装配.管理器, 装配.会话)
 
-    记录, _, _ = await _建任务(管理器, 会话)
-
-    assert 事件仓储.已登记[0].idempotency_key == str(记录.id)
+    assert 装配.事件仓储.已登记[0].idempotency_key == str(记录.id)
 
 
 # --------------------------------------------------------------------------------------
@@ -172,48 +168,40 @@ async def test_事件幂等键为任务标识() -> None:
 
 
 @pytest.mark.asyncio
-async def test_幂等命中返回既有任务且不发第二条事件() -> None:
+async def test_幂等命中返回既有任务且不发第二条事件(装配: 装配件) -> None:
     """幂等重放 ⇒ **返回既有 Task**，且**不登记第二条事件**（裁决 D16）。
 
     事件表达的是「这个 Task 被创建了」这一**业务事实**；重放不是新事实。
     """
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
     租户 = uuid.uuid4()
     业务会话 = uuid.uuid4()
     键 = "submit-1"
 
     第一次, _, _ = await _建任务(
-        管理器, 会话, 租户=租户, 业务会话=业务会话, 幂等键=键
+        装配.管理器, 装配.会话, 租户=租户, 业务会话=业务会话, 幂等键=键
     )
     第二次, _, _ = await _建任务(
-        管理器, 会话, 租户=租户, 业务会话=业务会话, 幂等键=键
+        装配.管理器, 装配.会话, 租户=租户, 业务会话=业务会话, 幂等键=键
     )
 
     assert 第二次.id == 第一次.id
-    assert len(仓储.已建) == 1, "幂等命中不得新建 Task"
-    assert len(事件仓储.已登记) == 1, "幂等命中不得登记第二条事件"
+    assert len(装配.仓储.已建) == 1, "幂等命中不得新建 Task"
+    assert len(装配.事件仓储.已登记) == 1, "幂等命中不得登记第二条事件"
 
 
 @pytest.mark.asyncio
-async def test_并发窗口撞约束时不登记事件() -> None:
+async def test_并发窗口撞约束时不登记事件(装配: 装配件) -> None:
     """并发窗口里插入撞唯一约束 ⇒ **不登记任何事件**。
 
     撞约束意味着「这个 Task 已经有人建过了」—— 事件由**那个**请求登记，
     本次再登记一条就是重复。
     """
-    仓储 = FakeTaskRepository()
-    仓储.撞约束 = "agent_task_tenant_id_idempotency_key_key"
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
+    装配.仓储.撞约束 = "agent_task_tenant_id_idempotency_key_key"
 
     with pytest.raises(TaskIdempotencyConflictError):
-        await _建任务(管理器, 会话, 幂等键="submit-1")
+        await _建任务(装配.管理器, 装配.会话, 幂等键="submit-1")
 
-    assert 事件仓储.已登记 == [], "插入失败时不得留下孤儿事件"
+    assert 装配.事件仓储.已登记 == [], "插入失败时不得留下孤儿事件"
 
 
 # --------------------------------------------------------------------------------------
@@ -222,19 +210,15 @@ async def test_并发窗口撞约束时不登记事件() -> None:
 
 
 @pytest.mark.asyncio
-async def test_显式契约的事件标识与尝试次数以调用方为准() -> None:
+async def test_显式契约的事件标识与尝试次数以调用方为准(装配: 装配件) -> None:
     """调用方显式传入契约 ⇒ **事件 ID 与 attempt** 以调用方为准。"""
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
     租户 = uuid.uuid4()
     业务会话 = uuid.uuid4()
     事件标识 = uuid.uuid4()
 
     记录, _, _ = await _建任务(
-        管理器,
-        会话,
+        装配.管理器,
+        装配.会话,
         租户=租户,
         业务会话=业务会话,
         契约=TaskDispatchMessage(
@@ -246,7 +230,7 @@ async def test_显式契约的事件标识与尝试次数以调用方为准() ->
         ),
     )
 
-    事件 = 事件仓储.已登记[0]
+    事件 = 装配.事件仓储.已登记[0]
     assert isinstance(事件.payload, str)
     契约 = parse_task_dispatch(事件.payload)
     assert 事件.id == 事件标识, "事件主键必须用调用方给的事件标识"
@@ -256,21 +240,16 @@ async def test_显式契约的事件标识与尝试次数以调用方为准() ->
 
 
 @pytest.mark.asyncio
-async def test_契约的租户与本次调用不一致时报错且不落库() -> None:
+async def test_契约的租户与本次调用不一致时报错且不落库(装配: 装配件) -> None:
     """契约的租户与入参不一致 ⇒ **报错**，且**什么都没落**。
 
     静默覆盖会让调用方的错误无声消失 —— 事件指向的会话与调用方以为的
     不一致，要到 Worker 消费时才暴露。
     """
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
-
     with pytest.raises(TaskMessageContractMismatchError) as 异常信息:
         await _建任务(
-            管理器,
-            会话,
+            装配.管理器,
+            装配.会话,
             租户=uuid.uuid4(),
             契约=TaskDispatchMessage(
                 event_id=uuid.uuid4(),
@@ -282,23 +261,19 @@ async def test_契约的租户与本次调用不一致时报错且不落库() ->
 
     assert 异常信息.value.code == "TASK_MESSAGE_CONTRACT_MISMATCH"
     assert 异常信息.value.details["field"] == "tenant_id"
-    assert 仓储.已建 == [], "校验失败不得建 Task"
-    assert 事件仓储.已登记 == [], "校验失败不得登记事件"
+    assert 装配.仓储.已建 == [], "校验失败不得建 Task"
+    assert 装配.事件仓储.已登记 == [], "校验失败不得登记事件"
 
 
 @pytest.mark.asyncio
-async def test_契约的会话与本次调用不一致时报错() -> None:
+async def test_契约的会话与本次调用不一致时报错(装配: 装配件) -> None:
     """契约的会话与入参不一致 ⇒ 报错（``field`` 为 ``session_id``）。"""
-    仓储 = FakeTaskRepository()
-    事件仓储 = FakeOutboxRepository()
-    管理器 = _造管理器(仓储, 事件仓储)
-    会话 = cast(AsyncSession, FakeWriteSession())
     租户 = uuid.uuid4()
 
     with pytest.raises(TaskMessageContractMismatchError) as 异常信息:
         await _建任务(
-            管理器,
-            会话,
+            装配.管理器,
+            装配.会话,
             租户=租户,
             业务会话=uuid.uuid4(),
             契约=TaskDispatchMessage(
@@ -310,4 +285,4 @@ async def test_契约的会话与本次调用不一致时报错() -> None:
         )
 
     assert 异常信息.value.details["field"] == "session_id"
-    assert 事件仓储.已登记 == []
+    assert 装配.事件仓储.已登记 == []

@@ -55,7 +55,7 @@ from .repo_helpers import (
     seed_user,
 )
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.database]
 
 
 @pytest_asyncio.fixture

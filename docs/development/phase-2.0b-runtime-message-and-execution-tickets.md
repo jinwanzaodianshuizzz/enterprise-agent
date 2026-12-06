@@ -258,6 +258,26 @@ SAVEPOINT 回滚会把**事件一起撤掉**；否则会留下一条指向
 - [x] 幂等命中**不发**第二条事件；
 - [x] ``agent_task`` / ``agent_run`` 的 DDL **零变更**。
 
+### 本轮审查（Standards 轴 + Spec 轴）的处置
+
+两轴共提出 13 条。**7 条已处置**，6 条**经评估后不采纳**（附理由）：
+
+| # | 来源 | 发现 | 处置 |
+|---|---|---|---|
+| 1 | 两轴 | 切片 A 文档（规格 §14 D14 / 票面 §3）与 ``run/manager.py`` docstring 仍写「三个 Manager 都不写 Outbox」 | **已修** —— 三处各加**就地修订指针**（指向本轮实施记录），并把 ``RunManager`` 的理由改写为「**只有生产者侧**写」 |
+| 2 | 两轴 | 台账仍以**现在时**写「``message_contract`` 预留位仍未填充 …… ``del message_contract``」 | **已修** —— 改为**历史时态**（「当时仍显式忽略」）+ 「✅ 该缺口已在第 3 轮闭合」的指针 |
+| 3 | Spec | 契约的「谁说了算」策略不一致：``task_id`` **静默覆盖**、``tenant_id`` / ``session_id`` **报错** | **不采纳，但补口径** —— 判据是「调用方**能不能**知道」：``task_id`` 入库后才存在（调用方**不可能**知道，只能覆盖）；``tenant_id`` / ``session_id`` 调用方**知道**，明知故犯是 bug（必须报错）。已在 ``_build_dispatch_message`` 的 docstring 写明该判据 |
+| 4 | Spec | 契约的 ``attempt`` 覆盖与 CLAUDE.md §5.2「Task 重试 Task ID 不变」有张力 | **不采纳，但补 caveat** —— §5.2 的「Task ID 不变、attempt 递增」是 **Run 层**语义（``ensure_run(task_id, attempt)``），**不经过本方法**；本方法每次都新建 Task。已在 docstring 写明边界 |
+| 5 | Standards | ``_build_dispatch_message`` 逐字段重建冻结契约 —— 契约日后新增字段会**静默丢掉** | **已修** —— 改用 ``model_copy(update=...)``（新字段原样带过去） |
+| 6 | Standards | 单元测试装配四件套重复 9 处 | **已修** —— 打成 ``装配件`` dataclass + 一个 pytest fixture |
+| 7 | Standards | ``tests/unit/test_task_idempotency.py`` 用中文别名转发 ``_support`` 里的替身（双命名） | **已修** —— 统一用英文名（``FakeTaskRepository`` / ``FakeWriteSession`` / ``make_task_record``） |
+| 8 | Standards | 集成测试文件缺 ``database`` 类别标记 | **已修** —— 补上（与同目录其他文件一致） |
+| 9 | Standards | 路由键 ``"task.created"`` 硬编码、与事件类型枚举「两处各写一遍」 | **不采纳** —— 路由键**不可由枚举派生**（``TASK_CREATED``.lower() 是 ``task_created``，不是 ``task.created``）；票面要求「与规格 §11.1 **逐字**一致」，常量即最直白的落地 |
+| 10 | Standards | 契约要求调用方填 ``task_id``（它不可能知道）—— Primitive Obsession | **不采纳** —— 参数类型由**票面 §5** 逐字规定（``TaskDispatchMessage | None``）；改窄类型会偏离票面 |
+| 11 | Spec | 新增 ``TaskMessageContractMismatchError`` 超票面「修改文件范围」 | **不采纳** —— 需要**可分支判断**的稳定错误码；裸 ``ValueError`` 不符合 Runtime 层错误契约。已在本轮的「落地差异」表中登记 |
+| 12 | Spec | 「作用域不一致即报错」比票面严 | **不采纳** —— 票面只规定「``None`` 时自动构造」，**未**规定传入时的处置；报错是**更安全**的一侧（静默覆盖会让调用方的错误无声消失） |
+| 13 | Spec | ``idempotency_key = str(task.id)`` 使同一 Task 只能有一条事件 | **不采纳** —— 票面 §5 **逐字**要求该取值；它正是「同一 Task 不重复发事件」的 DB 底座 |
+
 ### 遗留项（属后续票，不在本轮）
 
 * **投递器的进程归属** —— 已由裁决 D15 定为「Agent Worker 进程内嵌」，实施属 **T07 / T08**；

@@ -153,11 +153,13 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 详见票据文档「一·五·二 · 第 2 轮实施记录」。
 
 **⚠️ 本轮暴露的切片级缺口 → 已裁决（2026-12-06 · 只裁决不开发）** ——
-`TaskManager.create_task` 的 **`message_contract` 预留位仍未填充**：
+`TaskManager.create_task` 的 **`message_contract` 预留位当时仍未填充**：
 规格 §6 / §18 要求「Task 落库**并发出 Outbox 事件**」，但**十张票里没有一张
-覆盖「生产者侧」**。当前 `create_task` 仍显式忽略该参数
+覆盖「生产者侧」**。当时 `create_task` 仍显式忽略该参数
 （`del message_contract`），**投递器在真实链路里没有事件可投**。
-**三条裁决**（规格 §14 的 **D14 ~ D16**）：
+> ✅ **该缺口已在第 3 轮（`EA-2B0-T11`）闭合** —— `create_task` 现在
+> **同事务**登记 Outbox 事件（见下方「第 3 轮」小节）。
+> 当时的**三条裁决**（规格 §14 的 **D14 ~ D16**）：
 
 | # | 裁决 | 要点 |
 |---|---|---|

@@ -35,12 +35,6 @@ pytestmark = pytest.mark.unit
 #: ``(tenant_id, idempotency_key)`` 的唯一约束名 —— 与 ORM / DDL 逐字一致。
 唯一约束名 = "agent_task_tenant_id_idempotency_key_key"
 
-#: 本文件沿用的中文别名 —— 替身本体在 ``tests/_support/task_fakes.py``。
-假Task仓储 = FakeTaskRepository
-假会话 = FakeWriteSession
-_造Task记录 = make_task_record
-
-
 def _造管理器(仓储: FakeTaskRepository) -> TaskManager:
     """装配一个 TaskManager（注入替身仓储）。
 
@@ -58,9 +52,9 @@ def _造管理器(仓储: FakeTaskRepository) -> TaskManager:
 @pytest.mark.asyncio
 async def test_无幂等键时不去重() -> None:
     """``idempotency_key=None`` ⇒ **不启用**去重，每次都新建。"""
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
 
     第一次 = await 管理器.create_task(
         会话,
@@ -91,9 +85,9 @@ async def test_无幂等键时不去重() -> None:
 @pytest.mark.asyncio
 async def test_命中既有Task时返回既有行且不新建() -> None:
     """同一 ``(tenant_id, key)`` 再次登记 ⇒ **返回既有 Task**，不新建。"""
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
     租户 = uuid.uuid4()
     业务会话 = uuid.uuid4()
     键 = "submit-1"
@@ -124,9 +118,9 @@ async def test_命中既有Task时返回既有行且不新建() -> None:
 @pytest.mark.asyncio
 async def test_不同租户同一键互不影响() -> None:
     """幂等键作用域**含** ``tenant_id`` —— 不同租户用同一个键互不相干。"""
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
     键 = "submit-1"
 
     甲 = await 管理器.create_task(
@@ -159,9 +153,9 @@ async def test_命中但属于另一个会话时抛冲突异常() -> None:
     **静默放行不可接受** —— 那会让第二次提交的消息落到第一个会话的 Task 里，
     用户在自己的会话里看不到那条消息（ADR-0035 D4）。
     """
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
     租户 = uuid.uuid4()
     键 = "submit-1"
 
@@ -202,14 +196,14 @@ async def test_撞唯一约束后读回既有Task() -> None:
 
     撞约束**不是错误**，是「已经有人建过了」的正常结果（ADR-0035 D3）。
     """
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     仓储.先查未命中 = True
     仓储.撞约束 = 唯一约束名
-    既有 = _造Task记录(租户标识=uuid.uuid4(), 幂等键="submit-1")
+    既有 = make_task_record(租户标识=uuid.uuid4(), 幂等键="submit-1")
     # **预置**既有行 —— 模拟「并发窗口里另一个请求刚建过」。
     仓储.既有[(既有.tenant_id, "submit-1")] = 既有
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
     租户 = 既有.tenant_id
 
     视图 = await 管理器.create_task(
@@ -234,10 +228,10 @@ async def test_撞约束却读不回时抛领域异常() -> None:
 
     裸 ``IntegrityError`` 穿出 Runtime 层 = 上层拿到基础设施层的异常类型。
     """
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     仓储.撞约束 = 唯一约束名
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
 
     with pytest.raises(TaskIdempotencyConflictError) as 异常信息:
         await 管理器.create_task(
@@ -262,10 +256,10 @@ async def test_撞其它完整性故障时原样抛出() -> None:
 
     把所有完整性故障一律翻译成「重复登记」会**掩盖真实故障**（ADR-0035 D3）。
     """
-    仓储 = 假Task仓储()
+    仓储 = FakeTaskRepository()
     仓储.撞约束 = "agent_task_session_id_fkey"
     管理器 = _造管理器(仓储)
-    会话 = cast(AsyncSession, 假会话())
+    会话 = cast(AsyncSession, FakeWriteSession())
 
     with pytest.raises(IntegrityError):
         await 管理器.create_task(

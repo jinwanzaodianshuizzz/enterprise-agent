@@ -38,6 +38,9 @@ SAVEPOINT **不改变事务边界** —— 提交 / 回滚仍由调用方决定
 SAVEPOINT，不改变事务边界）。
 
 **不写 Outbox** —— 消息契约属切片 B（ADR-0029 §D4）。
+**这一条仍然成立** —— 切片 B 第 3 轮（`EA-2B0-T11`）把**生产者侧**
+落到 ``TaskManager``，``RunManager`` 与 ``SessionManager`` **仍不写** Outbox
+（Run 是执行实例，不是「业务事实已发生」的产生点）。
 """
 
 from __future__ import annotations
