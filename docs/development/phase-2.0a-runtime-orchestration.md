@@ -464,6 +464,10 @@ acquire_session_lock(...)
 | | `acquire_session_lock` | 获取 / 抢占锁（§8.2 / §8.4） |
 | | `renew_session_lock` | 续约（延长 `expires_at`，条件更新） |
 | | `release_session_lock` | 释放（§8.3） |
+| | `find_visible` | 按主键查**当前身份可见**的会话（Phase 1.2 · ADR-0039 D2 增补） |
+| | `list_visible` | 列当前身份可见的会话（按 `updated_at` 倒序，Phase 1.2 增补） |
+| | `count_visible` | 统计当前身份可见的会话总数（Phase 1.2 增补） |
+| | `touch` | 刷新会话 `updated_at`（追加消息后调用，Phase 1.2 增补） |
 | **`TaskManager`** | `create_task` | 建任务（`status = QUEUED`） |
 | | `list_by_session` | 列出会话下的任务 |
 | | `claim_task` | 抢占排队中的任务（条件更新 `QUEUED → RUNNING`） |

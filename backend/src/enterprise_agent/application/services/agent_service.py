@@ -28,7 +28,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
-from enterprise_agent.application.iam.identity import IdentityProvider
+from enterprise_agent.application.iam.identity import (
+    AuthenticatedIdentity,
+    IdentityProvider,
+)
 from enterprise_agent.harness.engine.agent_engine import AgentEngine, AgentExecutionResult
 from enterprise_agent.harness.engine.errors import AgentValidationError
 from enterprise_agent.integration.llm.errors import LLMNotConfiguredError
@@ -56,6 +59,7 @@ class AgentService:
         request_id: str,
         metadata: Mapping[str, Any] | None = None,
         bearer_token: str | None = None,
+        identity: AuthenticatedIdentity | None = None,
     ) -> dict[str, Any]:
         """执行一次 Agent 交互并返回响应字典。
 
@@ -64,6 +68,9 @@ class AgentService:
         :param metadata: 调用方自带的轻量上下文；**只透传**。
         :param bearer_token: 请求携带的 Bearer 令牌 —— 透传给身份提供方
             （Phase 1.1 · ADR-0037 D6）。
+        :param identity: **已解析**的可信身份 —— 调用方已经解析过时传入，
+            避免**重复解析**（令牌身份每次解析都要回查数据库）。
+            ``None`` 时由本服务从 ``bearer_token`` 解析。
         :return: 响应字典 —— ``usage`` 为 ``None`` 时**省略该字段**
             （不返回 ``null`` 占位）。
         :raises AgentValidationError: ``query`` 为空白串（**400**）。
@@ -79,7 +86,10 @@ class AgentService:
         if not isinstance(query, str) or not query.strip():
             raise AgentValidationError("query 不能为空")
 
-        identity = await self._identity_provider.current_identity(bearer_token)
+        # **已解析的身份直接复用** —— 调用方（会话服务）解析过一次，
+        # 再解析一次会**重复回查数据库**（令牌身份每次解析都查用户与角色）。
+        if identity is None:
+            identity = await self._identity_provider.current_identity(bearer_token)
 
         context = ExecutionContext(
             tenant_id=identity.tenant_id,

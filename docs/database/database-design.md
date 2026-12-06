@@ -213,7 +213,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 |---|---|---|
 | `iam.role_permission` 引用 `iam.permission.code`（文本）还是 `iam.permission.id`（uuid） | 引用 **`iam.permission.code`**（文本主键） | ADR-0015 一（IAM 主键例外）、ADR-0016 二 |
 | `runtime.agent_task_context` 与 `runtime.agent_task` 是 1:1 还是 1:N | **1:N** —— 同一 Task 可有多个不同 `context_type` 的上下文条目 | §2.2 R4 |
-| `runtime.agent_message` 与 `runtime.agent_run` 的关系（消息是否归属到具体 Run） | `task_id` / `run_id` **均可空**；助手消息必须有 `task_id`，由应用层保证 | §2.2 R3 |
+| `runtime.agent_message` 与 `runtime.agent_run` 的关系（消息是否归属到具体 Run） | `task_id` / `run_id` **均可空**；助手消息必须有 `task_id`，由应用层保证 —— **该义务延后至 Phase 2 切片 B**（ADR-0019 R3 修订，见 [ADR-0039](../adr/0039-phase-1.2-session-persistence-and-message-persistence.md) D3） | §2.2 R3 |
 
 ### 6. `init_db.sql` 与版本化脚本的职责划分 【已裁决 · ADR-0015 默认采用项 8】
 
@@ -736,7 +736,7 @@ checkpoint —— 一次执行的多个节点写入），必须有独立的载�
 |---|---|---|---|---|
 | R1 | `agent_message.role` 取值集合 | `agent_message` | `user` / `assistant` / `system` / `tool`；应用层映射 LangGraph 的 `human`/`ai`/`tool`/`system` | 已裁决 |
 | R2 | `agent_message.seq` 作用域 | `agent_message` | **Session 内**单调递增；唯一约束 `(session_id, seq)` | 已裁决 |
-| R3 | `agent_message.task_id` / `run_id` 可空性 | `agent_message` | 均可空；助手消息必须有 `task_id`，由应用层保证 | 已裁决 |
+| R3 | `agent_message.task_id` / `run_id` 可空性 | `agent_message` | 均可空；助手消息必须有 `task_id`，由应用层保证 —— **延后至 Phase 2 切片 B**（ADR-0019 R3 修订；见 ADR-0039 D3） | 已裁决（Phase 1.2 修订） |
 | R4 | `agent_task_context` 与 `agent_task` 的关系 | `agent_task_context` | **1:N** —— 同一 Task 可有多个不同 `context_type` 条目 | 已裁决 |
 | R5 | `agent_task_context` 定位与 `context_type` | `agent_task_context` | 持久化任务级上下文；与基线 §四 Harness 内存态分离 | 已裁决 · ADR-0015 四 |
 | R6 | `agent_task` / `agent_run` 错误字段形态 | 2 张表 | `error_code` 取统一错误分类枚举（含 `INTERNAL_ERROR`）；`error_message` 面向用户 | 已裁决 |
@@ -1847,7 +1847,8 @@ UNIQUE (tenant_id, tool_definition_id, department_id) WHERE department_id IS NOT
 Phase 0.5C-01 落地了首批 13 张表的 ORM 映射（ADR-0023），
 Phase 2 切片 A 补入 `runtime.session_lock`，
 Phase 2.0 前置补入 `runtime.execution_checkpoint_run_ref`，
-Phase 1.1 补入 `iam.role` / `iam.user_role`（共 **17 张**）。这一节说明
+Phase 1.1 补入 `iam.role` / `iam.user_role`，
+Phase 1.2 补入 `runtime.agent_message`（共 **18 张**）。这一节说明
 **ORM 模型与本文档描述的 DDL 是什么关系** —— 避免后续开发者误以为
 「改映射等于改表结构」。
 
@@ -1875,31 +1876,34 @@ Phase 1.1 补入 `iam.role` / `iam.user_role`（共 **17 张**）。这一节说
 - 「DDL 有而 ORM 未映射」的表 → **不失败**（分批映射的中间状态是合法的），
   仅在守卫输出中列出未映射表清单供人工对照。
 
-### 已映射的 17 张表
+### 已映射的 18 张表
 
-`runtime` 10 张（`agent_session` / `agent_task` / `agent_run` / `agent_event` /
+`runtime` 11 张（`agent_session` / `agent_message` / `agent_task` /
+`agent_run` / `agent_event` /
 `worker` / `worker_lease` / `session_lock` / `outbox_event` /
 `execution_checkpoint_ref` / `execution_checkpoint_run_ref`）、
 `iam` 4 张（`tenant` / `user` / `role` / `user_role`）、
 `app` 3 张（`agent_config` / `config_revision` / `config_snapshot`）。
 
-**其余 26 张表（`iam` 3 张、`app` 9 张、`runtime` 2 张、`approval` 4 张、
+**其余 25 张表（`iam` 3 张、`app` 9 张、`runtime` 1 张、`approval` 4 张、
 `knowledge` 7 张）尚未映射** —— 随对应业务模块落地逐张补
 （ADR-0022 D6、ADR-0023 D1）。
 
-> **口径说明**：这里的 **26** 是相对**文档定义的 43 张表**而言
-> （43 − 17 = 26）；**初始 DDL 实际落库 42 张**
+> **口径说明**：这里的 **25** 是相对**文档定义的 43 张表**而言
+> （43 − 18 = 25）；**初始 DDL 实际落库 42 张**
 > （`app.skill_definition` 按 ADR-0017 六 延后至 Phase 4），
-> 因此**已落库但未映射**的是 **25** 张。
+> 因此**已落库但未映射**的是 **24** 张。
 > 两者相差的正是 `app.skill_definition` —— 它**既未落库、也未映射**，
 > 不属于「待映射」清单里可立即开工的部分。
 >
 > `runtime.session_lock`（Session 互斥的关键表）随 **Phase 2 切片 A**
 > 补齐映射；`runtime.execution_checkpoint_run_ref` 随 **Phase 2.0 前置**
-> 补齐；`iam.role` / `iam.user_role` 随 **Phase 1.1** 补齐 —— 见
+> 补齐；`iam.role` / `iam.user_role` 随 **Phase 1.1** 补齐；
+> `runtime.agent_message` 随 **Phase 1.2** 补齐 —— 见
 > [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md)、
 > [`phase-2.0-prep-deferred-items.md`](../development/phase-2.0-prep-deferred-items.md)、
-> [`phase-1.1-iam-login-and-tokens.md`](../development/phase-1.1-iam-login-and-tokens.md)。
+> [`phase-1.1-iam-login-and-tokens.md`](../development/phase-1.1-iam-login-and-tokens.md)、
+> [`phase-1.2-session-persistence.md`](../development/phase-1.2-session-persistence.md)。
 
 ### 几条容易踩的约束
 

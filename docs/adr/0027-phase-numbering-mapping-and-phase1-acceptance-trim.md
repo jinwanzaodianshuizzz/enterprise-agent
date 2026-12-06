@@ -87,9 +87,9 @@ CLAUDE.md 的配置项清单（仍写 29 项，实际 39）与 ORM 覆盖口径
 | 子阶段 | 内容 | 状态 |
 |---|---|---|
 | **Phase 1.0** | Agent 核心执行运行时：LangGraph 集成 / Agent Engine / Agent State / 执行上下文 / LLM Adapter / `POST /api/v1/agent/execute` | ✅ 已落地 |
-| **Phase 1.1** | IAM 登录与令牌签发校验（`IdentityProvider` 的生产实现替换开发态静态实现） | ⬜ 待实施 |
-| **Phase 1.2** | Session 最小持久化：登录后建立会话、`runtime.agent_session` 落库、`thread_id` 与 `session_id` 一一对应 | ⬜ 待实施 |
-| **Phase 1.3** | 最小聊天前端：**6 项**（登录 / 会话列表 / 新建会话 / 消息发送 / Markdown 渲染 / 基础错误展示），走**同步请求-响应** | ⬜ 待实施 |
+| **Phase 1.1** | IAM 登录与令牌签发校验（`IdentityProvider` 的生产实现替换开发态静态实现） | ✅ 已落地（2026-12-06） |
+| **Phase 1.2** | Session 最小持久化：登录后建立会话、`runtime.agent_session` 落库、`thread_id` 与 `session_id` 一一对应 | ✅ 已落地（2026-12-06） |
+| **Phase 1.3** | 最小聊天前端：**6 项**（登录 / 会话列表 / 新建会话 / 消息发送 / Markdown 渲染 / 基础错误展示），走**同步请求-响应** | ✅ 已落地（2026-12-06） |
 
 **后置到 Phase 2 的两项**（原属基线 Phase 1 验收）：
 
@@ -112,6 +112,18 @@ CLAUDE.md 的配置项清单（仍写 29 项，实际 39）与 ORM 覆盖口径
 **不含** Session 并发约束（同一 Session 只允许一个活动 Run）、
 不含 `runtime.session_lock` 的互斥语义、不含 Session Manager 的状态机——
 那些属 Phase 2 的 Runtime。
+
+> **修订（2026-12-06 · ADR-0039 D2）**：本条「Phase 1.2 只做建立并持久化会话」
+> **扩展**为「建立并持久化会话**与消息历史**」—— 本阶段一并交付
+> `runtime.agent_message` 的落库能力与「发消息 = 落 user 消息 → 执行 Agent →
+> 落 assistant 消息」的同步链路。
+> **理由**：基线 §十九 Phase 1 验收第 5 条要求前端完成端到端同步链路，
+> 而前端侧必须有数据可看 —— 消息历史不落库，Phase 1.3 的「会话列表」与
+> 「消息发送」就没有落地对象。
+> **边界不变**：扩展的是**落库对象**，不是**并发语义** ——
+> `session_lock` 互斥、Session Manager 状态机、Task / Run 生命周期
+> 仍属 Phase 2。修订留痕见
+> [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D2。
 
 ### D3 —— ADR 追溯链补齐
 
@@ -174,3 +186,14 @@ CLAUDE.md 的配置项清单（仍写 29 项，实际 39）与 ORM 覆盖口径
 - **本轮未跑测试**：本 ADR 及其落地动作为**纯文档变更**，不触碰 `backend/` 下任何
   生产代码与测试代码，因此**未执行**任何测试集（`pytest` / `ruff` / `mypy` 均未跑）。
   后续如引入 CI 门禁，应把「阶段状态字段与 `README.md` 派生表一致」作为一条检查。
+
+## 修订
+
+* **2026-12-06** —— 初版裁决通过（§D1 ~ §D4）。
+* **2026-12-06** —— §D2 的「Phase 1.2 只做建立并持久化会话」经
+  [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D2
+  扩展为「建立并持久化会话**与消息历史**」；并发语义边界不变。
+* **2026-12-06** —— §D2 的子阶段状态表按实际进度更新（1.1 / 1.2 / 1.3 均已落地）；
+  Phase 1.3 的功能范围（6 项）与技术选型由
+  [ADR-0040](0040-phase-1.3-minimal-chat-frontend-stack-and-state.md) 裁决，
+  **6 项范围本身不变**。

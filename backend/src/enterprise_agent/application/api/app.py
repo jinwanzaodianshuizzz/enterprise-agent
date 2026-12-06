@@ -20,6 +20,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+# **导入即登记** —— 全部 18 张业务表进共享 MetaData。
+#
+# **为什么这里必须导入** —— 跨 Schema 外键用**字符串形式**声明，
+# 代价是「被引用的目标表必须已经登记在同一份元数据里」，
+# 否则 flush 时抛 ``NoReferencedTableError``。
+# ``runtime.agent_message`` 的外键指向 ``runtime.agent_task`` /
+# ``runtime.agent_run`` / ``runtime.agent_session`` / ``iam.tenant`` ——
+# 这四张表分属不同模块，**只有本模块**把它们整体登记进来。
+# 任何要 flush 业务表的使用方，在使用仓储**之前**都要经过这里。
+import enterprise_agent.application.orm_registry  # noqa: F401
 from enterprise_agent.application.api.errors import (
     UnhandledExceptionMiddleware,
     register_exception_handlers,
@@ -40,6 +50,8 @@ from enterprise_agent.application.iam.token_identity import (
     TokenIdentityProvider,
 )
 from enterprise_agent.application.iam.tokens import TokenIssuer
+from enterprise_agent.application.services.agent_service import AgentService
+from enterprise_agent.application.services.session_service import SessionService
 from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.harness.engine.limits import ExecutionLimits
 from enterprise_agent.harness.graph.builder import MIN_RECURSION_LIMIT, build_state_graph
@@ -337,6 +349,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 模型实现挂在状态上 —— 关闭期要释放它的 HTTP 客户端。
         app.state.chat_model = agent_runtime.chat_model
 
+        # —— 会话服务（Phase 1.2）——
+        #
+        # **需要数据库**：会话与消息要落库。数据库**未启用**时
+        # ``session_factory`` 是 ``None`` ⇒ 会话服务**不装配**
+        # （依赖注入返回 503「会话服务未装配」）。
+        #
+        # **需要身份提供方**：会话必须归属到可信身份。无身份来源时
+        # 同样**不装配** —— 装配一个必然失败的对象不如不装配。
+        if session_factory is not None and agent_runtime.identity_provider is not None:
+            app.state.session_service = SessionService(
+                session_factory=session_factory,
+                identity_provider=agent_runtime.identity_provider,
+                agent_service=AgentService(
+                    engine=agent_runtime.engine,
+                    identity_provider=agent_runtime.identity_provider,
+                ),
+            )
+        else:
+            app.state.session_service = None
+
         phase_tracker.advance(ProcessPhase.SERVING)
 
         try:
@@ -368,6 +400,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.identity_provider = None
             app.state.auth_service = None
             app.state.chat_model = None
+            app.state.session_service = None
             phase_tracker.advance(ProcessPhase.STOPPED)
 
     docs_enabled = resolved.openapi_docs_enabled

@@ -49,6 +49,8 @@
 - `0036` —— 决策型 ADR（**Accepted**），Checkpoint 引用与 Run 解耦（引用行去掉 `run_id`，Run 关系移到新表 `runtime.execution_checkpoint_run_ref`；跨 Run 复用同一个 checkpoint id 由「冲突」改为「允许」（补关联行），跨 Task 复用仍是冲突；Ports 视图字段集不变；变更走 `V0002` 版本化 SQL 并回填既有引用行）。
 - `0038` —— 决策型 ADR（**Accepted**），Task 幂等键的来源与载体（来源是**客户端**、服务端**不做任何内容派生**；载体是 `Idempotency-Key` **请求头**；格式是 UUID，非法值 → 400、缺失 → 不去重；作用域仍是 `(tenant_id, idempotency_key)`；落点是**未来的 Task 创建端点**，`POST /agent/execute` 不接）
 - `0037` —— 决策型 ADR（**Accepted**），本地登录认证与令牌契约（Phase 1.1）：登录入参为 `tenant_code` + `username` + `password`；口令哈希用标准库 PBKDF2-HMAC-SHA256 且哈希串自带算法标识；令牌为标准库实现的 HS256 JWT、载荷只放身份标识不放角色权限、校验清单九条；`EA_AUTH_*` 五项配置项与 `production` 启动期护栏；身份注入为「Bearer 令牌优先、无令牌回退开发态身份」；每次解析令牌都回查数据库；不新增任何第三方依赖）。
+- `0039` —— 决策型 ADR（**Accepted**），Phase 1.2 的 Session 持久化与消息落库：`thread_id` 与 `session_id` 取两个**不同**的 UUID 值且由应用层各自生成；Phase 1.2 扩展到 `runtime.agent_message` 落库与「发消息 = 落 user 消息 → 执行 Agent → 落 assistant 消息」的同步链路（**修订 ADR-0027 D2**）；消息的 `task_id` / `run_id` 本阶段恒为 `NULL`，ADR-0019 R3「助手消息必须有 `task_id`」**推迟到 Phase 2 切片 B** 生效；`ExecutionContext` 三个恒 `None` ID 本阶段不变；user 消息先落库（失败也留痕），模型调用在事务之外）。
+- `0040` —— 决策型 ADR（**Accepted**），Phase 1.3 最小聊天前端的技术选型与状态边界：路由用 `vue-router@4.6.5`（两条路由 + 认证守卫）；HTTP 用浏览器原生 `fetch`、**不引 `axios`**；Markdown 用 `markdown-it@15.0.3` 且 **`html: false`**（`v-html` 注入前的 XSS 底线）；**不引 `pinia`**（模块级 `ref` 组合式函数）；令牌存 **`sessionStorage`**（非 `localStorage`）并按 `savedAt + expiresIn` 判过期；会话标题**前端懒派生**（首条 user 消息，后端 `title` 留 `NULL`）；消息列表**回源重拉**、不做本地乐观拼接；前端引入 `vitest@5.1.2` + `jsdom@31.0.1`、只测纯逻辑。
 
 ## ADR 粒度阶梯（ADR-0031 D1 ~ D3）
 

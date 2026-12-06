@@ -61,6 +61,17 @@ UNIQUE (session_id) WHERE released_at IS NULL
 （ADR-0031 D3：编号空间按文档隔离）；本 ADR 保留的是上文 §一 ~ §五 的
 **理由与上下文**，以及 §七 ~ §八 的补充约定。
 
+> **修订（2026-12-06 · ADR-0039 D3）**：§2.2 汇总表的 **R3**
+> （`agent_message.task_id` / `run_id` 可空性）中「**助手消息必须有 `task_id`**」
+> 这一义务**推迟到 Phase 2 切片 B**（Task 真正产生时）生效。
+> **Phase 1.2**（消息落库的第一阶段）产出的消息，其 `task_id` / `run_id`
+> **一律为 NULL**。
+> **理由**：`runtime.agent_task.config_snapshot_id` 是 `NOT NULL` 且外键指向
+> `app.config_snapshot`，而 Phase 1.0 的模型配置来自环境变量，PG 里没有任何
+> 配置数据 —— 建不出 Task 行。**这是显式推迟，不是默默违反**。
+> 修订留痕见
+> [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D3。
+
 ### 七、`runtime.worker` 不携带 `tenant_id`
 
 Worker 是平台级资源，非租户业务数据（ADR-0015 默认项 10）。
@@ -80,3 +91,10 @@ Worker 是平台级资源，非租户业务数据（ADR-0015 默认项 10）。
 - `agent_event` 索引按 `(session_id, task_id, seq)` 建立，SSE Session 级补发不会退化为全表扫描。
 - `session_lock` 的部分唯一索引把 Session 互斥下沉到数据库，是基线 §9.2 硬性要求的直接落实。
 - `error_details` 落库需配套脱敏器 —— 该脱敏逻辑与 Tool Executor 的敏感参数脱敏（基线 §5.6 行 753）应复用同一实现。
+
+## 修订
+
+* **2026-12-06** —— 初版裁决通过（§一 ~ §八 + §2.2 R1 ~ R14）。
+* **2026-12-06** —— §2.2 **R3** 中「助手消息必须有 `task_id`」的义务经
+  [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D3
+  推迟到 **Phase 2 切片 B** 生效；Phase 1.2 产出的消息两列恒为 `NULL`。

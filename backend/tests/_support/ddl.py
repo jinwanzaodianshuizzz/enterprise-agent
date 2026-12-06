@@ -28,7 +28,7 @@ from pathlib import Path
 默认DDL路径 = 版本脚本目录 / "V0001__initial_schema.sql"
 
 _表头 = re.compile(r"^CREATE TABLE IF NOT EXISTS (\w+)\.(\w+)\s*\($")
-_列行 = re.compile(r"^ {4}(\w+)\s+([a-z]+(?:\(\d+\))?)(.*?),?$")
+_列行 = re.compile(r"^ {4}(\"?\w+\"?)\s+([a-z]+(?:\(\d+\))?)(.*?),?$")
 _约束行 = re.compile(r"^ {4}CONSTRAINT (\w+)\s+(.*?),?$")
 _主键 = re.compile(r"^PRIMARY KEY \((.*)\)$")
 _唯一 = re.compile(r"^UNIQUE \((.*)\)$")
@@ -36,7 +36,7 @@ _外键 = re.compile(
     r"^FOREIGN KEY \((.*?)\)\s+REFERENCES\s+(\S+)\s+\((.*?)\)(?:\s+ON DELETE (\w+))?$"
 )
 _检查 = re.compile(r"^CHECK \((.*)\)$")
-_取值清单 = re.compile(r"^(\w+)\s+IN\s+\((.*)\)$")
+_取值清单 = re.compile(r"^(\"?\w+\"?)\s+IN\s+\((.*)\)$")
 
 #: 循环依赖外键的**延后回填**：``ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY``。
 #:
@@ -152,7 +152,24 @@ def _解析列(raw: str, type_sql: str, tail: str) -> DdlColumn:
     默认 = re.search(r"DEFAULT\s+(.+?)(?:\s+NOT NULL)?$", tail)
     default_sql = 默认.group(1).strip() if 默认 else None
 
-    return DdlColumn(name=raw, type_sql=type_sql, nullable=nullable, default_sql=default_sql)
+    return DdlColumn(
+        name=_去引号(raw),
+        type_sql=type_sql,
+        nullable=nullable,
+        default_sql=default_sql,
+    )
+
+
+def _去引号(标识符: str) -> str:
+    """去掉标识符的**双引号** —— 解析结果按「真实列名」呈现。
+
+    PostgreSQL 里 ``"role"`` 与 ``role`` 是**同一个**列名
+    （带引号只保留大小写，此处引号内已是小写）；
+    而 ORM 侧的属性名不带引号。**不归一化**的话两侧永远对不上。
+    """
+    if len(标识符) >= 2 and 标识符.startswith('"') and 标识符.endswith('"'):
+        return 标识符[1:-1]
+    return 标识符
 
 
 def _解析检查(name: str, body: str) -> DdlCheck:
