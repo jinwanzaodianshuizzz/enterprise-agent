@@ -125,6 +125,47 @@ Ports 实现在写入时若撞唯一约束，**必须**把它翻译成该通道�
 | 按异常**文本**匹配 | 文本不是稳定契约，PostgreSQL 的措辞会随版本变化 |
 | 登记做成**幂等**（撞约束读回既有行） | ~~语义变化超出「登记引用」本身的职责（幂等键设计属独立裁决），且需要 SAVEPOINT 级别的写入技巧；本通道只保证**失败可分类**~~ —— **本行已撤销**（2026-12-06，见文末「修订」段：幂等键就是既有唯一约束，SAVEPOINT 是正确性前提而非「技巧」） |
 
+### D4 —— 执行权的校验点**落在 Runtime 侧编排层**，Ports 通道**不扩签名**
+
+> **新增**：2026-12-06（切片 B 规格评审时裁决）—— 本条**不改动 D1**：
+> Ports 签名仍然**不携带**租户 / 会话 / 执行权令牌。
+
+CLAUDE.md §5.9 要求：「Runtime 提供的事件发布、Checkpoint 等受控接口在必要时
+**校验 `fencing_token`**」；而 D1 规定 Ports 协议**不传执行权令牌** ——
+两者在 `CheckpointRefPort.register_reference` 上直接相撞。
+本条裁决：**校验点放在 Runtime 侧的编排层，不放进 Ports 签名**。
+
+- **Runtime 侧的编排层**（Worker 进程内，Runtime 组件）负责：
+  **登记与状态写入之前**先校验**执行权仍然有效**（租约未释放、未过期）——
+  校验点在**调用方**，不在被调用的 Ports 实现；
+- **Ports 实现体不感知执行权** —— `CheckpointCoordinator` 不校验
+  `fencing_token`（与它「不校验租户」同源：**身份与权限一律由服务端从数据
+  反查，不经调用方传入**）；
+- **为什么不让 Harness 传令牌** —— Harness 要拿到 `fencing_token` 就必须由
+  Worker 把它**注入进跨层上下文**，而 CLAUDE.md §5.9 明确
+  `ExecutionContext` 的字段集**恰为** `tenant_id` / `user_id` / `session_id` /
+  `task_id` / `run_id` / `roles` / `permissions` / `request_id` /
+  `conversation_metadata` —— **不含令牌**；为校验令牌而扩跨层上下文，
+  代价大于收益（令牌校验的**目的**是「过期 Worker 不得继续写入」，
+  而写入方本就是 Worker 自己）；
+- **残留窗口要说清楚** —— 「校验通过 → 租约被抢占 → 写入落下」仍存在
+  TOCTOU 窗口；收敛靠**状态机的条件更新**（旧 Worker 想写的状态迁移在
+  新 Worker 已推进后**非法**），而不是靠令牌。
+
+**替代方案与否决理由**：
+
+| 方案 | 否决理由 |
+|---|---|
+| Ports 签名加 `fencing_token` 参数 | 为一条**校验**扩跨层契约；Harness 侧还得先有令牌（`ExecutionContext` 不含它）—— 契约变宽而收益不变 |
+| Coordinator 内部查有效租约再决定 | Coordinator 因此**感知执行权**，与「租户由数据反查、不经调用方传入」的纪律分叉；且 Ports 实现要跨子包查 `worker_lease` |
+| 不校验执行权（放弃这条要求） | CLAUDE.md §5.9 的红线不能靠「Ports 不方便」绕开 —— 校验点挪到编排层即可 |
+
+**切片 C 的复核触发条件（非开放问题）** —— 切片 C 接入 Checkpointer 后，
+Checkpoint 登记的**语义**会从「登记一条引用」变成「登记一条**与 Checkpointer
+实际状态对照**的引用」。届时**复核**：该对照是否要求 Ports 签名携带
+Checkpointer 侧标识（`checkpoint_id` 已在签名里）；**若复核结论为「不需要」，
+本条即为终局**，不需要再动 Ports 契约。
+
 ## 影响
 
 - **Ports 通道有了一条完整的边界契约** —— 会话怎么来、失败怎么表达，
@@ -140,6 +181,9 @@ Ports 实现在写入时若撞唯一约束，**必须**把它翻译成该通道�
   **另一个**执行尝试」这一种含义；
 - **`runtime/errors.py` 的落位判据保持自洽** —— 它只放不跨层的异常，
   判据与内容仍一一对应；
+- **执行权的校验点已归位**（D4）—— 「过期 Worker 不得继续写入」这条红线
+  由 **Runtime 侧编排层**（Worker 在登记与写入前校验租约有效性）承担，
+  **Ports 签名不变宽**；跨层上下文与 Ports 契约都**不承载令牌**；
 - **无数据库 Schema 变更、无新依赖、无新配置项** —— 纯契约裁决；
   落地由切片 A 的实现与文档回填承担。
 
@@ -155,6 +199,9 @@ Ports 实现在写入时若撞唯一约束，**必须**把它翻译成该通道�
 6. `docs/development/phase-2.0a-runtime-orchestration.md` 与
    `phase-2.0a-runtime-orchestration-tickets.md` —— 规格与票据回填本裁决。
 7. `docs/adr/README.md` —— 索引补录 `0033`。
+8. `docs/development/phase-2.0b-runtime-message-and-execution.md` 与
+   `phase-2.0b-runtime-message-and-execution-tickets.md` —— 切片 B 规格与票据
+   回填 **D4**（执行权校验点落在 Runtime 侧编排层，Ports 签名不变宽）。
 
 ## 修订
 

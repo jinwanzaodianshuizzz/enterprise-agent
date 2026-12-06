@@ -314,10 +314,15 @@ apps/agent_worker/main.py
   ├─ 申请 Lease（拿 fencing_token）
   ├─ 状态闸门：Run 已是 RUNNING / 终态 → **不重复执行**，直接 ACK
   ├─ 推进 Run → RUNNING
+  ├─ **校验租约仍然有效**（D13）—— 失权即放弃执行
   ├─ 调 Harness 执行（切片 B 不接 Checkpointer）
   ├─ 回写 Run / Task 终态（带执行权校验，§10.3）
   └─ ACK
 ```
+
+> **一道校验覆盖两处写入** —— 「租约有效性」在**执行前**校验一次，
+> 其效力覆盖该次执行期间的**全部** Runtime 写入：状态回写，以及执行过程中
+> Harness 经 Ports 做的 Checkpoint 登记（ADR-0033 D4）。
 
 ### 9.3 事务边界
 
@@ -410,11 +415,18 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 只能靠**执行权在执行前有效**这一条（CL 明确「执行副作用」由 fencing 语义约束，
 而 fencing 的落点在 lease 的 token 校验）。
 
-> **挂账（见 §16.2）** —— 「Checkpoint 登记的 fencing 校验」与
-> 「Ports 通道是否传递 `fencing_token`」是**跨 ADR 的张力**
+> **执行权校验点的落位（已裁决 · 2026-12-06）** —— 「Checkpoint 登记的
+> fencing 校验」与「Ports 通道是否传递 `fencing_token`」曾是**跨 ADR 的张力**
 > （ADR-0033 D1 明确 Ports 签名**不传执行权令牌**，而 CLAUDE.md §5.9 要求
 > 「Runtime 提供的 Checkpoint 等受控接口**在必要时校验** `fencing_token`」）。
-> **本切片不裁决**，挂账到切片 C（接 Checkpointer 时一并处理）。
+> **已裁决**（[ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+> **D4**）：**校验点落在 Runtime 侧编排层** —— Worker 在**登记与状态写入之前**
+> 先校验租约有效性；**Ports 签名不变宽**，`CheckpointCoordinator` 不感知执行权
+> （与它「租户由数据反查」同源）。
+> **切片 C 的复核触发条件**（非开放问题）：接 Checkpointer 后，登记语义从
+> 「登记一条引用」变成「登记一条**与 Checkpointer 实际状态对照**的引用」，
+> 届时复核该对照是否要求 Ports 携带 Checkpointer 侧标识；
+> **若结论为「不需要」，即为终局**。
 
 ### 10.4 心跳与失联
 
@@ -525,6 +537,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D10** | **Task 级业务幂等键继续挂账**（独立立项）—— `create_task` 的 `idempotency_key` 参数位**保持被忽略**，且不再标「切片 B 填充」 | 规格 §10.3 |
 | **D11** | **Worker 角色不含 Scheduler / Maintenance Worker**；失联 Worker 的**批量回收**属切片 D，本切片只做进程内判定 | 切片划分 |
 | **D12** | **Checkpointer 不接入**；Worker 执行不写 `execution_checkpoint_ref` | 切片 C 边界 |
+| **D13** | **执行权校验点落在 Runtime 侧编排层** —— Worker 在**登记与状态写入之前**校验租约有效性；**Ports 签名不变宽**，`CheckpointCoordinator` 不感知执行权 | ADR-0033 D4；CLAUDE.md §5.9 |
 
 ---
 
@@ -589,7 +602,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | 不给 `agent_task` / `agent_run` 加 `fencing_token` 列 | §10.3 D6 —— 租约有效性是等价判据 |
 | 不加 `outbox_event.claimed_by` / `claimed_at` 认领列 | §8.2 D3 —— `SKIP LOCKED` 足够 |
 | 不实现消息注册表 / 消息路由的抽象基类 | 只有一种消息（`TASK_CREATED`），不做「为将来准备」的设计 |
-| 不裁决「Ports 通道是否传递 `fencing_token`」 | 跨 ADR 张力（ADR-0033 D1 vs CLAUDE.md §5.9）→ 挂账到切片 C |
+| 不扩 Ports 签名去传 `fencing_token` | **已裁决（ADR-0033 D4）** —— 校验点落在 Runtime 侧编排层（Worker 登记与写入前校验租约有效性）；切片 C 只做一次**复核**（§10.3） |
 | 不把 `aio_pika` 的类型放进 `runtime/ports/` 的 DTO | 跨层契约不承载基础设施类型（CLAUDE.md §3） |
 
 ---
@@ -621,5 +634,10 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
   `TaskManager.create_task` 的 `message_contract` 参数位（§7 填充消息契约）、
   `outbox_event` 的业务幂等约束位（§7.2）、`RuntimeExecutionContext` 的
   `task_id` / `run_id` / `attempt` / `fencing_token` 四个字段（§9.2 / §10.2 首次有生产者）。
-- **待评审时需要重点看的三处** —— D3（publish 与标记同事务的取舍）、
-  D6（状态写入的执行权校验不靠 Schema）、§10.3 末尾的**跨 ADR 挂账**。
+- **裁决状态（2026-12-06）** —— 本规格的 D1 ~ D13 **已逐条裁决采纳**，
+  架构裁决落在 [ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)
+  （Accepted）与 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+  **D4**（执行权校验点的落位）。**票据 `EA-2B0-T01 ~ T10` 尚未开始**——
+  实施是下一步（按用户指示，本轮**只裁决、不开发**）。
+- **实施时需要重点看的三处** —— D3（publish 与标记同事务的取舍）、
+  D6（状态写入的执行权校验不靠 Schema）、D13（登记前同样校验租约有效性）。

@@ -384,6 +384,9 @@
   推进 `RUNNING` 用**条件 UPDATE**（`WHERE status='PENDING'`），
   受影响行数为 0 → 别人抢先 → 不执行；
 - **状态回写前校验租约有效性**（§10.3 D6）；
+- **执行前同样校验租约有效性**（D13）—— 失权即放弃执行；这一道校验覆盖
+  该次执行期间的**全部** Runtime 写入（状态回写 + Harness 经 Ports 做的
+  Checkpoint 登记），**Ports 签名不变宽**（ADR-0033 D4）；
 - **不接 Checkpointer**、**不写** `execution_checkpoint_ref`（切片 C）；
 - **优雅停机**：SIGTERM → 停止取新消息 → 跑完在途 → 释放租约 → 关连接；
 - **不引入 Scheduler / Maintenance Worker**（切片 D）。

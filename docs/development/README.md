@@ -124,15 +124,20 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 具体类型清单）已由以下两份文档裁决：
 
 - 规格：[`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)
-  （§14 实施决策清单 D1 ~ D12）
-- 裁决：[ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)（**待评审**）
+  （§14 实施决策清单 D1 ~ D13）
+- 裁决：[ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)
+  （**Accepted**，2026-12-06）+ [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
+  **D4**（执行权校验点的落位 —— 校验点落在 Runtime 侧编排层，Ports 签名不变宽）
 
 票据：[`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
 （`EA-2B0-T01 ~ T10`，全部未开始）。
 
-> **取舍来源** —— 2026-12-06 `/grill-me` 一轮：①切片 B 规格列为下一步；
-> ②「outbox 业务幂等约束」**并入切片 B**（真实消费场景在切片 B 才存在），
-> 不单独立项；③「Task 级业务幂等键」**继续挂账**（独立立项）。
+> **取舍与裁决来源** —— 2026-12-06 `/grill-me` 一轮 + 用户裁决：
+> ①切片 B 规格列为下一步；②「outbox 业务幂等约束」**并入切片 B**
+> （真实消费场景在切片 B 才存在），不单独立项；③「Task 级业务幂等键」
+> **继续挂账**（独立立项）；④ADR-0034 的 D1 ~ D6 **逐条裁决采纳**；
+> ⑤规格 §10.3 末尾那处**跨 ADR 挂账**（Ports 是否传 `fencing_token`）
+> **收口为 ADR-0033 D4**。
 
 ### Phase 2 关键技术事实（已核实）
 
@@ -192,7 +197,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
-| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已就绪，待实施**（2026-12-06） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034（待评审） |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，待实施**（2026-12-06） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 
 **没有独立阶段文档的子阶段**（以产出物作为阶段产物，追溯链不断裂）：
 

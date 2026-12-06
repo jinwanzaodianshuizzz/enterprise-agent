@@ -1,6 +1,6 @@
 # ADR-0034：Runtime 消息契约、队列拓扑与 RabbitMQ 接入
 
-- **状态**：待评审（随 Phase 2.0b 切片 B 落地）
+- **状态**：Accepted（2026-12-06 项目负责人裁决，随 Phase 2.0b 切片 B 落地）
 - **日期**：2026-12-06
 - **来源**：[ADR-0029](0029-phase-2-slicing-and-key-choices.md) §D4（**明确不裁决**的四项：
   RabbitMQ 版本约束、队列拓扑细节与死信策略、`EA_RABBITMQ_*` 配置项清单、
@@ -160,10 +160,13 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
   消费端因此**必须**幂等；
 - **无新依赖之外的代价** —— 新增 `aio-pika` 一个生产依赖；配置项 39 → 52；
   `outbox_event` 一处 DDL 变更（版本化脚本）；
-- **挂账（不在本 ADR 裁决）** —— 「Ports 通道是否传递 `fencing_token`」
+- **挂账项已收口** —— 「Ports 通道是否传递 `fencing_token`」这一跨 ADR 张力
   （ADR-0033 D1 明确 Ports 签名**不传执行权令牌**，而 CLAUDE.md §5.9 要求
   「Runtime 提供的 Checkpoint 等受控接口**在必要时校验** `fencing_token`」）
-  —— 挂账到切片 C（接 Checkpointer 时一并处理）。
+  **已裁决** —— 见 [ADR-0033](0033-runtime-ports-session-and-error-contract.md)
+  **D4**：**校验点落在 Runtime 侧编排层**（Worker 在登记与写入前校验租约有效性），
+  **Ports 签名不变宽**；切片 C 只在接 Checkpointer 后做一次**复核**
+  （复核触发条件见 ADR-0033 D4 末段）。
 
 ## 落地动作
 
@@ -180,3 +183,12 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
 9. `backend/scripts/sql/V0002__*.sql` —— Schema 变更（D5）。
 10. `docs/adr/README.md` —— 索引补录 `0034`。
 11. `docs/development/README.md` —— 台账补记切片 B 规格与本裁决。
+
+## 修订
+
+- **2026-12-06 · 状态转为 Accepted** —— D1 ~ D6 逐条由项目负责人裁决采纳。
+  同日，规格 §10.3 末尾那处**跨 ADR 挂账**（「Ports 通道是否传递
+  `fencing_token`」）**一并收口** —— 裁决落在
+  [ADR-0033](0033-runtime-ports-session-and-error-contract.md) **D4**
+  （校验点落在 Runtime 侧编排层，Ports 签名不变宽）；本 ADR 的 D1 ~ D6
+  **均未因此改变**。
