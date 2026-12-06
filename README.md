@@ -102,14 +102,14 @@ enterprise-agent/
 | 工程前置 | Phase 0.7-01 | 应用健康检查与基础设施就绪状态管理 | **已完成** |
 | **Phase 1** | **Phase 1.0** | Agent 核心执行运行时（LangGraph / Agent Engine / Agent State / 执行上下文 / `POST /api/v1/agent/execute`） | **已落地** |
 | **Phase 1** | Phase 1.1 | IAM 登录与令牌签发校验 | **已落地** |
-| **Phase 1** | Phase 1.2 | Session 最小持久化 | 未开始 |
+| **Phase 1** | Phase 1.2 | Session 与消息持久化（`POST /api/v1/sessions` / `GET /api/v1/sessions` / `GET /api/v1/sessions/{session_id}/messages` / `POST /api/v1/sessions/{session_id}/messages`） | **已落地** |
 | **Phase 1** | Phase 1.3 | 最小聊天前端（6 项，同步请求-响应） | 未开始 |
 | **Phase 2** | **Phase 2.0 前置** | 三项待决项收口（Task 业务幂等键 / Checkpoint 引用与 Run 解耦 / `frontend/` 骨架） | **已落地** |
 | **Phase 2** | **Phase 2.0a** | 切片 A · Runtime 编排内核（Runtime Ports / Session·Task·Run Manager / `session_lock` / Checkpoint Coordinator） | **已落地** |
 | **Phase 2** | **Phase 2.0b** | 切片 B · 消息与执行（RabbitMQ 接入 / Outbox Publisher / Agent Worker / Lease·Heartbeat·Fencing） | 未开始（规格已就绪） |
 | Phase 2 – 7 | — | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 进行中 |
 
-> **基线 Phase 1 尚未完成**：4 个子阶段中仅 Phase 1.0 落地。
+> **基线 Phase 1 尚未完成**：4 个子阶段中 Phase 1.0 / 1.1 / 1.2 已落地，Phase 1.3 待实施。
 > Phase 1.0 与基线 Phase 1 **不是同一件事**（见
 > [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) D1 / D2）。
 > 聊天前端的「SSE 流式接收」与「生成中断」两项后置 Phase 2。

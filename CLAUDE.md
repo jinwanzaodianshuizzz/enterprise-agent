@@ -196,10 +196,12 @@ Phase 1 **增加最小可用聊天前端**（Vue 3 + TypeScript + Element Plus�
 - 会话列表
 - 新建会话
 - 消息发送
-- SSE 流式接收
 - Markdown 消息渲染
-- 中断生成
 - 基础错误展示
+
+**收敛口径** —— 「SSE 流式接收」与「中断生成」**两项后置 Phase 2 切片 C**
+（流式与可观测），Phase 1.3 只做**同步请求-响应**的最小聊天前端
+（与 ADR-0027 D2 的 Phase 1 验收裁剪一致）。
 
 Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 
@@ -412,12 +414,13 @@ Phase 1.1 新增 5 项 `EA_AUTH_*`）：
 `EA_CORS_ALLOW_CREDENTIALS=true` 同时出现，**禁止**显式开启 OpenAPI 文档。
 
 **ORM 覆盖口径**：`scripts/init_db.sql` 落库 **42 张表**（DDL 设计 43 张，
-`app.skill_definition` 有意延后至 Phase 4），**ORM 只映射 17 张**
-（`runtime/` 10 张 + `application/iam/` 4 张 + `application/config/` 3 张）。
-其余 25 张按需映射 —— **`runtime.session_lock`**（Session 互斥的关键表）
+`app.skill_definition` 有意延后至 Phase 4），**ORM 只映射 18 张**
+（`runtime/` 11 张 + `application/iam/` 4 张 + `application/config/` 3 张）。
+其余 24 张按需映射 —— **`runtime.session_lock`**（Session 互斥的关键表）
 已随 Phase 2 切片 A 补齐，`runtime.execution_checkpoint_run_ref`
 （Checkpoint 引用与 Run 解耦的关联表）随 Phase 2.0 前置补齐，
-`iam.role` / `iam.user_role` 随 Phase 1.1（读取用户角色）补齐。
+`iam.role` / `iam.user_role` 随 Phase 1.1（读取用户角色）补齐，
+`runtime.agent_message` 随 Phase 1.2（消息落库）补齐。
 逐表口径见
 [`docs/database/database-design.md`](docs/database/database-design.md)。
 
@@ -426,13 +429,21 @@ Phase 1.1 新增 5 项 `EA_AUTH_*`）：
 `langgraph`（锁 1.2.25）/ `langchain-core`（锁 1.9.0）/ `httpx`（版本约束 `>=0.29`）。
 **尚未引入**：`aio-pika` / `langfuse` / `pymilvus` / `minio` —— 随各自模块接入逐个落地。
 
-**当前对外端点**（两个）：
+**当前对外端点**（六个）：
 
 * `POST {EA_API_PREFIX}/agent/execute` —— 同步执行一次 Agent 交互，
   请求体只有 `query`（必填）与 `metadata`（可选），**不含任何身份字段**；
 * `POST {EA_API_PREFIX}/auth/login` —— 本地登录并签发令牌，
   请求体只有 `tenant_code` / `username` / `password`
-  （**租户编码必填** —— 用户名只在租户内唯一）。
+  （**租户编码必填** —— 用户名只在租户内唯一）；
+* `POST {EA_API_PREFIX}/sessions` —— 建立会话并落库（**201**）；
+* `GET {EA_API_PREFIX}/sessions` —— 列出当前身份可见的会话（按最近活跃倒序）；
+* `GET {EA_API_PREFIX}/sessions/{session_id}/messages` —— 取消息历史（按 `seq` 升序）；
+* `POST {EA_API_PREFIX}/sessions/{session_id}/messages` —— 发消息
+  （落 user 消息 → 同步执行 → 落 assistant 消息）。
+
+**会话相关端点一律不含身份字段** —— 租户与创建者由**服务端解析的身份**注入
+（与 `POST /agent/execute` 同一纪律）。
 
 错误契约见 [`docs/api/http-error-envelope.md`](docs/api/http-error-envelope.md)。
 
@@ -461,6 +472,8 @@ Phase 1.1 新增 5 项 `EA_AUTH_*`）：
 | Phase 0.6-01 | 基础设施资源生命周期 | `docs/development/phase-0.6-01-infrastructure-lifecycle.md` |
 | Phase 0.7-01 | 健康检查与就绪状态 | [ADR-0025](docs/adr/0025-health-check-readiness-model.md) |
 | Phase 1.0 | Agent 核心执行运行时 | [ADR-0026](docs/adr/0026-agent-core-runtime-phase-1.0.md) |
+| Phase 1.1 | IAM 登录与令牌 | [`docs/development/phase-1.1-iam-login-and-tokens.md`](docs/development/phase-1.1-iam-login-and-tokens.md) · [ADR-0037](docs/adr/0037-local-authentication-and-token-contract.md) |
+| Phase 1.2 | Session 与消息持久化 | [`docs/development/phase-1.2-session-persistence.md`](docs/development/phase-1.2-session-persistence.md) · [ADR-0039](docs/adr/0039-phase-1.2-session-persistence-and-message-persistence.md) |
 | Phase 2.0a | Phase 2 切片 A（Runtime 编排内核） | [`docs/development/phase-2.0a-runtime-orchestration.md`](docs/development/phase-2.0a-runtime-orchestration.md) · [ADR-0032](docs/adr/0032-runtime-orchestration-state-and-concurrency-contract.md) · [ADR-0033](docs/adr/0033-runtime-ports-session-and-error-contract.md) |
 | — | 阶段编号映射与 Phase 1 验收裁剪 | [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) |
 | — | CI 门禁与文档一致性守护 | [ADR-0028](docs/adr/0028-ci-gate-and-doc-consistency-guard.md) |

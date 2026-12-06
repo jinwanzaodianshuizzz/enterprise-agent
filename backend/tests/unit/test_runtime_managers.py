@@ -46,6 +46,11 @@ from .._support.imports import 收集导入
 pytestmark = pytest.mark.unit
 
 #: 规格 §9.1 的方法集 —— **抄本**（不 import 任何实现来生成期望）。
+#:
+#: ``SessionManager`` 的四个 Phase 1.2 方法（``find_visible`` /
+#: ``list_visible`` / ``count_visible`` / ``touch``）来自
+#: [ADR-0039](../../../docs/adr/0039-phase-1.2-session-persistence-and-message-persistence.md)
+#: D2 —— 该 ADR 已把 Phase 2.0a 规格 §9.1 的表格同步更新。
 期望方法集: dict[type[Any], set[str]] = {
     SessionManager: {
         "create_session",
@@ -53,6 +58,11 @@ pytestmark = pytest.mark.unit
         "acquire_session_lock",
         "renew_session_lock",
         "release_session_lock",
+        # —— Phase 1.2（ADR-0039 D2）增补：会话列表与归属校验 ——
+        "find_visible",
+        "list_visible",
+        "count_visible",
+        "touch",
     },
     TaskManager: {
         "create_task",

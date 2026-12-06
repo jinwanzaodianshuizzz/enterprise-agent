@@ -98,6 +98,88 @@ class SessionManager:
         """
         return await self._sessions.find_by_thread_id(session, thread_id)
 
+    async def find_visible(
+        self,
+        session: AsyncSession,
+        *,
+        session_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID | None,
+    ) -> SessionRecord | None:
+        """按主键查找**当前身份可见**的会话（Phase 1.2 · EA-1120-T04）。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param session_id: 会话主键。
+        :param tenant_id: 当前身份的租户标识。
+        :param user_id: 当前身份的用户标识 —— 可空。
+        :return: 会话的领域值对象；不存在或不可见时返回 ``None``。
+        """
+        return await self._sessions.find_by_id_for_owner(
+            session,
+            session_id=session_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+
+    async def list_visible(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID | None,
+        limit: int,
+        offset: int,
+    ) -> list[SessionRecord]:
+        """列出当前身份可见的会话（按 ``updated_at`` 倒序）。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 当前身份的租户标识。
+        :param user_id: 当前身份的用户标识 —— 可空。
+        :param limit: 返回条数上限。
+        :param offset: 跳过条数。
+        :return: 会话的领域值对象列表。
+        """
+        return await self._sessions.list_by_tenant(
+            session,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def count_visible(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID | None,
+    ) -> int:
+        """统计当前身份可见的会话总数。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 当前身份的租户标识。
+        :param user_id: 当前身份的用户标识 —— 可空。
+        :return: 会话总数。
+        """
+        return await self._sessions.count_by_tenant(
+            session,
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+
+    async def touch(
+        self,
+        session: AsyncSession,
+        session_id: uuid.UUID,
+    ) -> bool:
+        """刷新会话的 ``updated_at``（追加消息后调用）。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param session_id: 会话主键。
+        :return: 确实刷新了时为 ``True``。
+        """
+        return await self._sessions.touch(session, session_id)
+
     async def acquire_session_lock(
         self,
         session: AsyncSession,

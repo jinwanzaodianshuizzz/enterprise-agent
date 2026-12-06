@@ -44,6 +44,7 @@ from enterprise_agent.runtime.checkpoint.models import (
     ExecutionCheckpointRunRef,
 )
 from enterprise_agent.runtime.event.models import AgentEvent
+from enterprise_agent.runtime.message.models import AgentMessage
 from enterprise_agent.runtime.outbox.models import OutboxEvent
 from enterprise_agent.runtime.run.models import AgentRun
 from enterprise_agent.runtime.session.models import AgentSession, SessionLock
@@ -63,7 +64,8 @@ pytestmark = pytest.mark.unit
 
 #: 已映射表清单（首批 13 张 + 切片 A 增补的 ``runtime.session_lock``
 #: + Phase 2.0 前置增补的 ``runtime.execution_checkpoint_run_ref``
-#: + Phase 1.1 增补的 ``iam.role`` / ``iam.user_role`` = **17 张**）。
+#: + Phase 1.1 增补的 ``iam.role`` / ``iam.user_role``
+#: + Phase 1.2 增补的 ``runtime.agent_message`` = **18 张**）。
 #:
 #: 首批 13 张的来源：Spec D5 + 裁决 —— 因 ``agent_task`` / ``agent_run`` 的 FK
 #: 指向 ``app.config_snapshot`` / ``app.config_revision``，追加 3 张 app 表，
@@ -73,6 +75,8 @@ pytestmark = pytest.mark.unit
 #: ADR-0036 D8 增补（Checkpoint 引用与 Run 解耦的关联表）。
 #: 第 16 / 17 张 ``iam.role`` / ``iam.user_role`` 由 Phase 1.1 ·
 #: ADR-0037 D12 增补（读取用户的角色编码）。
+#: 第 18 张 ``runtime.agent_message`` 由 Phase 1.2 · ADR-0039 D2 增补
+#: （消息历史落库）。
 首批映射表 = (
     "iam.tenant",
     "iam.user",
@@ -83,6 +87,7 @@ pytestmark = pytest.mark.unit
     "runtime.agent_task",
     "runtime.agent_run",
     "runtime.agent_event",
+    "runtime.agent_message",
     "runtime.worker",
     "runtime.worker_lease",
     "runtime.execution_checkpoint_ref",
@@ -99,6 +104,7 @@ pytestmark = pytest.mark.unit
     "enterprise_agent.application.iam.models",
     "enterprise_agent.runtime.checkpoint.models",
     "enterprise_agent.runtime.event.models",
+    "enterprise_agent.runtime.message.models",
     "enterprise_agent.runtime.outbox.models",
     "enterprise_agent.runtime.run.models",
     "enterprise_agent.runtime.session.models",
@@ -124,6 +130,7 @@ _模型与表名: dict[str, Any] = {
     "runtime.agent_task": AgentTask,
     "runtime.agent_run": AgentRun,
     "runtime.agent_event": AgentEvent,
+    "runtime.agent_message": AgentMessage,
     "runtime.worker": Worker,
     "runtime.worker_lease": WorkerLease,
     "runtime.execution_checkpoint_ref": ExecutionCheckpointRef,
@@ -215,7 +222,7 @@ def test_ddl中其余表一张都没被映射(ddl表: dict[str, DdlTable]) -> No
     ``knowledge.*`` / 其余 ``runtime.*`` 表）。
 
     期望值由「DDL 表集合 − 已映射清单」得出 —— DDL 有 42 张表，
-    已映射 17 张，其余 25 张一张都不能多。
+    已映射 18 张，其余 24 张一张都不能多。
     """
     实际 = set(metadata.tables.keys())
     其余 = set(ddl表.keys()) - set(首批映射表)
@@ -231,7 +238,7 @@ def test_模型模块清单与映射表数量一致() -> None:
     配合 :func:`test_映射表集合恰好等于已映射清单` 形成双向约束：
     清单少一个模块 → 表集合少一张表 → 失败。
     """
-    assert len(模型模块) == 9
+    assert len(模型模块) == 10
     assert len(metadata.tables) == len(首批映射表)
 
 

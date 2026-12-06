@@ -47,6 +47,12 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+# **导入即登记** —— 全部 18 张业务表进共享 MetaData（详见
+# ``enterprise_agent.application.orm_registry`` 的模块说明）。
+# Worker 进程会写 Task / Run / Session 等表，**必须**先登记 ——
+# 跨 Schema 外键的目标表不在元数据里时，flush 会抛
+# ``NoReferencedTableError``。
+import enterprise_agent.application.orm_registry  # noqa: F401
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager

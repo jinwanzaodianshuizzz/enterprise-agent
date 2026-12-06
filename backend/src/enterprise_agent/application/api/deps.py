@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.application.iam.auth_service import AuthService
 from enterprise_agent.application.iam.identity import IdentityProvider
+from enterprise_agent.application.services.session_service import SessionService
 from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
@@ -323,6 +324,24 @@ def get_identity_provider(request: Request) -> IdentityProvider:
     return provider
 
 
+def get_session_service(request: Request) -> SessionService:
+    """取出当前应用实例的会话服务。
+
+    **取不到 → 503** —— 会话服务依赖数据库（会话工厂）与身份提供方，
+    两者任一不可用都会让它无法工作（部署形态，不是代码缺陷）。
+
+    :param request: 当前请求。
+    :raises DependencyUnavailableError: 会话服务未装配（503）。
+    """
+    service: SessionService | None = getattr(request.app.state, "session_service", None)
+    if service is None:
+        raise DependencyUnavailableError(
+            "会话服务未装配，相关能力当前不可用",
+            details={"reason": "session_service_not_assembled"},
+        )
+    return service
+
+
 __all__ = [
     "get_agent_engine",
     "get_auth_service",
@@ -336,5 +355,6 @@ __all__ = [
     "get_redis_resource",
     "get_request_id",
     "get_session_factory",
+    "get_session_service",
     "get_settings",
 ]

@@ -18,7 +18,7 @@ from collections.abc import Iterator
 import psycopg
 import pytest
 
-# —— 显式导入清单（已映射的 17 张表）——
+# —— 显式导入清单（已映射的 18 张表）——
 from enterprise_agent.application.config.models import (  # noqa: F401
     AgentConfig,
     ConfigRevision,
@@ -30,6 +30,7 @@ from enterprise_agent.runtime.checkpoint.models import (  # noqa: F401
     ExecutionCheckpointRef,
 )
 from enterprise_agent.runtime.event.models import AgentEvent  # noqa: F401
+from enterprise_agent.runtime.message.models import AgentMessage  # noqa: F401
 from enterprise_agent.runtime.outbox.models import OutboxEvent  # noqa: F401
 from enterprise_agent.runtime.run.models import AgentRun  # noqa: F401
 from enterprise_agent.runtime.session.models import AgentSession  # noqa: F401
@@ -40,8 +41,9 @@ from .orm_guard import CatalogSnapshot, build_snapshot, compare_orm_with_catalog
 
 pytestmark = [pytest.mark.integration, pytest.mark.database]
 
-#: 已映射的 **17 张**表（首批 13 张 + ``runtime.session_lock``
-#: + ``runtime.execution_checkpoint_run_ref`` + ``iam.role`` / ``iam.user_role``）。
+#: 已映射的 **18 张**表（首批 13 张 + ``runtime.session_lock``
+#: + ``runtime.execution_checkpoint_run_ref`` + ``iam.role`` / ``iam.user_role``
+#: + ``runtime.agent_message``）。
 EXPECTED_TABLES = frozenset(
     {
         "iam.tenant",
@@ -53,6 +55,7 @@ EXPECTED_TABLES = frozenset(
         "runtime.agent_task",
         "runtime.agent_run",
         "runtime.agent_event",
+        "runtime.agent_message",
         "runtime.worker",
         "runtime.worker_lease",
         "runtime.execution_checkpoint_ref",
@@ -75,8 +78,8 @@ def snapshot(database_url: str) -> Iterator[CatalogSnapshot]:
         连接.close()
 
 
-def test_已映射表集合恰好17张() -> None:
-    """ORM 映射的表集合**恰好**等于已映射清单（17 张）。"""
+def test_已映射表集合恰好18张() -> None:
+    """ORM 映射的表集合**恰好**等于已映射清单（18 张）。"""
     实际 = frozenset(f"{表.schema}.{表.name}" for 表 in metadata.tables.values())
     assert 实际 == EXPECTED_TABLES
 
@@ -181,4 +184,6 @@ def test_未映射表清单可输出(snapshot: CatalogSnapshot) -> None:
     已映射 = frozenset(f"{表.schema}.{表.name}" for 表 in metadata.tables.values())
     未映射 = sorted(snapshot.tables - 已映射)
     assert 未映射, "库里应有未映射的表"
-    assert "runtime.agent_message" in 未映射
+    # ``runtime.agent_message`` 已于 Phase 1.2 映射 —— 不再是未映射表。
+    assert "runtime.agent_message" not in 未映射
+    assert "runtime.agent_task_context" in 未映射
