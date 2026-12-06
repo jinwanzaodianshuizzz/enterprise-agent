@@ -40,6 +40,7 @@ __all__ = [
     "InvalidStateTransitionError",
     "SessionLockedError",
     "TaskIdempotencyConflictError",
+    "TaskMessageContractMismatchError",
 ]
 
 #: 受状态机管辖的实体类型。
@@ -151,6 +152,64 @@ class TaskIdempotencyConflictError(EnterpriseAgentError):
             message
             if message is not None
             else "Task 业务幂等键冲突",
+            details=merged_details,
+        )
+
+
+class TaskMessageContractMismatchError(EnterpriseAgentError):
+    """调用方传入的消息契约与本次调用上下文**不一致** —— 调用方 bug。
+
+    **何时抛**（Phase 2.0b · EA-2B0-T11）：``create_task`` 收到显式的
+    消息契约，但契约里的 ``tenant_id`` / ``session_id`` 与本次调用的
+    入参**不是同一个**。
+
+    **为什么必须报错而不是「以入参为准静默覆盖」** —— 静默覆盖会让调用方
+    的错误**无声消失**：调用方以为自己发的是 A 会话的事件，实际发出去的是
+    B 会话的。消息被 Worker 消费时才会暴露出「事件指向的会话不对」，
+    而那时已经跨了进程、跨了队列，排查成本高一个量级。
+    **失败要发生在写入之前** —— 报错发生在 Task 落库之前，事务干净。
+
+    **``task_id`` 不在此列** —— Task 的 ID 是**入库后**才有的（UUIDv7
+    由 ORM 的 ``default`` 在 flush 时生成），调用方**不可能**提前知道，
+    因此契约里的 ``task_id`` 一律以实际建出的 Task 为准。
+
+    **诊断字段**：``field``（不一致的字段名）/ ``given`` / ``expected``
+    —— 全部进 ``details``。
+    """
+
+    code = "TASK_MESSAGE_CONTRACT_MISMATCH"
+    category = ErrorCategory.VALIDATION_ERROR
+
+    def __init__(
+        self,
+        *,
+        field: Literal["tenant_id", "session_id"],
+        given: str,
+        expected: str,
+        message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造消息契约不一致异常。
+
+        :param field: 不一致的字段名 —— ``"tenant_id"`` 或 ``"session_id"``。
+        :param given: 调用方传入的值。
+        :param expected: 本次调用期望的值。
+        :param message: 覆盖默认的面向调用方安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        # 必填字段最后写入 —— 附加诊断信息不得覆盖它们。
+        merged_details.update(
+            {
+                "field": field,
+                "given": given,
+                "expected": expected,
+            }
+        )
+        super().__init__(
+            message
+            if message is not None
+            else "消息契约与本次调用上下文不一致",
             details=merged_details,
         )
 

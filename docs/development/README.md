@@ -35,7 +35,7 @@
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
-| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | 🔶 第 1、2 轮已落地（T01 / T02 / T04 / T06 / T03 / T05，2026-12-06）；余 **5** 票待实施（T07 / T08 / T09 / T10 / **T11**） |
+| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | 🔶 第 1、2、3 轮已落地（T01 / T02 / T04 / T06 / T03 / T05 / **T11**，2026-12-06）；余 **4** 票待实施（T07 / T08 / T09 / T10） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -170,6 +170,25 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 **验收项裁剪（勿误读为已满足）** —— 规格 §15.2 的 **A3 / A4**
 （投递往返、真并发抢占）在本轮由**假端口 + 真实 PostgreSQL** 覆盖，
 **真实 Broker 往返**（`rabbitmq-test` 实例）属 **T09**。
+
+### Phase 2.0b · 切片 B · 第 3 轮（T11 · 生产者侧 · 2026-12-06）
+
+切片 B 的**第 3 轮**（T11）实施完毕 —— Outbox Pattern 的**前半段**闭合：
+
+| 票 | 内容 | 落点 |
+|---|---|---|
+| `EA-2B0-T11` | `create_task` **同事务**登记 Outbox 事件（事件 ID 预分配 + 幂等命中不发事件） | `runtime/task/manager.py` + `runtime/outbox/repository.py` |
+
+**本轮的三处实现口径** —— 契约的 `task_id` 一律以**实际建出的 Task** 为准
+（调用方不可能提前知道）；`tenant_id` / `session_id` 与入参不一致**即报错**
+（不静默覆盖）；`event_id` / `attempt` 以**调用方**为准。
+
+**连带的守护变更** —— 原「**三个** Manager 都不得写 Outbox」的守护**已过期**
+（裁决 D14 把生产者侧落到了 `TaskManager`）：守护**收窄**为
+「`SessionManager` / `RunManager` 不得写」，并**新增**一条**正向**断言
+（`TaskManager` **必须**引用 Outbox 模块）。
+
+详见票据文档「一·五·四 · 第 3 轮实施记录」与票面 `EA-2B0-T11`。
 
 ### Phase 2.0 前置 · 三项待决项收口（已落地 2026-12-06）
 
@@ -355,7 +374,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
-| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，实施中**（2026-12-06；第 1、2 轮已落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，实施中**（2026-12-06；第 1、2、3 轮已落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |

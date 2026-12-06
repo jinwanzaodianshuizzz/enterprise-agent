@@ -26,7 +26,7 @@
 | `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
 | `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ⬜ 未开始 |
 | `EA-2B0-T10` | 文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格） | T01 ~ T09、T11 全部 | 文档 | ⬜ 未开始 |
-| `EA-2B0-T11` | **生产者侧**：`create_task` 发出 Outbox 事件 | T01、T04 | Runtime | ⬜ 未开始 |
+| `EA-2B0-T11` | **生产者侧**：`create_task` 发出 Outbox 事件 | T01、T04 | Runtime | ✅ 已实施 |
 
 > **不单独占票的两项**（规格已明确，避免票据冗余）：
 > - `runtime/messaging/contracts.py` 的**消息契约**随 **T01** 落地 —— 它是投递器与消费端
@@ -64,7 +64,7 @@
 |---|---|---|
 | 1 | T01、T02、T04、T06 | 四票**互不依赖**，可并行 |
 | 2 | T03、T05 | T03 定接口形状，T05 依赖它 |
-| 3 | **T11** | 生产者侧（**2026-12-06 第 2 轮后新增**，见下方裁决） |
+| 3 | **T11** | 生产者侧（**2026-12-06 第 2 轮后新增**）—— ✅ 已实施 |
 | 4 | T07 | 消费循环 + 内嵌投递器，依赖 T03 / T05 / T06 / **T11** |
 | 5 | T08、T09 | 配置装配与测试栈 |
 | 6 | T10 | 文档回填 |
@@ -216,6 +216,53 @@ PostgreSQL** 覆盖；**真实 Broker 往返**需要 ``rabbitmq-test`` 实例 �
    （`infrastructure/rabbitmq/` 的契约硬要求）；
 3. **`RabbitMQResource` 进入 Worker 角色的资源集合**（T08 的装配要求）——
    投递器与消费循环都要 MQ。**Worker 角色仍不含 Redis**（现状不变）。
+
+---
+
+### 一·五·四 · 第 3 轮实施记录（2026-12-06）
+
+**第 3 轮一票（T11 · 生产者侧）实施完毕。** Outbox Pattern 的**前半段**
+闭合：``create_task`` 与「登记 Outbox 事件」现在**同事务**落库，
+投递器（T05）终于有事件可投。
+
+### 实施口径（三处「票面没写死」的落法）
+
+| 口径 | 落法 | 理由 |
+|---|---|---|
+| **契约的 ``task_id``** | **一律以实际建出的 Task 为准**（调用方传的值被覆盖） | Task 的 ID 是**入库后**才有的（UUIDv7 由 ORM 在 flush 时生成），调用方**不可能**提前知道 |
+| **契约的 ``tenant_id`` / ``session_id``** | 与入参**不一致即报错**（``TaskMessageContractMismatchError``），**不静默覆盖** | 静默覆盖会让调用方的错误**无声消失**：调用方以为发的是 A 会话的事件，实际发出去的是 B 会话的；报错发生在**写入之前**，事务干净 |
+| **契约的 ``event_id`` / ``attempt``** | 以**调用方**为准 | 「事件 ID 预分配」「重试时 attempt 递增」是调用方的语义（裁决 J3） |
+
+### 落地差异（超出票面文件清单的部分）
+
+| 票 | 额外触及的文件 | 理由 |
+|---|---|---|
+| T11 | `runtime/errors.py`（新增 `TaskMessageContractMismatchError`） | 契约作用域不一致需要**可分支判断**的稳定错误码 —— 裸 ``ValueError`` 不符合 Runtime 层的错误契约（``runtime/errors.py`` 模块 docstring） |
+| T11 | `tests/_support/task_fakes.py`（**新建**，从 `tests/unit/test_task_idempotency.py` 抽出） | 幂等测试与生产者侧测试**共用**同一批替身；各写一份就是两处会漂移的副本（第 2 轮审查已就「假端口重复定义」提过同类问题） |
+| T11 | `tests/_support/outbox_fakes.py`（**新建**） | 假 Outbox 仓储被**两个**测试文件用到（生产者侧 + 幂等侧「不发第二条事件」） |
+| T11 | `tests/unit/test_task_idempotency.py` | ``TaskManager`` 现在**持有** Outbox 仓储，不注入就会走到真实仓储去碰数据库（单元测试里那是硬失败） |
+| T11 | `tests/unit/test_runtime_managers.py` | 原「**三个** Manager 都不得写 Outbox」的守护**已过期** —— 裁决 D14 把生产者侧落到了 ``TaskManager``；守护**收窄**为「``SessionManager`` / ``RunManager`` 不得写」，并**新增**一条**正向**断言（``TaskManager`` **必须**引用 Outbox 模块 —— 否则「同事务登记」这条契约会被静默删掉而无人发现） |
+| T11 | `runtime/outbox/repository.py` | ``append`` 增**可选** ``event_id`` 参数（契约的 ``event_id`` 必须**逐字等于** ``outbox_event.id``，而契约在事件登记**之前**就已构造好 —— 必须预分配同一个 UUID） |
+
+### 本轮的一个**设计取舍**（值得记一笔）
+
+**事件登记放在 SAVEPOINT 内**（幂等路径）—— 若 INSERT 撞唯一约束，
+SAVEPOINT 回滚会把**事件一起撤掉**；否则会留下一条指向
+「根本没建成的 Task」的**孤儿事件**，Worker 消费时才发现。
+
+### 验收项核对
+
+- [x] ``create_task`` 的 ``message_contract`` 预留位**已填充**（不再是 ``del message_contract``）；
+- [x] 事件与 Task **同事务**（集成测试：事务回滚 → 两者都不落库）；
+- [x] 契约的 ``event_id`` **逐字等于** ``outbox_event.id``；
+- [x] 幂等命中**不发**第二条事件；
+- [x] ``agent_task`` / ``agent_run`` 的 DDL **零变更**。
+
+### 遗留项（属后续票，不在本轮）
+
+* **投递器的进程归属** —— 已由裁决 D15 定为「Agent Worker 进程内嵌」，实施属 **T07 / T08**；
+* **真实 Broker 往返** —— 属 **T09**（``rabbitmq-test`` 实例）；
+* **消费端幂等**（同一 ``event_id`` 被投递两次时的收敛）—— 属 **T07**。
 
 ---
 

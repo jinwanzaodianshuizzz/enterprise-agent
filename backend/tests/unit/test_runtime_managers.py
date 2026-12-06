@@ -7,7 +7,9 @@
    是规格列出的那些，**一个不多一个不少**（含参数名与默认值抽查）；
 2. **Manager 源码无 ``begin`` / ``commit`` / ``rollback`` 调用** ——
    Manager **不开事务**，事务边界由调用方划定（规格 §9.3）；
-3. **Manager 源码无 Outbox 引用** —— 消息契约属切片 B（ADR-0029 §D4）。
+3. **只有生产者侧写 Outbox** —— ``TaskManager`` **必须**引用 Outbox 模块
+   （切片 B · EA-2B0-T11 之后修订）；``SessionManager`` / ``RunManager``
+   **不得**引用（规格 §9.1 / ADR-0029 §D4）。
 
 另加两条同源守护：Manager **零** ``harness`` / ``application`` 依赖
 （依赖方向单向），以及**状态推进必须经状态机校验**（规格 §7.5 / D3）。
@@ -37,6 +39,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
+from enterprise_agent.runtime.messaging.contracts import TaskDispatchMessage
 from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.session.manager import SessionManager
 from enterprise_agent.runtime.task.manager import TaskManager
@@ -189,7 +192,9 @@ def test_create_task预留了幂等键与消息契约参数位() -> None:
     命中返回既有 Task，跨会话复用报冲突；实现细节见
     ``tests/unit/test_task_idempotency.py``。
 
-    **消息契约仍只是参数位** —— 属切片 B，当前实现忽略。
+    **消息契约已填充**（切片 B · EA-2B0-T11）—— 参数类型是契约模型本身
+    （不再是裸 dict），且由 ``create_task`` **同事务**登记 Outbox 事件；
+    实现细节见 ``tests/unit/test_task_outbox_producer.py``。
     """
     参数 = inspect.signature(TaskManager.create_task).parameters
 
@@ -197,6 +202,10 @@ def test_create_task预留了幂等键与消息契约参数位() -> None:
     assert 参数["idempotency_key"].default is None, "幂等键参数默认值必须是 None"
     assert "message_contract" in 参数, "缺少消息契约预留位"
     assert 参数["message_contract"].default is None, "消息契约预留位默认值必须是 None"
+    注解 = get_type_hints(TaskManager.create_task)
+    assert 注解["message_contract"] == TaskDispatchMessage | None, (
+        "消息契约参数的类型必须是契约模型（不是裸 dict）"
+    )
 
 
 def test_transition方法的返回类型注解存在() -> None:
@@ -259,17 +268,28 @@ def test_事务控制方法名不出现在Manager源码的调用里() -> None:
 
 
 # --------------------------------------------------------------------------------------
-# 组 3 · 不写 Outbox（规格 §9.1 / ADR-0029 §D4）
+# 组 3 · 只有生产者侧写 Outbox（切片 B · EA-2B0-T11 之后修订）
 # --------------------------------------------------------------------------------------
 
+#: **不得**写 Outbox 的 Manager —— 会话锁与运行实例都不是「业务事实已发生」
+#: 的产生点（规格 §9.1 / ADR-0029 §D4）。
+非生产者Manager源码: list[Path] = [
+    Path(inspect.getfile(SessionManager)),
+    Path(inspect.getfile(RunManager)),
+]
 
-@pytest.mark.parametrize("路径", 管理器源码, ids=lambda p: p.name)
-def test_Manager源码无Outbox引用(路径: Path) -> None:
-    """Manager **不得**引用 Outbox —— 消息契约属切片 B 的裁决项。
 
-    规格 §14 D14：三个 Manager 都**不写 Outbox**。若 Manager 顺手写了
-    Outbox 事件，消息契约（事件类型、幂等键、载荷形状）就被**提前锁死**，
-    而这些正是切片 B 要独立裁决的内容。
+@pytest.mark.parametrize("路径", 非生产者Manager源码, ids=lambda p: p.name)
+def test_非生产者Manager源码无Outbox引用(路径: Path) -> None:
+    """``SessionManager`` / ``RunManager`` **不得**引用 Outbox。
+
+    这两个 Manager 管的是**执行资源**（会话锁、运行实例），不是
+    「业务事实已发生」——它们不产生业务事件。
+
+    ⚠️ **本组原为「三个 Manager 都不得写 Outbox」** ——
+    该约束是切片 A 期间的**暂态**（消息契约属切片 B 的裁决项）；
+    切片 B 的裁决 **D14** 把生产者侧落到了 ``TaskManager``，
+    约束因此收窄为「**只有生产者侧**写 Outbox」。
     """
     # **AST 判定而非文本 grep** —— 文本扫描会命中 docstring 里对
     # Outbox 的**解释性引用**（本模块 docstring 恰恰要说明「为什么
@@ -284,7 +304,25 @@ def test_Manager源码无Outbox引用(路径: Path) -> None:
 
     assert not 违规, (
         f"{路径.name} 不得 import Outbox 相关模块 —— "
-        f"消息契约属切片 B（ADR-0029 §D4）；实际：{sorted(set(违规))}"
+        f"只有生产者侧（TaskManager）写 Outbox；实际：{sorted(set(违规))}"
+    )
+
+
+def test_TaskManager确实引用Outbox模块() -> None:
+    """生产者侧**必须**引用 Outbox 模块。
+
+    **正向断言** —— 上一条是「不许写」的反向守护，这条是「必须写」：
+    没有它，有人为了让某个守护变绿而把 Outbox 引用从 ``TaskManager``
+    里删掉时，测试**不会**变红。
+    """
+    模块集 = [
+        记录.模块名
+        for 记录 in 收集导入(
+            Path(inspect.getfile(TaskManager)).read_text(encoding="utf-8")
+        )
+    ]
+    assert any("outbox" in 模块.lower() for 模块 in 模块集), (
+        "TaskManager 必须引用 Outbox 模块 —— 它是生产者侧（裁决 D14）"
     )
 
 

@@ -87,6 +87,7 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
         payload: dict[str, Any] | str,
         idempotency_key: str | None = None,
         message_version: int = 1,
+        event_id: uuid.UUID | None = None,
     ) -> OutboxEventRecord:
         """登记一条待投递事件（**不提交**）。
 
@@ -99,6 +100,14 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
         :param idempotency_key: 业务幂等键；``None`` 表示**不参与去重**
             （此时该行被部分唯一索引的谓词排除）。
         :param message_version: 消息契约版本；当前恒为 ``1``。
+        :param event_id: **显式指定**事件主键；``None`` 时由 ORM 的
+            ``default=new_uuid7`` 在 flush 时生成。
+
+            **为什么需要显式指定** —— 消息契约里的 ``event_id`` 必须与
+            ``outbox_event.id`` **逐字相等**（消费端拿它做投递去重），
+            而契约是在**事件登记之前**就构造好的。生产者因此**预分配**
+            一个 UUID：先把它放进契约，再把同一个 UUID 交给本方法
+            （裁决 D16 / J3）。不显式指定时，契约里就放不进这个 ID。
         """
         obj = OutboxEvent(
             tenant_id=tenant_id,
@@ -111,6 +120,10 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
             message_version=message_version,
             status=OutboxStatus.PENDING.value,
         )
+        if event_id is not None:
+            # **显式赋值**，而不是依赖 ORM 的 ``default=new_uuid7`` ——
+            # 契约里已经带着这个 ID，两处必须是同一个。
+            obj.id = event_id
         session.add(obj)
         await session.flush()
         return _to_record(obj)

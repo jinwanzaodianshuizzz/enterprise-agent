@@ -24,12 +24,18 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from enterprise_agent.infrastructure.database.session import transaction
 from enterprise_agent.runtime.errors import (
     InvalidStateTransitionError,
     TaskIdempotencyConflictError,
 )
+from enterprise_agent.runtime.messaging.contracts import (
+    OutboxEventType,
+    parse_task_dispatch,
+)
+from enterprise_agent.runtime.outbox.models import OutboxEvent
 from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.run.models import AgentRun, RunStatus
 from enterprise_agent.runtime.run.repository import RunRecord, RunRepository
@@ -365,6 +371,123 @@ async def test_跨租户推进任务被拒(
             task_id=task_id,
             to_status=TaskStatus.RUNNING,
         )
+
+
+# --------------------------------------------------------------------------------------
+# 组 1·五 · TaskManager —— 生产者侧（Outbox 事件）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_新建任务同时登记outbox事件(
+    db_session: AsyncSession, 上下文: dict[str, uuid.UUID]
+) -> None:
+    """新建 Task ⇒ **同事务**登记一条 Outbox 事件。
+
+    断言四件事：事件**确实**被登记；**契约的 ``event_id`` 逐字等于
+    ``outbox_event.id``**（消费端靠它去重）；**载荷能解析回契约**；
+    **业务幂等键 = Task ID**。
+    """
+    manager = TaskManager()
+
+    记录 = await manager.create_task(
+        db_session,
+        tenant_id=上下文["tenant_id"],
+        session_id=上下文["session_id"],
+        user_id=上下文["user_id"],
+        input_payload={"q": "查付款记录"},
+        config_snapshot_id=上下文["config_snapshot_id"],
+    )
+    await db_session.commit()
+
+    事件 = (
+        await db_session.execute(
+            select(OutboxEvent)
+            .where(OutboxEvent.aggregate_id == 记录.id)
+            .order_by(OutboxEvent.created_at)
+        )
+    ).scalars().all()
+    assert len(事件) == 1, "新建 Task 必须登记**恰好一条**事件"
+
+    事件行 = 事件[0]
+    assert isinstance(事件行.payload, str), "载荷必须是契约的序列化文本"
+    契约 = parse_task_dispatch(事件行.payload)
+    assert 契约.event_id == 事件行.id, "契约的 event_id 必须逐字等于事件主键"
+    assert 契约.task_id == 记录.id
+    assert 契约.tenant_id == 上下文["tenant_id"]
+    assert 契约.session_id == 上下文["session_id"]
+    assert 契约.attempt == 1
+    assert 事件行.event_type == OutboxEventType.TASK_CREATED.value
+    assert 事件行.routing_key == "task.created"
+    assert 事件行.idempotency_key == str(记录.id)
+    assert 事件行.message_version == 1
+
+
+@pytest.mark.asyncio
+async def test_幂等命中只登记一条事件(
+    db_session: AsyncSession, 上下文: dict[str, uuid.UUID]
+) -> None:
+    """同一幂等键重复建 Task ⇒ **只有一条** Outbox 事件（裁决 D16）。
+
+    事件表达的是「这个 Task 被创建了」这一**业务事实**；重放不是新事实。
+    """
+    manager = TaskManager()
+
+    for _ in range(2):
+        await manager.create_task(
+            db_session,
+            tenant_id=上下文["tenant_id"],
+            session_id=上下文["session_id"],
+            user_id=上下文["user_id"],
+            input_payload={"q": "查付款记录"},
+            config_snapshot_id=上下文["config_snapshot_id"],
+            idempotency_key="submit-1",
+        )
+        await db_session.commit()
+
+    数量 = await db_session.scalar(
+        select(func.count())
+        .select_from(OutboxEvent)
+        .where(OutboxEvent.tenant_id == 上下文["tenant_id"])
+    )
+    assert 数量 == 1, "幂等命中不得登记第二条事件"
+
+
+@pytest.mark.asyncio
+async def test_事务回滚时任务与事件都不落库(
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Task 与 Outbox 事件**同生共死** —— 事务回滚则**两者都不落库**。
+
+    **为什么用独立库路径** —— 快路径的外层事务永不提交，验证不了
+    「回滚真的把两者一起撤掉」。这里用一个**真事务**：抛异常即回滚，
+    随后用新会话查询，两张表都必须是空的 ——
+    特别地，**不能**出现「事件落了、Task 没落」的孤儿事件。
+    """
+    manager = TaskManager()
+
+    with pytest.raises(RuntimeError, match="触发回滚"):
+        async with transaction(standalone_session_factory) as 会话:
+            租户 = await seed_tenant(会话)
+            用户 = await seed_user(会话, 租户)
+            快照 = await seed_config_snapshot(会话, 租户)
+            业务会话 = await seed_session(会话, 租户, user=用户)
+            await manager.create_task(
+                会话,
+                tenant_id=租户.id,
+                session_id=业务会话.id,
+                user_id=用户.id,
+                input_payload={"q": "回滚"},
+                config_snapshot_id=快照.id,
+            )
+            raise RuntimeError("触发回滚")
+
+    async with transaction(standalone_session_factory) as 会话:
+        任务数量 = await 会话.scalar(select(func.count()).select_from(AgentTask))
+        事件数量 = await 会话.scalar(select(func.count()).select_from(OutboxEvent))
+
+    assert 任务数量 == 0
+    assert 事件数量 == 0, "回滚后不得留下孤儿事件"
 
 
 # --------------------------------------------------------------------------------------

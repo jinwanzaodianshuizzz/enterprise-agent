@@ -24,9 +24,10 @@
 把 Outbox 写纳入同一事务，Outbox Pattern 的原子性直接失效。
 本模块源码中**不出现**这三个调用。
 
-**不写 Outbox** —— 消息契约属切片 B（ADR-0029 §D4）。本 Manager 只在
-``create_task`` 的签名上**预留**消息契约参数位（默认 ``None``，
-当前实现忽略并注明「切片 B 填充」）。
+**写 Outbox** —— ``create_task`` 与「登记 Outbox 事件」**同事务**
+（Phase 2.0b · 切片 B · EA-2B0-T11，裁决 D14 ~ D16）。本 Manager **不开
+事务**：事件登记与 Task 落库共用调用方的 ``transaction()``，
+Outbox Pattern 的原子性由此成立（CLAUDE.md §4.13）。
 
 **幂等** —— ``create_task`` 的 ``idempotency_key`` **已实现**
 （ADR-0035）：作用域 ``(tenant_id, idempotency_key)``，命中返回既有 Task，
@@ -48,10 +49,14 @@ from enterprise_agent.infrastructure.database.repository import is_unique_violat
 from enterprise_agent.runtime.errors import (
     InvalidStateTransitionError,
     TaskIdempotencyConflictError,
+    TaskMessageContractMismatchError,
 )
+from enterprise_agent.runtime.messaging.contracts import OutboxEventType, TaskDispatchMessage
+from enterprise_agent.runtime.outbox.repository import OutboxRepository
 from enterprise_agent.runtime.task.models import TaskStatus
 from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 from enterprise_agent.runtime.task.status_machine import assert_task_transition
+from enterprise_agent.shared.utils.ids import new_uuid7
 
 __all__ = ["TaskManager"]
 
@@ -63,6 +68,13 @@ _UNIQUE_CONSTRAINT_NAME = unique_constraint_name(
     "agent_task", "tenant_id", "idempotency_key"
 )
 
+#: Task 创建事件的**聚合类型** —— 路由键的 ``aggregate_type`` 段。
+_TASK_AGGREGATE_TYPE = "task"
+
+#: Task 创建事件的**路由键** —— 与规格 §11.1 的拓扑**逐字一致**
+#: （交换机 ``ea.events`` 的 topic 路由键）。
+_TASK_CREATED_ROUTING_KEY = "task.created"
+
 
 class TaskManager:
     """任务编排器 —— 建任务、列任务、抢任务、按状态机推进任务状态。
@@ -71,11 +83,17 @@ class TaskManager:
     组合层负责装配，生产代码不感知「仓储从哪来」。
 
     :param tasks: 任务仓储；``None`` 时自建一个。
+    :param outbox: Outbox 仓储；``None`` 时自建一个。
     """
 
-    def __init__(self, tasks: TaskRepository | None = None) -> None:
+    def __init__(
+        self,
+        tasks: TaskRepository | None = None,
+        outbox: OutboxRepository | None = None,
+    ) -> None:
         """构造管理器（**不建立连接** —— 仓储本身无状态）。"""
         self._tasks = tasks if tasks is not None else TaskRepository()
+        self._outbox = outbox if outbox is not None else OutboxRepository()
 
     async def create_task(
         self,
@@ -87,9 +105,13 @@ class TaskManager:
         input_payload: dict[str, Any],
         config_snapshot_id: uuid.UUID,
         idempotency_key: str | None = None,
-        message_contract: dict[str, Any] | None = None,
+        message_contract: TaskDispatchMessage | None = None,
     ) -> TaskRecord:
         """新建任务（``status = QUEUED``，**不提交** —— 事务边界由调用方划定）。
+
+        **同事务登记 Outbox 事件**（Phase 2.0b · EA-2B0-T11 · 裁决 D14 ~ D16）：
+        Task 落库与「Task 被创建了」这条事件**共用调用方的同一个事务**
+        —— 要么都成，要么都败（Outbox Pattern 的原子性，CLAUDE.md §4.13）。
 
         **幂等语义**（ADR-0035 D1 ~ D4）：
 
@@ -99,6 +121,11 @@ class TaskManager:
         * 命中但既有 Task 属于**另一个会话** ⇒ 抛
           :class:`TaskIdempotencyConflictError`（调用方 bug）。
 
+        **幂等命中不发第二条事件**（裁决 D16）—— 事件表达的是「**这个**
+        Task 被创建了」这一**业务事实**；重放不是新事实。发了第二条，
+        队列里就会出现两条指向同一个 Task 的消息，消费端还得再判一次
+        去重 —— 比「直接返回既有 Task」多一条错误路径。
+
         **实现是「先查 → 撞约束读回」两级保护**（ADR-0035 D3）：
 
         1. **先查** —— 命中即返回，覆盖绝大多数重试，无异常开销；
@@ -107,6 +134,8 @@ class TaskManager:
 
         **SAVEPOINT 是必需的** —— PostgreSQL 撞唯一约束会把整个事务置为
         failed，不回滚到保存点就无法在同一事务里读回。
+        **事件登记也在 SAVEPOINT 内** —— 插入撞约束时，事件必须跟着回滚，
+        否则会留下一条指向「根本没建成的 Task」的孤儿事件。
 
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :param tenant_id: 租户标识。
@@ -115,17 +144,24 @@ class TaskManager:
         :param input_payload: 用户提交的输入载荷。
         :param config_snapshot_id: 本次执行使用的配置快照标识。
         :param idempotency_key: Task 业务幂等键；``None`` 表示不参与去重。
-        :param message_contract: **预留位** —— Outbox 消息契约（当前忽略，切片 B 填充）。
+        :param message_contract: Outbox 消息契约 —— ``None`` 时由本方法
+            **自动构造**（``attempt=1``，事件 ID 预分配）；显式传入时，
+            **事件 ID 与尝试次数**以调用方为准，**租户 / 会话 / 任务**以本次
+            调用为准（Task ID 入库后才存在，调用方不可能提前知道）。
         :return: 任务的领域值对象。
         :raises TaskIdempotencyConflictError: 幂等键被复用到另一个会话；
             或撞了唯一约束却读不回既有行。
+        :raises TaskMessageContractMismatchError: 传入的契约与本次调用的
+            ``tenant_id`` / ``session_id`` 不一致。
         """
-        # ``message_contract`` 当前被有意忽略 —— 显式读取它，避免
-        # 「参数存在但无人用」被误读成「忘了用」。切片 B 填充。
-        del message_contract
+        # **先校验、后落库** —— 契约与上下文不一致是调用方 bug，
+        # 必须在任何写入**之前**暴露（写入之后报错，事务已经脏了）。
+        self._assert_contract_scope(
+            message_contract, tenant_id=tenant_id, session_id=session_id
+        )
 
         if idempotency_key is None:
-            return await self._tasks.create(
+            task = await self._tasks.create(
                 session,
                 tenant_id=tenant_id,
                 session_id=session_id,
@@ -133,11 +169,20 @@ class TaskManager:
                 input_payload=input_payload,
                 config_snapshot_id=config_snapshot_id,
             )
+            await self._register_task_created(
+                session,
+                task=task,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                message_contract=message_contract,
+            )
+            return task
 
         existing = await self._tasks.find_by_idempotency_key(
             session, tenant_id, idempotency_key
         )
         if existing is not None:
+            # 幂等命中 —— **不发事件**（裁决 D16）。
             return self._assert_same_session(
                 existing, session_id=session_id, idempotency_key=idempotency_key
             )
@@ -147,7 +192,7 @@ class TaskManager:
             # SAVEPOINT：撞唯一约束后 PostgreSQL 会把整个事务置为 failed，
             # 回滚到 SAVEPOINT 才能在同一事务里继续「再查一次」。
             async with session.begin_nested():
-                return await self._tasks.create(
+                task = await self._tasks.create(
                     session,
                     tenant_id=tenant_id,
                     session_id=session_id,
@@ -156,6 +201,16 @@ class TaskManager:
                     config_snapshot_id=config_snapshot_id,
                     idempotency_key=idempotency_key,
                 )
+                # **事件登记与 INSERT 在同一个 SAVEPOINT 内** ——
+                # INSERT 撞约束回滚时，事件必须一起回滚。
+                await self._register_task_created(
+                    session,
+                    task=task,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    message_contract=message_contract,
+                )
+                return task
         except IntegrityError as exc:
             if not is_unique_violation(exc, _UNIQUE_CONSTRAINT_NAME):
                 # 撞的是**别的**完整性故障（外键违规等）—— 原样抛出，
@@ -180,9 +235,127 @@ class TaskManager:
                 idempotency_key=idempotency_key,
                 message="Task 业务幂等键已存在但无法读回既有任务",
             ) from conflict
+        # 并发窗口里另一个请求建成的 Task —— **它那条事件已经发出**，
+        # 本次不重复发（裁决 D16）。
         return self._assert_same_session(
             existing, session_id=session_id, idempotency_key=idempotency_key
         )
+
+    # -- Outbox 事件登记 --------------------------------------------------------
+
+    async def _register_task_created(
+        self,
+        session: AsyncSession,
+        *,
+        task: TaskRecord,
+        tenant_id: uuid.UUID,
+        session_id: uuid.UUID,
+        message_contract: TaskDispatchMessage | None,
+    ) -> None:
+        """登记「Task 被创建了」这条 Outbox 事件（**不提交**）。
+
+        **事件 ID 预分配**（裁决 D16）—— 契约里的 ``event_id`` 必须与
+        ``outbox_event.id`` **逐字相等**（消费端拿它做投递去重），
+        而契约要在事件登记**之前**就构造好。因此先 ``new_uuid7()`` 一次，
+        两处用同一个。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task: 刚落库的 Task 记录。
+        :param tenant_id: 租户标识。
+        :param session_id: 所属会话标识。
+        :param message_contract: 调用方传入的契约；``None`` 时自动构造。
+        """
+        message = self._build_dispatch_message(
+            task=task,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            message_contract=message_contract,
+        )
+        await self._outbox.append(
+            session,
+            event_id=message.event_id,
+            tenant_id=tenant_id,
+            aggregate_type=_TASK_AGGREGATE_TYPE,
+            aggregate_id=task.id,
+            event_type=OutboxEventType.TASK_CREATED.value,
+            routing_key=_TASK_CREATED_ROUTING_KEY,
+            payload=message.model_dump_json(),
+            # **业务幂等键 = Task ID** —— 租户内唯一（Task ID 全局唯一），
+            # 由 V0003 的部分唯一索引兜底：同一 Task 不可能登记出第二条事件。
+            idempotency_key=str(task.id),
+            message_version=message.message_version,
+        )
+
+    @staticmethod
+    def _build_dispatch_message(
+        *,
+        task: TaskRecord,
+        tenant_id: uuid.UUID,
+        session_id: uuid.UUID,
+        message_contract: TaskDispatchMessage | None,
+    ) -> TaskDispatchMessage:
+        """构造（或按调用方给的事件 ID 改写）消息契约。
+
+        **谁说了算** —— 事件 ID 与尝试次数**听调用方的**（重试时
+        ``attempt`` 要递增）；租户、会话、任务**听本次调用的**：
+        Task ID 是入库后才有的（UUIDv7 由 ORM 在 flush 时生成），
+        调用方**不可能**提前知道。
+
+        :param task: 刚落库的 Task 记录。
+        :param tenant_id: 本次调用的租户标识。
+        :param session_id: 本次调用的会话标识。
+        :param message_contract: 调用方传入的契约；``None`` 时自动构造。
+        :return: 可直接登记的契约对象。
+        """
+        if message_contract is None:
+            return TaskDispatchMessage(
+                event_id=new_uuid7(),
+                tenant_id=tenant_id,
+                task_id=task.id,
+                session_id=session_id,
+                attempt=1,
+            )
+        return TaskDispatchMessage(
+            message_version=message_contract.message_version,
+            event_id=message_contract.event_id,
+            tenant_id=tenant_id,
+            task_id=task.id,
+            session_id=session_id,
+            attempt=message_contract.attempt,
+        )
+
+    @staticmethod
+    def _assert_contract_scope(
+        message_contract: TaskDispatchMessage | None,
+        *,
+        tenant_id: uuid.UUID,
+        session_id: uuid.UUID,
+    ) -> None:
+        """校验契约的**作用域**与本次调用一致。
+
+        **只校验作用域**（租户 / 会话）—— Task ID 不在校验范围内：
+        它入库后才存在，调用方给不出正确的值。
+
+        :param message_contract: 调用方传入的契约；``None`` 时无事可做。
+        :param tenant_id: 本次调用的租户标识。
+        :param session_id: 本次调用的会话标识。
+        :raises TaskMessageContractMismatchError: 契约的租户或会话与本次
+            调用不一致。
+        """
+        if message_contract is None:
+            return
+        if message_contract.tenant_id != tenant_id:
+            raise TaskMessageContractMismatchError(
+                field="tenant_id",
+                given=str(message_contract.tenant_id),
+                expected=str(tenant_id),
+            )
+        if message_contract.session_id != session_id:
+            raise TaskMessageContractMismatchError(
+                field="session_id",
+                given=str(message_contract.session_id),
+                expected=str(session_id),
+            )
 
     @staticmethod
     def _assert_same_session(
