@@ -194,16 +194,16 @@ def test_未新增生产依赖() -> None:
 
 
 def test_配置项数量断言() -> None:
-    """配置项数量断言 —— Phase 2.0b 切片 B 新增 8 项 RabbitMQ 配置后为 **52** 项。
+    """配置项数量断言 —— Phase 2.0b 切片 B 新增 13 项配置后为 **57** 项。
 
     数量断言的作用是「**多一项少一项都要有人看见**」——
     配置面是进程级的唯一入口 silently 增减字段会让部署文档失真。
 
-    **切片 B 全量新增 13 项**（规格 §12）—— 本轮（T02）落地其中的
-    **8 项** ``EA_RABBITMQ_*``；另 5 项 ``EA_WORKER_*`` 属 T08，
-    届时总数为 **57**。
+    **切片 B 全量新增 13 项**（规格 §12）—— T02 落地 **8 项**
+    ``EA_RABBITMQ_*``（44 → 52），T08 落地 **5 项** ``EA_WORKER_*``
+    （52 → 57）。
     """
-    assert len(Settings.model_fields) == 52
+    assert len(Settings.model_fields) == 57
 
 
 def test_未落地资源的SDK未出现在依赖声明中() -> None:

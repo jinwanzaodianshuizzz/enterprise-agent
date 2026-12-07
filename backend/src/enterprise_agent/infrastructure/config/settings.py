@@ -57,7 +57,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
@@ -735,6 +735,51 @@ class Settings(BaseSettings):
     #: AMQP 心跳间隔（秒）；``0`` 表示关闭心跳。
     rabbitmq_heartbeat_seconds: int = Field(default=30, ge=0)
 
+    # —— Worker 运行参数（Phase 2.0b 切片 B · 规格 §12）——
+    #
+    #: **这五项是 Worker 进程自己的参数** —— API 进程不消费它们，
+    #: 因此**默认值对 API 无意义**，对 Worker 有意义。
+    #: 唯一入口仍在配置层：Worker 装配时从**这一份**配置读值，
+    #: 不另从环境变量取第二套（否则会出现「两个口径」）。
+    #:
+    #: Worker 池类型 —— ``agent`` / ``tool`` / ``rag`` / ``maintenance``。
+    #:
+    #: **取值在配置层就收窄** —— 拼错的值若放任过关，要到**登记 Worker 行**
+    #: 时才被 DDL 的 CHECK 约束拒绝（那时进程已经起来了、还可能已经消费了
+    #: 别的消息）。配置错误的正确暴露时机是**启动期**。
+    #:
+    #: **取值来源**：DDL 的 ``worker_pool_type_check`` 约束与
+    #: ``runtime.worker.models.WorkerPoolType``（本层**不能**反向依赖
+    #: Runtime 层，故此处按规格 §12 的字面取值列出 —— 同一组字面量的
+    #: 三处副本，**改一处就要改三处**）。
+    worker_pool_type: Literal["agent", "tool", "rag", "maintenance"] = "agent"
+    #: 进程实例标识（落进 ``runtime.worker.instance_id``，该列唯一）。
+    #:
+    #: **留空 = 派生** —— 「主机名 + 进程号」。同一台机器上跑两个 Worker
+    #: 实例时标识天然不同（同机多实例），且进程重启后自然变化
+    #: （新进程就是新实例）。显式配置它是为了**进程重启后找回自己的
+    #: Worker 行**（``runtime.worker.instance_id`` 是唯一键）。
+    #:
+    #: **空串按「未设置」处理** —— 与本模块「空串 = 未设置」的既有口径一致
+    #: （环境变量写 ``EA_WORKER_INSTANCE_ID=`` 是「不指定」的惯用写法，
+    #: 不该造出一个**空串**实例标识去撞唯一键）。
+    worker_instance_id: str | None = None
+    #: 单进程并发上限 —— 同时处理的消息条数上限。
+    worker_max_concurrency: int = Field(default=4, ge=1)
+    #: 租约时长（秒）—— 超过这个时长未续租，执行权即失效。
+    worker_lease_ttl_seconds: float = Field(default=60.0, gt=0)
+    #: 心跳间隔（秒）—— **必须小于租约时长的一半**。
+    #:
+    #: **为什么是硬约束**：两次心跳之间租约就会过期，Worker 会在
+    #: 自己还活着的时候失权（规格 §12）。
+    #:
+    #: **为什么校验在「装配期」而不在配置层** —— 该约束与同段的
+    #: 「``EA_RABBITMQ_URL`` 未配置时 **Worker 进程**拒绝启动」是**同一个
+    #: 作用域**（Worker 进程）。配置层做跨字段校验会让 **API 进程**
+    #: 也因一个**它根本不消费**的参数而拒绝启动 —— 炸开的范围比问题大。
+    #: 因此该约束由 Worker 装配层承担（``apps/agent_worker/options.py``）。
+    worker_heartbeat_interval_seconds: float = Field(default=15.0, gt=0)
+
     # —— 健康检查 ——
     #: 单次依赖探测的超时边界（秒）。
     #:
@@ -893,6 +938,23 @@ class Settings(BaseSettings):
         if not text:
             return []
         return _parse_list_text(text, label="EA_DEV_IDENTITY_ROLES")
+
+    @field_validator("worker_instance_id", mode="before")
+    @classmethod
+    def _normalize_worker_instance_id(cls, value: Any) -> Any:
+        """把「空串」归一成「未设置」。
+
+        **与本模块的既有口径一致** —— ``EA_WORKER_INSTANCE_ID=`` 是运维
+        「不指定」的惯用写法；让它变成一个**空串**实例标识，会去撞
+        ``runtime.worker.instance_id`` 的唯一键（所有实例都是空串）。
+
+        :param value: 原始值。
+        :return: ``None``（未设置）或**去空白后**的标识。
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        return text or None
 
     @field_validator("database_url")
     @classmethod

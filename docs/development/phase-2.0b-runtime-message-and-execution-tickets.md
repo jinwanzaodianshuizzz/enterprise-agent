@@ -23,8 +23,8 @@
 | `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ✅ 已实施 |
 | `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ✅ 已实施 |
 | `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06、T11 | 组合层 / Runtime | ✅ 已实施 |
-| `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
-| `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ⬜ 未开始 |
+| `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ✅ 已实施 |
+| `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ✅ 已实施 |
 | `EA-2B0-T10` | 文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格） | T01 ~ T09、T11 全部 | 文档 | ⬜ 未开始 |
 | `EA-2B0-T11` | **生产者侧**：`create_task` 发出 Outbox 事件 | T01、T04 | Runtime | ✅ 已实施 |
 
@@ -384,6 +384,73 @@ ACK / NACK 由**适配器**独占（端口 docstring 已定）；而「租约有
 - **测试栈的其余纪律**（T09）—— `rabbitmq-test` 实例已落地；
   「失败留痕 + 脱敏清理命令」「管理接口清理」属 T09；
 - **文档回填**（T10）—— ADR-0034 / 台账 / `CLAUDE.md` / 规格回写。
+
+### 一·五·六 · 第 5 轮实施记录（2026-12-07）
+
+**第 5 轮两票（T08 · 配置与装配 / T09 · 测试栈收尾）实施完毕。**
+Worker 的参数**全部收进配置**；RabbitMQ 集成测试补齐**失败留痕**纪律与
+**适配器级**用例。
+
+### 实施口径（三处「票面没写死」的落法）
+
+| 口径 | 落法 | 理由 |
+|---|---|---|
+| **跨字段护栏放在哪一层** | 放在**组合层的 `WorkerOptions` 构造期校验**，并翻译成 `WorkerConfigurationError` | 「心跳间隔 < 租约时长 / 2」拿不到另一个字段做上界 —— pydantic 做不到。裸 `ValueError` 只能靠**匹配消息文本**分支，那是最脆的分法；Worker 的调用方要能区分「配置错了」（部署问题）与「运行时故障」（要重试） |
+| **护栏在哪一刻触发** | **先于任何连接** —— 进程入口与装配入口**共用** `ensure_rabbitmq_configured` | 配置错了就不该先建连接池、再在装配阶段报错（那时进程已经占住了外部资源）；两处共用一个函数，运维看到的**报错文案只有一个版本** |
+| **实例标识的来源** | 未配置时派生「主机名 + 进程号」 | 同机多实例天然不冲突（`runtime.worker.instance_id` 是唯一键），进程重启后自然变化。显式配置它是为了**重启后找回自己的 Worker 行** |
+
+### 落地差异（超出票面文件清单的部分）
+
+| 票 | 额外触及的文件 | 理由 |
+|---|---|---|
+| T08 | `apps/agent_worker/options.py`（`build_worker_options` **从 `main.py` 迁入**） | 组合层入口放在参数模块旁边，单测不必 import 整个进程入口 |
+| T08 | `apps/assembly.py`（抽出 `ensure_rabbitmq_configured`） | 进程入口与装配入口**共用**一条护栏（见上表） |
+| T08 | `apps/agent_worker/main.py`（`main()` 捕获 `WorkerConfigurationError` → 退出码 2 + 一行原因） | 启动期护栏是**部署问题**：抛一整页堆栈只会让人在日志里翻找那一句真正的原因 |
+| T08 | `CLAUDE.md` §7.2（配置项 **52 → 57** 项 + 补 5 个变量名） | 文档一致性守护要求清单与 `Settings` 模型**双向一致**（少列一项就报错） |
+| T09 | `tests/integration/rabbitmq/conftest.py`（`保留拓扑` / `_清理命令` / `_打印保留现场` / `pytest_sessionfinish`） | **失败即保留**（与 Redis / PG 同一纪律）；清理命令**已实测可用**（`rabbitmqctl delete_queue` + `rabbitmqadmin delete exchange`，口令从**容器环境变量**取，不出现在命令里） |
+| T09 | `tests/integration/rabbitmq/test_rabbitmq_broker.py`（新建） | 票面 §6 要求的「连得上、发布、确认、消费一轮」—— Broker 语义**不可 mock**（测试规范 §4.2） |
+| T09 | `tests/integration/rabbitmq/conftest.py` 的 `pytest_sessionfinish` **显式委托**数据库套件的同名钩子 | 两个套件的钩子只应有一份；`pytest_sessionfinish` 在一个模块命名空间里只能有一个实现 |
+
+### 本轮的两处**连带修正**
+
+1. **`WorkerOptions.max_concurrency` 默认值 `1 → 4`** —— 规格 §12 的逐字值是 **4**；
+   此前代码里的 `1` 与该模块 docstring 声称的「默认值与 `EA_WORKER_*` 逐字一致」
+   **自相矛盾**（本轮随配置项一起对齐）。
+2. **配置项总数 `44 → 57`** —— `EA_RABBITMQ_*`（8 项，T02）+ `EA_WORKER_*`
+   （5 项，T08），与规格 §12 的 13 项清单一致。
+
+### 验收项核对
+
+- [x] 13 项配置项落地且有默认值（除 `EA_RABBITMQ_URL`）；
+- [x] 两条启动期护栏生效（缺 MQ 地址 / 心跳间隔越界 → 装配期抛错）；
+- [x] Worker 资源集合**仍不含 Redis**，但**含 RabbitMQ**（裁决 J2）；
+- [x] `rabbitmq-test` 在 `compose.test.yaml` 里，端口与口令独立；
+- [x] 用例之间**不串消息**（逐用例唯一拓扑 + 断言队列初始为空）；
+- [x] 失败用例**保留现场**并输出**脱敏**清理命令（已实测：保留 → 打印 → 手动清理可用）。
+
+### 遗留项
+
+- **文档回填**（T10）—— ADR-0034 / 台账 / `CLAUDE.md` / 规格回写；本轮只同步了
+  `CLAUDE.md` §7.2 的**配置项清单**（守护要求），其余留待 T10。
+
+### 本轮审查（Standards 轴 + Spec 轴）的处置
+
+两轴共提出 12 条。**9 条已修**，3 条**经评估后不采纳 / 改判**（附理由）：
+
+| # | 来源 | 发现 | 处置 |
+|---|---|---|---|
+| 1 | Standards | **配置层的非法取值仍吐整页堆栈** —— `Settings()` 在 `try` 之外，`EA_WORKER_MAX_CONCURRENCY=0` 这类值由 pydantic 抛 `ValidationError` | **已修** —— `main()` 一并接住 `ValidationError`（配置层未就绪，日志还没配，直接打 stderr），统一「非零退出 + 一行原因」 |
+| 2 | Standards | **`worker_pool_type` 未收窄** —— 裸 `str`，拼错的值要到登记 Worker 行时才被 DDL 的 CHECK 约束拒绝 | **已修** —— 配置层按 `Literal["agent", "tool", "rag", "maintenance"]` 收窄；取值来源（DDL CHECK + `runtime.worker.models.WorkerPoolType`）在 docstring 里**显式指出**（本层不能反向依赖 Runtime 层） |
+| 3 | Standards | **空串口径分裂** —— `worker_instance_id` 靠 `build_worker_options` 的 `or` 隐式兜底，与本模块「空串 = 未设置」的既有口径不一致 | **已修** —— 配置层加 `field_validator` 把空串 / 纯空白归一成 `None` |
+| 4 | Standards | **失败集合跨套件耦合** —— 本套件借用数据库套件的 `FAILED_TESTS`；而 Redis 套件自持一份 | **已修** —— 本套件**自持**一份，并在**本地包装**失败钩子，把同一个失败**同时**写进两边（与 `tests/integration/lifecycle/conftest.py` 同一做法）。**直接 import 他人 `pytest_*` 钩子会让同名钩子互相覆盖** —— 那条静态守护盯的就是这个写法 |
+| 5 | Standards | **`pytest.raises(Exception)` 断言过宽** —— 任何无关异常都会让「无法路由即失败」变绿 | **已修** —— 断到 `aio_pika.exceptions.DeliveryError` |
+| 6 | Spec | **异常契约只覆盖一条路径** —— 直接构造 `WorkerOptions` 抛裸 `ValueError`，「可分支判断」只在经 `build_worker_options` 时成立 | **已修** —— `WorkerOptions.__post_init__` 直接抛 `WorkerConfigurationError`（它**继承自** `ValueError`，既有的「参数非法」断言仍然成立） |
+| 7 | Spec | **票面 §5 的「9 项 + 4 项」与规格 §12 的表格（8 + 5）矛盾** | **已修** —— 票面按规格订正，并写明订正理由 |
+| 8 | Spec | **`CLAUDE.md` §7.2 的依赖清单仍写「尚未引入 `aio-pika`」** —— 而它已在生产依赖里 | **已修** —— 同段依赖清单同步（本轮动的就是这一段） |
+| 9 | Standards | 「配置项默认值与 `Field` 约束重复校验」（`WorkerOptions` 与 `Settings` 各校验一遍） | **不采纳（有意重复）** —— 两层校验的**对象不同**：配置层挡「环境变量写错」，构造期挡「**代码直接构造**了非法参数」（绕过配置层的那条路径）。删掉任一层都会留下一条绕过路径 |
+| 10 | Spec | **心跳护栏应落在配置层** —— 规格 §12 把该约束列在「配置项清单」的约束段 | **不采纳，但显式记录理由** —— §12 同段的「`EA_RABBITMQ_URL` 未配置时 **Worker 进程**拒绝启动」是**同一个作用域**（Worker 进程）。配置层做跨字段校验会让 **API 进程**也因一个**它根本不消费**的参数而拒绝启动 —— 炸开的范围比问题大。护栏因此留在**装配层**，并在 `Settings` 的 docstring 里写明该口径 |
+| 11 | Standards | **`contract` 类别标记语义偏移** —— 该标记按技能定义指「对外契约（ToolResult / ToolError / AgentEvent 等）」 | **不采纳** —— 同一目录的 `test_agent_worker.py`（第 4 轮）已用该标记标「Outbox / Run 的对外契约」；Broker 的 ACK / 死信语义是**可靠性契约**（基线 §14.1），与既有用例**同口径** |
+| 12 | Spec | **`max_concurrency` 默认值 `1 → 4` 改变了第 4 轮消费循环的运行期并发**（预取同步抬到 4） | **改判为「按规格订正」** —— 规格 §12 的默认值就是 **4**；此前的 `1` 与该模块 docstring 声称的「默认值与规格逐字一致」**自相矛盾**。属**订正**，不是行为变更；已在上面的「连带修正」里声明 |
 
 ---
 
@@ -762,7 +829,8 @@ ACK / NACK 由**适配器**独占（端口 docstring 已定）；而「租约有
 
 **5. 具体实施要求**
 
-- 13 项配置项清单见规格 §12（`EA_RABBITMQ_*` 9 项 + `EA_WORKER_*` 4 项）；
+- 13 项配置项清单见规格 §12（`EA_RABBITMQ_*` **8** 项 + `EA_WORKER_*` **5** 项）；
+  （票面初稿写的是「9 项 + 4 项」，与规格 §12 的表格**不一致**，已按规格订正）
 - **`EA_RABBITMQ_URL` 未配置 → Worker 进程拒绝启动**；
 - **`EA_WORKER_HEARTBEAT_INTERVAL_SECONDS` ≥ `EA_WORKER_LEASE_TTL_SECONDS / 2`
   → 启动即失败**（否则租约会在两次心跳之间过期）；
@@ -780,9 +848,12 @@ ACK / NACK 由**适配器**独占（端口 docstring 已定）；而「租约有
 
 **7. 验收标准**
 
-- [ ] 13 项配置项落地且有默认值（除 `EA_RABBITMQ_URL`）；
-- [ ] 两条启动期护栏生效；
-- [ ] Worker 资源集合**仍不含 Redis**，但**含 RabbitMQ**（裁决 J2）。
+- [x] 13 项配置项落地且有默认值（除 `EA_RABBITMQ_URL`）——
+**T02 落地 8 项 `EA_RABBITMQ_*`，T08 落地 5 项 `EA_WORKER_*`**
+（配置项总数 44 → 57）；
+- [x] 两条启动期护栏生效（缺 `EA_RABBITMQ_URL` / 心跳间隔 ≥ 租约时长 / 2
+→ 装配期抛 `WorkerConfigurationError`）；
+- [x] Worker 资源集合**仍不含 Redis**，但**含 RabbitMQ**（裁决 J2）。
 
 ---
 
@@ -821,9 +892,11 @@ ACK / NACK 由**适配器**独占（端口 docstring 已定）；而「租约有
 
 **7. 验收标准**
 
-- [ ] `rabbitmq-test` 在 `compose.test.yaml` 里，端口与口令独立；
-- [ ] 用例之间**不串消息**；
-- [ ] 守卫断言同步且仍能拦住真正的越界。
+- [x] `rabbitmq-test` 在 `compose.test.yaml` 里，端口与口令独立
+（第 4 轮随 T07 提前落地）；
+- [x] 用例之间**不串消息**（逐用例唯一拓扑 + 断言队列初始为空）；
+- [x] 守卫断言同步且仍能拦住真正的越界；
+- [x] 失败用例**保留现场**并输出**脱敏**清理命令（命令已实测可用）。
 
 ---
 

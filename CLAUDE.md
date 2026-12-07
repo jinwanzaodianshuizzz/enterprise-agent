@@ -394,11 +394,11 @@ enterprise-agent/
 
 以下四组是**当前值**，会随阶段推进更新 —— 是快照，不是长期规范。
 
-**配置项清单**（**当前 52 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
+**配置项清单**（**当前 57 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
 `EA_HEALTH_PROBE_TIMEOUT_SECONDS` 与 `EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，
 Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`，
 Phase 1.1 新增 5 项 `EA_AUTH_*`，
-Phase 2.0b 切片 B 新增 8 项 `EA_RABBITMQ_*`）：
+Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 项））：
 `EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
 `EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
 `EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
@@ -412,6 +412,8 @@ Phase 2.0b 切片 B 新增 8 项 `EA_RABBITMQ_*`）：
 `EA_RABBITMQ_DEAD_LETTER_EXCHANGE`、`EA_RABBITMQ_DEAD_LETTER_QUEUE`、
 `EA_RABBITMQ_PREFETCH`、`EA_RABBITMQ_PUBLISH_TIMEOUT_SECONDS`、
 `EA_RABBITMQ_HEARTBEAT_SECONDS`、
+`EA_WORKER_POOL_TYPE`、`EA_WORKER_INSTANCE_ID`、`EA_WORKER_MAX_CONCURRENCY`、
+`EA_WORKER_LEASE_TTL_SECONDS`、`EA_WORKER_HEARTBEAT_INTERVAL_SECONDS`、
 `EA_HEALTH_PROBE_TIMEOUT_SECONDS`、`EA_HEALTH_PROBE_CACHE_TTL_SECONDS`、
 `EA_MODEL_BASE_URL`、`EA_MODEL_NAME`、`EA_MODEL_API_KEY`、`EA_MODEL_TIMEOUT_SECONDS`、
 `EA_AGENT_MAX_ITERATIONS`、`EA_AGENT_EXECUTION_TIMEOUT_SECONDS`、
@@ -445,8 +447,9 @@ Phase 2.0b 切片 B 新增 8 项 `EA_RABBITMQ_*`）：
 
 **依赖现状**：生产依赖为 `uuid6` / `fastapi` / `uvicorn[standard]` / `pydantic` /
 `pydantic-settings` / `sqlalchemy[asyncio]` / `psycopg[binary]` / `redis` /
-`langgraph`（锁 1.2.25）/ `langchain-core`（锁 1.9.0）/ `httpx`（版本约束 `>=0.29`）。
-**尚未引入**：`aio-pika` / `langfuse` / `pymilvus` / `minio` —— 随各自模块接入逐个落地。
+`aio-pika`（锁 `>=9,<11`）/ `langgraph`（锁 1.2.25）/ `langchain-core`（锁 1.9.0）/
+`httpx`（版本约束 `>=0.29`）。
+**尚未引入**：`langfuse` / `pymilvus` / `minio` —— 随各自模块接入逐个落地。
 
 **当前对外端点**（六个）：
 

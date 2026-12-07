@@ -28,12 +28,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import signal
-import socket
+import sys
 import uuid
 from datetime import UTC, datetime
 
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.application.agent_runtime import AgentRuntime, assemble_agent_runtime
@@ -50,35 +50,15 @@ from enterprise_agent.infrastructure.resource_sets import (
 from enterprise_agent.runtime.worker.models import WorkerStatus
 from enterprise_agent.runtime.worker.repository import WorkerRepository
 
-from ..assembly import assemble_worker_components
+from ..assembly import assemble_worker_components, ensure_rabbitmq_configured
+from .errors import WorkerConfigurationError
 from .executor import AgentEngineExecutor
-from .options import WorkerOptions
+from .options import build_worker_options
 from .topology import declare_topology
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["build_worker_options", "main", "run_worker"]
-
-
-def build_worker_options() -> WorkerOptions:
-    """构造 Worker 的运行参数。
-
-    **实例标识派生自「主机名 + 进程号」** —— 同一台机器上跑两个 Worker
-    实例时，两者的 ``instance_id`` 必须**不同**（该列唯一）；
-    「主机名 + pid」天然满足，且重启后自然变化（新进程是新实例）。
-
-    **本函数暂不读进程配置** —— ``EA_WORKER_*`` 配置项属 **T08**；
-    在那之前，参数取 :class:`WorkerOptions` 的默认值（与规格 §12 逐字
-    一致）。**不从环境变量另取一套** —— 宁可「只有一个来源」且暂时
-    写死，也不要出现第二处配置口径。
-
-    :return: Worker 运行参数。
-    """
-    return WorkerOptions(
-        instance_id=f"{socket.gethostname()}-{os.getpid()}",
-        hostname=socket.gethostname(),
-        pool_type="agent",
-    )
+__all__ = ["main", "run_worker"]
 
 
 async def _heartbeat_loop(
@@ -159,8 +139,14 @@ async def run_worker(settings: Settings) -> None:
     """运行 Agent Worker 进程（**直到收到停机信号**）。
 
     :param settings: 进程配置。
-    :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``。
+    :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``；
+        或 Worker 运行参数越界（如心跳间隔 ≥ 租约时长 / 2）。
     """
+    # **两条启动期护栏先于任何连接** —— 配置错了就不该先建连接池、
+    # 再在装配阶段报错：那时进程已经占住了外部资源。
+    ensure_rabbitmq_configured(settings)
+    options = build_worker_options(settings)
+
     resources = build_resources(ProcessRole.WORKER, settings)
     manager = ResourceManager()
     for resource in resources:
@@ -174,7 +160,6 @@ async def run_worker(settings: Settings) -> None:
         database = find_database_resource(resources)
         rabbitmq = find_rabbitmq_resource(resources)
 
-        options = build_worker_options()
         # **复用 API 侧的 Agent 运行时装配** —— 构图与编译只有**一份**实现
         # （两处各写一份 = 两处会漂移的副本）。
         agent_runtime = await assemble_agent_runtime(
@@ -262,10 +247,27 @@ def main() -> None:
     """启动 Agent Worker 进程。
 
     配置与日志在**启动前**完成初始化。
+
+    **配置错误以「非零退出 + 一行原因」结束** —— 启动期护栏
+    （缺 ``EA_RABBITMQ_URL``、心跳间隔越界、配置项本身非法）属于
+    **部署问题**：抛一整页堆栈只会让人在日志里翻找那一句真正的原因。
+
+    **两类配置错误都要接住** —— ``Settings`` **构造期**的取值校验
+    （如并发上限 < 1）与**装配期**的护栏（缺 MQ 地址、心跳越界）
+    都是「配置错了」，处理方式必须一致。
     """
-    settings = Settings()
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        # **配置层还没配好日志** —— 直接把错误打到 stderr。
+        print(f"Agent Worker 拒绝启动：配置非法 —— {exc}", file=sys.stderr)
+        sys.exit(2)
     configure_logging(settings)
-    asyncio.run(run_worker(settings))
+    try:
+        asyncio.run(run_worker(settings))
+    except WorkerConfigurationError as exc:
+        logger.error("Agent Worker 拒绝启动：%s", exc)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

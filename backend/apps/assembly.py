@@ -88,6 +88,7 @@ __all__ = [
     "WorkerComponents",
     "assemble_runtime_components",
     "assemble_worker_components",
+    "ensure_rabbitmq_configured",
 ]
 
 
@@ -195,6 +196,27 @@ def assemble_runtime_components(
     )
 
 
+def ensure_rabbitmq_configured(settings: Settings) -> None:
+    """校验「Worker 有 MQ」这条启动前提（组合层护栏）。
+
+    **为什么是护栏而不是「降级」** —— Worker 没有 MQ 就既不能消费消息，
+    也不能投递 Outbox 事件；「起来了也不干活」的进程比「起不来」更难排查
+    （规格 §12 的配置约束）。
+
+    **单独一个函数** —— 进程入口要在**建立任何连接之前**就失败，
+    装配入口要在**组装组件之前**就失败；两处共用同一句原因，
+    免得运维看到两个版本的报错文案。
+
+    :param settings: 进程配置。
+    :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``。
+    """
+    if settings.rabbitmq_url is None:
+        raise WorkerConfigurationError(
+            "未配置 EA_RABBITMQ_URL —— Agent Worker 拒绝启动"
+            "（没有 MQ 就既不能消费消息，也不能投递 Outbox 事件）"
+        )
+
+
 @dataclass(frozen=True)
 class WorkerComponents:
     """Agent Worker 的**装配产物**（组合层）。
@@ -249,11 +271,7 @@ async def assemble_worker_components(
     :return: Worker 组件的装配产物。
     :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``。
     """
-    if settings.rabbitmq_url is None:
-        raise WorkerConfigurationError(
-            "未配置 EA_RABBITMQ_URL —— Agent Worker 拒绝启动"
-            "（没有 MQ 就既不能消费消息，也不能投递 Outbox 事件）"
-        )
+    ensure_rabbitmq_configured(settings)
 
     runtime = assemble_runtime_components(session_factory)
     lease_manager = LeaseManager(
