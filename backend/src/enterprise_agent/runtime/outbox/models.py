@@ -58,11 +58,35 @@ __all__ = ["OutboxEvent", "OutboxStatus"]
 
 
 class OutboxStatus(StrEnum):
-    """投递状态（DDL：``outbox_event_status_check``）。"""
+    """投递状态（DDL：``outbox_event_status_check``）。
+
+    **四个取值的语义**（Phase 2.0d 切片 D · ADR-0045）：
+
+    ==============  =====================================================
+    取值            语义
+    ==============  =====================================================
+    ``PENDING``     待投递
+    ``PUBLISHED``   已投递成功
+    ``RETRYING``    投递失败、**可重试** —— 配 ``next_attempt_at``，
+                    到期后重新可被领取
+    ``FAILED``      投递失败**且已达重试上限、放弃** —— 终态，
+                    不再自动重投，留 ``last_error`` 待人工
+    ==============  =====================================================
+
+    **``FAILED`` 的语义被收窄** —— 原义是「投递失败」，现义是
+    「投递失败**且放弃**」。可重试的失败**不再终态**，由
+    ``next_attempt_at`` 驱动自动重试（切片 B 规格 §10.3 留给切片 D 的
+    「``FAILED`` 事件重投」由此**取代**，不是并存）。
+
+    **顺序敏感** —— 取值清单与 DDL 的 CHECK **逐字、含顺序**一致
+    （一致性守卫逐字比对 ORM ↔ DDL）；新增成员**追加到末尾**。
+    """
 
     PENDING = "PENDING"
     PUBLISHED = "PUBLISHED"
     FAILED = "FAILED"
+    #: 投递失败、可重试 —— Phase 2.0d 切片 D 新增，**追加到末尾**。
+    RETRYING = "RETRYING"
 
 
 class OutboxEvent(Base, CommonColumnsMixin, CreatedAtMixin):
@@ -122,6 +146,16 @@ class OutboxEvent(Base, CommonColumnsMixin, CreatedAtMixin):
     )
     publish_attempt: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
+    )
+    #: **下次可领取时刻** —— 投递退避的调度依据（Phase 2.0d · ADR-0045）。
+    #:
+    #: 可空 = **不参与退避调度**（``PENDING`` 行天然为空；已达上限的
+    #: 终态行也为空 —— 它不会再被领取）。
+    #:
+    #: 只有 ``status = 'RETRYING'`` 的行才有意义：投递失败且未达上限 ⇒
+    #: 写 ``status='RETRYING'`` 并写入本列；到期后重新可被领取。
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(

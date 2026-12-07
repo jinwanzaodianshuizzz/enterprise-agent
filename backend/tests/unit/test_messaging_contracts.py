@@ -48,13 +48,22 @@ def _消息(**覆盖: object) -> TaskDispatchMessage:
 
 
 def test_枚举取值清单逐字含顺序固定() -> None:
-    """枚举取值清单**逐字、含顺序**固定 —— DDL 的 CHECK 以它为源。"""
-    assert [成员.value for 成员 in OutboxEventType] == ["TASK_CREATED"]
+    """枚举取值清单**逐字、含顺序**固定 —— DDL 的 CHECK 以它为源。
+
+    **Phase 2.0d 切片 D 扩了一个成员** —— 恢复请求事件类型
+    （ADR-0044）。新成员**追加到末尾**：插在中间会让既有库的 CHECK
+    取值清单顺序与枚举漂移，一致性守卫立刻变红。
+    """
+    assert [成员.value for 成员 in OutboxEventType] == [
+        "TASK_CREATED",
+        "TASK_RECOVERY_REQUESTED",
+    ]
 
 
 def test_枚举成员值与名称一致() -> None:
     """成员**值**与名称一致 —— 值直接进 DDL 的 CHECK 取值清单。"""
     assert OutboxEventType.TASK_CREATED.value == "TASK_CREATED"
+    assert OutboxEventType.TASK_RECOVERY_REQUESTED.value == "TASK_RECOVERY_REQUESTED"
 
 
 # --------------------------------------------------------------------------------------

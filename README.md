@@ -109,6 +109,7 @@ enterprise-agent/
 | **Phase 2** | **Phase 2.0b** | 切片 B · 消息与执行（RabbitMQ 接入 / Outbox Publisher / Agent Worker / Lease·Heartbeat·Fencing） | **已落地** |
 | **Phase 2** | **Phase 2.0e** | 切片 E · 接入层与配置发布（Task 创建端点 / 幂等键读取点 / 默认配置快照发布路径 / Worker 回写 assistant 消息） | **已落地**（2026-12-07） |
 | **Phase 2** | **Phase 2.0c** | 切片 C · 流式与可观测（Event Manager / SSE Gateway / Checkpointer 接入 / 前端 SSE 流式与生成中断） | **已落地**（2026-12-07；[ADR-0042](docs/adr/0042-phase-2-slice-c-streaming-and-observability.md)，票据 `EA-2C0-T01 ~ T08` 全部实施完毕） |
+| **Phase 2** | **Phase 2.0d** | 切片 D · 故障恢复（Scheduler + Maintenance Worker + 恢复扫描 + Outbox 退避重试） | ⬜ 待实施（规格已定稿，见 [切片 D 规格](docs/development/phase-2.0d-fault-recovery.md)） |
 | Phase 2 – 7 | — | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 进行中 |
 
 > **基线 Phase 1 的四个子阶段已全部落地**（1.0 / 1.1 / 1.2 / 1.3）。

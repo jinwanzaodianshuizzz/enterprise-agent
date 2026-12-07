@@ -805,6 +805,48 @@ class Settings(BaseSettings):
     #: 因此该约束由 Worker 装配层承担（``apps/agent_worker/options.py``）。
     worker_heartbeat_interval_seconds: float = Field(default=15.0, gt=0)
 
+    # —— 故障恢复与 Outbox 投递可靠性（Phase 2.0d 切片 D · ADR-0044 / ADR-0045）——
+    #
+    #: 这七项分属三组：**维护进程的拓扑**、**恢复判定与上限**、
+    #: **Outbox 投递退避**。它们都由**进程级配置**收口 ——
+    #: 恢复链路是部署形态的一部分（跑几个 Scheduler、扫多宽、投多少），
+    #: 不是数据库里的业务配置。
+    #:
+    #: **命名口径** —— 按规格 §12.2 的**表格**取名
+    #: （`EA_MAINTENANCE_*` / `EA_RECOVERY_*` / `EA_OUTBOX_*`）。
+    #: ⚠ 规格同节的「改名理由」段说「不另起 `EA_MAINTENANCE_*` 前缀」，
+    #: **与表格矛盾**（票据 J21 已记下该冲突，裁决为**以表格为准**）；
+    #: 若日后改名，**三处须同改**：本模型、`backend/.env.example`、
+    #: `CLAUDE.md` §7.2 的配置项清单。
+    #:
+    #: 维护队列名（durable）—— 恢复请求事件的消费队列。
+    maintenance_queue: str = "ea.maintenance.tasks"
+    #: 维护队列的死信队列名。
+    maintenance_dead_letter_queue: str = "ea.maintenance.tasks.dlq"
+    #: 恢复扫描的周期（秒）—— Scheduler 每隔这么久判一次「谁需要恢复」。
+    #:
+    #: **不另立「失联宽限期」** —— 判定用的宽限期取**租约时长**
+    #: （``EA_WORKER_LEASE_TTL_SECONDS``），与 Worker 失联判定**同一口径**；
+    #: 两个互相打架的「失联标准」正是要避免的。
+    maintenance_scan_interval_seconds: float = Field(default=30.0, gt=0)
+    #: 单个 Task 的**恢复尝试上限**。
+    #:
+    #: 计数口径是该 Task 的**最大 `agent_run.attempt`**（不加计数列）。
+    #: 达上限 ⇒ Task 进入 ``FAILED`` 终态并发 ``TASK_FAILED`` 事件。
+    recovery_max_attempts: int = Field(default=3, ge=1)
+    #: Outbox 投递退避的**基数**（秒）。
+    #:
+    #: 退避时长 = ``base × 2^(已失败次数 - 1)``，封顶到
+    #: ``EA_OUTBOX_RETRY_MAX_SECONDS``。
+    outbox_retry_base_seconds: float = Field(default=2.0, gt=0)
+    #: Outbox 投递退避的**封顶**（秒）。
+    outbox_retry_max_seconds: float = Field(default=300.0, gt=0)
+    #: 单条 Outbox 事件的**最大投递次数**。
+    #:
+    #: 达上限 ⇒ ``status='FAILED'``（终态）+ 保留 ``last_error``，
+    #: **不再自动重投**。
+    outbox_max_publish_attempts: int = Field(default=10, ge=1)
+
     # —— 健康检查 ——
     #: 单次依赖探测的超时边界（秒）。
     #:

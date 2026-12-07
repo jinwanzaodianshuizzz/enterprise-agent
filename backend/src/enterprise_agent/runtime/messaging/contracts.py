@@ -54,7 +54,15 @@ __all__ = [
 class OutboxEventType(StrEnum):
     """Outbox 事件类型 —— ``outbox_event.event_type`` 的取值域。
 
-    **本切片只有一种消息**：「Task 被创建了，该执行了」。
+    **两种消息**（Phase 2.0d 切片 D 起）：
+
+    * ``TASK_CREATED`` —— 「Task 被创建了，该执行了」；
+    * ``TASK_RECOVERY_REQUESTED`` —— 「请来恢复这个 Task」
+      （**恢复请求**，由 Scheduler 判定后登记；消费端行为与前者**完全不同**）。
+
+    **为什么恢复请求要单列一个取值** —— 它的消费端不是「执行这个 Task」，
+    而是「把这个失联 Task 重新推回队列」。两者的处理分支、幂等锚点、
+    失败语义都不同；混用一个取值会让消费端「按事件内容猜意图」。
 
     **成员顺序即契约** —— DDL 的 ``CHECK (event_type IN (...))`` 取值清单
     由本枚举生成（:func:`enum_check_sqltext`），而一致性守卫**逐字、含顺序**
@@ -68,6 +76,10 @@ class OutboxEventType(StrEnum):
 
     #: Task 创建 —— 触发 Agent Worker 执行。
     TASK_CREATED = "TASK_CREATED"
+
+    #: 恢复请求 —— 「请来恢复这个 Task」（Phase 2.0d 切片 D 新增，
+    #: **追加到末尾**）。
+    TASK_RECOVERY_REQUESTED = "TASK_RECOVERY_REQUESTED"
 
 
 class TaskDispatchMessage(BaseModel):

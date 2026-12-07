@@ -277,7 +277,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 | Run 状态 | `PENDING` / `RUNNING` / `WAITING_APPROVAL` / `SUCCEEDED` / `FAILED` / `CANCELLED` / `LOST` | §9.1 行 975–983 |
 | 文档状态 | `UPLOADED` / `PARSING` / `PARSED` / `CHUNKING` / `EMBEDDING` / `INDEXING` / `PUBLISHED` / `FAILED` / `DELETED` | §10.3 行 1178–1188 |
 | AgentEvent 类型 | `TASK_CREATED` / `TASK_STARTED` / `TASK_COMPLETED` / `TASK_FAILED` / `TASK_CANCELLED` / `EXECUTION_PROGRESS` / `LLM_STARTED` / `LLM_COMPLETED` / `RETRIEVAL_STARTED` / `RETRIEVAL_COMPLETED` / `TOOL_STARTED` / `TOOL_COMPLETED` / `APPROVAL_REQUIRED` / `APPROVAL_COMPLETED` / `MESSAGE_DELTA` / `MESSAGE_COMPLETED` / `ERROR` | §11.1 行 1295–1313 |
-| Outbox 事件类型 | `TASK_CREATED` | ADR-0034 D5 |
+| Outbox 事件类型 | `TASK_CREATED` / `TASK_RECOVERY_REQUESTED` | ADR-0034 D5 · ADR-0044 |
 | 风险等级 | `LOW` / `MEDIUM` / `HIGH` / `CRITICAL` | §6.2 行 802–807 |
 | 工具错误分类 | `VALIDATION_ERROR` / `AUTHENTICATION_ERROR` / `PERMISSION_DENIED` / `APPROVAL_REQUIRED` / `RESOURCE_NOT_FOUND` / `RATE_LIMITED` / `TIMEOUT` / `UPSTREAM_ERROR` / `INTERNAL_ERROR` | ADR-0010 |
 | Worker Pool 类型 | `agent` / `tool` / `rag` / `maintenance` | §9.3 行 999–1007 |
@@ -635,8 +635,9 @@ psql -f scripts/init_db.sql
 | `payload` | `jsonb` | NOT NULL | — | 消息载荷（**契约的序列化结果**，非裸 dict） | 【已裁决】ADR-0029 D2 |
 | `idempotency_key` | `text` | 可空 | — | 业务幂等键；非空时受部分唯一索引约束 | 【已裁决】ADR-0034 D5 |
 | `message_version` | `smallint` | NOT NULL | `1` | 消息契约版本号 | 【已裁决】ADR-0034 D5 |
-| `status` | `text` | NOT NULL | `'PENDING'` | `PENDING` / `PUBLISHED` / `FAILED` | 【已裁决】§2.2 R9 |
-| `publish_attempt` | `int` | NOT NULL | `0` | 发布尝试次数 | 【推导】 |
+| `status` | `text` | NOT NULL | `'PENDING'` | `PENDING` / `PUBLISHED` / `FAILED` / `RETRYING` | 【已裁决】§2.2 R9 · ADR-0045 |
+| `publish_attempt` | `int` | NOT NULL | `0` | 发布尝试次数（**累计投递次数**，含成功那次） | 【已裁决】ADR-0045 |
+| `next_attempt_at` | `timestamptz` | 可空 | — | 下次可领取时刻（退避调度依据）；空 = 不参与退避调度 | 【已裁决】ADR-0045 |
 | `last_error` | `text` | 可空 | — | 最近一次发布失败原因 | 【推导】 |
 | `created_at` | `timestamptz` | NOT NULL | `now()` | | 【已裁决】ADR-0015 二 |
 | `published_at` | `timestamptz` | 可空 | — | 发布成功时刻 | 【基线】§14.1 行 1579 |
@@ -762,7 +763,7 @@ checkpoint —— 一次执行的多个节点写入），必须有独立的载�
 | R6 | `agent_task` / `agent_run` 错误字段形态 | 2 张表 | `error_code` 取统一错误分类枚举（含 `INTERNAL_ERROR`）；`error_message` 面向用户 | 已裁决 |
 | R7 | `worker.status` 取值集合 | `worker` | `IDLE` / `BUSY` / `DRAINING` / `LOST` | 已裁决 |
 | R8 | `fencing_token` 分配机制 | `worker_lease` | PostgreSQL 全局序列 | 已裁决 · ADR-0015 三 |
-| R9 | `outbox_event.status` 是否保留 | `outbox_event` | **保留**（`PENDING`/`PUBLISHED`/`FAILED`） | 已裁决 |
+| R9 | `outbox_event.status` 是否保留 | `outbox_event` | **保留**（`PENDING`/`PUBLISHED`/`FAILED`/`RETRYING`）—— **2026-12-08 修订**（[ADR-0045](../adr/0045-outbox-delivery-reliability.md)）：`FAILED` 语义**收窄**为「投递失败**且已达上限、放弃**」；可重试的失败落 `RETRYING` + `next_attempt_at`，到期重投 | 已裁决 · 2026-12-08 ADR-0045 修订 |
 | R10 | `tool_execution.tool_revision_id` 是否需要 | `tool_execution` | **保留** | 已裁决 |
 | R11 | `tool_execution.status` 取值集合 | `tool_execution` | `PENDING`/`RUNNING`/`SUCCEEDED`/`FAILED`/`TIMEOUT`/`REJECTED` | 已裁决 |
 | R12 | `error_details` 存储范围 | `tool_execution` | **存储**，经脱敏器过滤；**不存完整堆栈** | 已裁决 · ADR-0019 五 |

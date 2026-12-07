@@ -63,9 +63,11 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 
 -- ---------------------------------------------------------------------
 -- 步骤 3 · 引入版本化脚本
--- 按版本号升序引入。新增迁移时追加 V0004__*.sql 并在此处追加一行 \ir。
+-- 按版本号升序引入。新增迁移时追加 V0005__*.sql 并在此处追加一行 \ir。
 -- （V0002 已被 Phase 2.0 前置占用 —— 见 ADR-0035 D7；
---   V0003 已被 Phase 2.0b 切片 B 占用 —— 见 ADR-0034 D5。）
+--   V0003 已被 Phase 2.0b 切片 B 占用 —— 见 ADR-0034 D5；
+--   V0004 已被 Phase 2.0c 切片 C 占用 —— 见 ADR-0042 D11；
+--   V0005 已被 Phase 2.0d 切片 D 占用 —— 见 ADR-0045 / ADR-0044。）
 -- ---------------------------------------------------------------------
 \echo '>>> [3/3] 引入版本化脚本'
 
@@ -80,6 +82,9 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 -- Phase 2.0c 切片 C：Checkpointer 的**独立 Schema**（只建空 Schema，
 -- 内部表由上游 `.setup()` 建 —— ADR-0042 D11）。
 \ir sql/V0004__checkpointer_schema.sql
+-- Phase 2.0d 切片 D：Outbox 投递退避重试（RETRYING 状态 + next_attempt_at 列）
+-- + 恢复请求事件类型（TASK_RECOVERY_REQUESTED）—— ADR-0045 / ADR-0044。
+\ir sql/V0005__outbox_retry_and_recovery_event.sql
 
 -- =====================================================================
 -- 说明：
