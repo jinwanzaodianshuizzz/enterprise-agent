@@ -42,11 +42,11 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.application.api.exceptions import (
-    DependencyUnavailableError,
     ResourceNotFoundError,
 )
 from enterprise_agent.application.iam.identity import (
     IdentityProvider,
+    parse_identity_uuid,
 )
 from enterprise_agent.application.services.agent_service import AgentService
 from enterprise_agent.harness.engine.errors import AgentValidationError
@@ -156,8 +156,8 @@ class SessionService:
         :raises DependencyUnavailableError: 身份标识不是合法 UUID。
         """
         identity = await self._identity_provider.current_identity(bearer_token)
-        tenant_id = _parse_identity_uuid(identity.tenant_id, field="tenant_id")
-        user_id = _parse_identity_uuid(identity.user_id, field="user_id")
+        tenant_id = parse_identity_uuid(identity.tenant_id, field="tenant_id")
+        user_id = parse_identity_uuid(identity.user_id, field="user_id")
 
         async with transaction(self._session_factory) as session:
             created = await self._sessions.create_session(
@@ -195,8 +195,8 @@ class SessionService:
         :raises DependencyUnavailableError: 身份标识不是合法 UUID。
         """
         identity = await self._identity_provider.current_identity(bearer_token)
-        tenant_id = _parse_identity_uuid(identity.tenant_id, field="tenant_id")
-        user_id = _parse_identity_uuid(identity.user_id, field="user_id")
+        tenant_id = parse_identity_uuid(identity.tenant_id, field="tenant_id")
+        user_id = parse_identity_uuid(identity.user_id, field="user_id")
 
         async with read_session(self._session_factory) as session:
             records = await self._sessions.list_visible(
@@ -242,8 +242,8 @@ class SessionService:
         :raises DependencyUnavailableError: 身份标识不是合法 UUID。
         """
         identity = await self._identity_provider.current_identity(bearer_token)
-        tenant_id = _parse_identity_uuid(identity.tenant_id, field="tenant_id")
-        user_id = _parse_identity_uuid(identity.user_id, field="user_id")
+        tenant_id = parse_identity_uuid(identity.tenant_id, field="tenant_id")
+        user_id = parse_identity_uuid(identity.user_id, field="user_id")
 
         async with read_session(self._session_factory) as session:
             await self._require_visible_session(session, session_id, tenant_id, user_id)
@@ -295,8 +295,8 @@ class SessionService:
             raise AgentValidationError("content 不能为空")
 
         identity = await self._identity_provider.current_identity(bearer_token)
-        tenant_id = _parse_identity_uuid(identity.tenant_id, field="tenant_id")
-        user_id = _parse_identity_uuid(identity.user_id, field="user_id")
+        tenant_id = parse_identity_uuid(identity.tenant_id, field="tenant_id")
+        user_id = parse_identity_uuid(identity.user_id, field="user_id")
 
         # —— 步骤 1：校验会话归属（不存在 / 不可见 ⇒ 404）——
         async with read_session(self._session_factory) as session:
@@ -368,23 +368,6 @@ class SessionService:
                 "会话不存在",
                 details={"session_id": str(session_id)},
             )
-
-
-def _parse_identity_uuid(value: str, *, field: str) -> uuid.UUID:
-    """把身份携带的**字符串**标识转成 UUID。
-
-    :param value: 身份提供方给出的标识（字符串）。
-    :param field: 字段名 —— 用于诊断。
-    :return: 对应的 UUID。
-    :raises DependencyUnavailableError: 标识不是合法 UUID。
-    """
-    try:
-        return uuid.UUID(value)
-    except (ValueError, AttributeError, TypeError) as exc:
-        raise DependencyUnavailableError(
-            "身份标识无法解析，当前能力不可用",
-            details={"reason": "IDENTITY_ID_NOT_UUID", "field": field},
-        ) from exc
 
 
 def _build_metadata(response: dict[str, Any]) -> dict[str, Any] | None:

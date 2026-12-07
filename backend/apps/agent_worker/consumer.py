@@ -18,6 +18,12 @@
       ├─ 回写 Run / Task 终态（**先校验租约仍然有效**）
       └─ 释放 Lease
 
+**执行成功后落 assistant 消息**（Phase 2.0e · EA-2E0-T05）——
+回写时**先落 assistant 消息（带 ``task_id`` 与 ``run_id``）、再转终态**，
+两者在**同一个事务**里。这是 ADR-0019 R3「助手消息必须有 ``task_id``」
+的**唯一落点** —— 同步路径（``POST /sessions/{id}/messages``）的
+assistant 消息**继续恒为** ``NULL``（ADR-0041 D4 收窄了适用范围）。
+
 **三条纪律**（规格 §9.2 / §9.3 / §10.3）：
 
 1. **执行不在事务里** —— 一次 Agent 执行是长耗时的外部调用，
@@ -39,10 +45,13 @@ import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from enterprise_agent.application.iam.repository import UserRoleRepository
 from enterprise_agent.infrastructure.redaction import redact_connection_urls_in_text
 from enterprise_agent.runtime.errors import InvalidStateTransitionError, TaskNotFoundError
+from enterprise_agent.runtime.message.manager import MessageManager
+from enterprise_agent.runtime.message.models import MessageRole
 from enterprise_agent.runtime.messaging.contracts import (
     TaskDispatchMessage,
     parse_task_dispatch,
@@ -89,6 +98,8 @@ class TaskDispatchHandler:
     :param read_scope: **读会话作用域**。
     :param options: Worker 运行参数。
     :param roles: 角色查询仓储；``None`` 时不查角色（上下文里角色为空）。
+    :param messages: 消息编排器 —— 执行成功后回写 assistant 消息；
+        ``None`` 时自建一个。
     """
 
     def __init__(
@@ -103,6 +114,7 @@ class TaskDispatchHandler:
         read_scope: SessionScope,
         options: WorkerOptions,
         roles: UserRoleRepository | None = None,
+        messages: MessageManager | None = None,
     ) -> None:
         """构造处理器（**不建立连接**）。"""
         self._tasks = tasks
@@ -114,6 +126,7 @@ class TaskDispatchHandler:
         self._read_scope = read_scope
         self._options = options
         self._roles = roles
+        self._messages = messages if messages is not None else MessageManager()
 
     # -- 主流程 ----------------------------------------------------------------
 
@@ -251,7 +264,9 @@ class TaskDispatchHandler:
         execution = asyncio.create_task(self._executor.execute(context, query))
         renewal = asyncio.create_task(self._renew_loop(lease, execution, lost))
         try:
-            await execution
+            # **答复文本必须接住** —— 它是 assistant 消息的正文
+            # （Phase 2.0e · EA-2E0-T05：R3 生效的落点）。
+            answer = await execution
         except asyncio.CancelledError:
             if lost.is_set():
                 # **失权导致的取消** —— 不写状态（过期 Worker 不得产生
@@ -267,7 +282,7 @@ class TaskDispatchHandler:
             renewal.cancel()
             await asyncio.gather(renewal, return_exceptions=True)
 
-        await self._write_back(task, run, lease, succeeded=True)
+        await self._write_back(task, run, lease, succeeded=True, answer=answer)
 
     async def _renew_loop(
         self,
@@ -312,17 +327,26 @@ class TaskDispatchHandler:
         *,
         succeeded: bool,
         error: Exception | None = None,
+        answer: str | None = None,
     ) -> None:
-        """回写 Run 与 Task 的终态 —— **先校验执行权**。
+        """回写 **assistant 消息** 与 Run / Task 的终态 —— **先校验执行权**。
 
         **失权就不写** —— 过期 Worker 的写入必须被拒绝
-        （CLAUDE.md §5.9；规格 §10.3）。
+        （CLAUDE.md §5.9；规格 §10.3）。消息与状态**一并不写**。
+
+        **顺序是「先消息、后终态」**（规格 D19）—— Task 状态是
+        「客户端读到的真相」，assistant 消息是它的**载荷**；
+        先落消息再转状态，Task 变 ``SUCCEEDED`` 时它的答案**一定已经可读**。
+
+        **同一事务** —— assistant 消息与两次状态转换共用**同一个**
+        ``async with self._write_scope()`` 块（规格 §11.3）。
 
         :param task: Task 领域值对象。
         :param run: Run 领域值对象。
         :param lease: 租约凭证。
         :param succeeded: 执行是否成功。
         :param error: 失败时的异常。
+        :param answer: 执行产出的答复文本 —— 成功时用它落 assistant 消息。
         """
         if not await self._lease_is_valid(lease):
             logger.warning("失权后不写状态：run_id=%s task_id=%s", run.id, task.id)
@@ -333,6 +357,8 @@ class TaskDispatchHandler:
         now = datetime.now(UTC)
 
         async with self._write_scope() as session:
+            if succeeded and answer is not None:
+                await self._append_assistant_message(session, task=task, run=run, answer=answer)
             await self._run_manager.transition_run(
                 session,
                 tenant_id=task.tenant_id,
@@ -350,6 +376,47 @@ class TaskDispatchHandler:
                 error_code=error_code,
                 error_message=error_message,
                 completed_at=now,
+            )
+
+    async def _append_assistant_message(
+        self,
+        session: Any,
+        *,
+        task: TaskRecord,
+        run: RunRecord,
+        answer: str,
+    ) -> None:
+        """落一条 **assistant 消息**，带上 ``task_id`` 与 ``run_id``。
+
+        **这是 R3 的落点**（ADR-0019 §2.2 / ADR-0041 D4）——
+        「经 Task 执行的助手消息必须有 ``task_id``」由应用层保证。
+
+        **落在 SAVEPOINT 里** —— 落库失败时只回滚这一段，
+        外层事务仍然可用，于是**终态照常推进**（规格 D20：
+        执行成功是**事实**，消息写不进去是**另一个**故障）。
+        「Task 成功但无 assistant 消息」的补偿扫描**属切片 D**。
+
+        :param session: 当前写事务的会话。
+        :param task: Task 领域值对象。
+        :param run: Run 领域值对象。
+        :param answer: 答复文本。
+        """
+        try:
+            async with session.begin_nested():
+                await self._messages.append_message(
+                    session,
+                    tenant_id=task.tenant_id,
+                    session_id=task.session_id,
+                    role=MessageRole.ASSISTANT.value,
+                    content=answer,
+                    task_id=task.id,
+                    run_id=run.id,
+                )
+        except Exception:
+            logger.exception(
+                "落 assistant 消息失败（终态不受影响）：run_id=%s task_id=%s",
+                run.id,
+                task.id,
             )
 
     async def _lease_is_valid(self, lease: LeaseGrant) -> bool:

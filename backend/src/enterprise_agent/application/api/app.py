@@ -42,8 +42,11 @@ from enterprise_agent.application.api.middleware import (
 )
 from enterprise_agent.application.api.routers import health as health_routers
 from enterprise_agent.application.api.routers import v1 as v1_routers
+from enterprise_agent.application.config.repository import ConfigSnapshotRepository
+from enterprise_agent.application.runtime_components import assemble_runtime_components
 from enterprise_agent.application.services.agent_service import AgentService
 from enterprise_agent.application.services.session_service import SessionService
+from enterprise_agent.application.services.task_service import TaskService
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.health import DatabaseProbe
 from enterprise_agent.infrastructure.health.service import HealthService
@@ -61,6 +64,7 @@ from enterprise_agent.infrastructure.resource_sets import (
     find_database_resource,
     find_redis_resource,
 )
+from enterprise_agent.runtime.message.manager import MessageManager
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +219,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             app.state.session_service = None
 
+        # —— Runtime 组件与 Task 服务（Phase 2.0e · EA-2E0-T04）——
+        #
+        # **Task 创建端点需要 Runtime 组件**（会话 / Task 编排器）
+        # 与**配置快照只读仓储**。
+        #
+        # **API 进程仍然不连 RabbitMQ** —— Outbox 事件由
+        # ``TaskManager.create_task`` 在**同事务**内登记到 ``outbox_event``，
+        # 由 **Agent Worker 进程内嵌的投递器**送出（切片 B D15）。
+        #
+        # **数据库未启用时** ``session_factory`` 是 ``None``
+        # ⇒ Runtime 组件与 Task 服务**不装配**（依赖注入返回 503）。
+        app.state.runtime_components = None
+        app.state.task_service = None
+        if session_factory is not None:
+            runtime_components = assemble_runtime_components(session_factory)
+            app.state.runtime_components = runtime_components
+            # **需要身份提供方**：Task 必须归属到可信身份。
+            # 无身份来源时同样**不装配** —— 装配一个必然失败的对象不如不装配。
+            if agent_runtime.identity_provider is not None:
+                app.state.task_service = TaskService(
+                    session_factory=session_factory,
+                    identity_provider=agent_runtime.identity_provider,
+                    tasks=runtime_components.task_manager,
+                    messages=MessageManager(),
+                    sessions=runtime_components.session_manager,
+                    configs=ConfigSnapshotRepository(),
+                )
+
         phase_tracker.advance(ProcessPhase.SERVING)
 
         try:
@@ -247,6 +279,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.auth_service = None
             app.state.chat_model = None
             app.state.session_service = None
+            app.state.runtime_components = None
+            app.state.task_service = None
             phase_tracker.advance(ProcessPhase.STOPPED)
 
     docs_enabled = resolved.openapi_docs_enabled

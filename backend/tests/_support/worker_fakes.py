@@ -27,14 +27,51 @@ from enterprise_agent.runtime.worker.lease_manager import LeaseGrant
 __all__ = [
     "FakeExecutor",
     "FakeLeaseManager",
+    "FakeMessageManager",
     "FakeRunManager",
     "FakeScope",
+    "FakeSession",
     "FakeTaskManager",
     "FakeTaskRepository",
     "make_lease_grant",
     "make_run_record",
     "make_task_record",
 ]
+
+
+class FakeSavepoint:
+    """假的 **SAVEPOINT** 上下文 —— 记录进入 / 提交 / 回滚。
+
+    **为什么需要它** —— Worker 回写 assistant 消息时把它放进
+    ``session.begin_nested()``（落库失败只回滚这一段，
+    外层事务仍然可用）。单元层不连数据库，但**必须提供同形的形状**，
+    否则「落库失败不改终态」那条路径根本走不到。
+    """
+
+    def __init__(self, session: FakeSession) -> None:
+        self._session = session
+
+    async def __aenter__(self) -> None:
+        """进入保存点 —— 记录一次。"""
+        self._session.savepoints.append("begin")
+        return None
+
+    async def __aexit__(self, exc_type: object, *exc_info: object) -> bool:
+        """退出保存点 —— 异常时记回滚，**不吞异常**。"""
+        self._session.savepoints.append("rollback" if exc_type else "commit")
+        return False
+
+
+class FakeSession:
+    """假的 ``AsyncSession`` —— 只提供 Worker 写入路径用到的形状。"""
+
+    def __init__(self) -> None:
+        #: SAVEPOINT 的进出记录 —— 供断言「消息落在保存点里」。
+        self.savepoints: list[str] = []
+
+    def begin_nested(self) -> FakeSavepoint:
+        """开启一个保存点（与 ``AsyncSession.begin_nested`` 同形）。"""
+        return FakeSavepoint(self)
 
 
 class FakeScope:
@@ -45,15 +82,19 @@ class FakeScope:
 
     def __init__(self) -> None:
         self.entered = 0
+        #: 本作用域产出的会话 —— 供断言 SAVEPOINT 的进出。
+        self.sessions: list[FakeSession] = []
 
     def __call__(self) -> FakeScope:
         """作为作用域工厂使用（与 ``SessionScope`` 同形）。"""
         return self
 
-    async def __aenter__(self) -> object:
-        """进入作用域 —— 计数一次。"""
+    async def __aenter__(self) -> FakeSession:
+        """进入作用域 —— 计数一次并产出会话。"""
         self.entered += 1
-        return object()
+        会话 = FakeSession()
+        self.sessions.append(会话)
+        return 会话
 
     async def __aexit__(self, *exc_info: object) -> bool:
         """退出作用域 —— 不吞异常。"""
@@ -163,6 +204,25 @@ class FakeExecutor:
         if self.error is not None:
             raise self.error
         return self.answer
+
+
+@dataclass
+class FakeMessageManager:
+    """假的消息编排器 —— 记录追加调用，可指定抛错。
+
+    **落库失败的可控性** —— ``error`` 非空时抛它，用来验证
+    「消息落库失败**不改** Task 终态」那条口径（规格 D20）。
+    """
+
+    error: Exception | None = None
+    append_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    async def append_message(self, session: Any, **kwargs: Any) -> Any:
+        """记录一次追加；``error`` 非空时抛出它。"""
+        self.append_calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return kwargs
 
 
 def make_lease_grant(

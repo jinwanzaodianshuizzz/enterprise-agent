@@ -64,8 +64,11 @@ class MessageManager:
         :param session_id: 所属会话标识。
         :param role: 消息角色（``user`` / ``assistant`` / ``system`` / ``tool``）。
         :param content: 消息正文。
-        :param task_id: 归属的 Task —— 本阶段恒为 ``None``（ADR-0039 D3）。
-        :param run_id: 归属的 Run —— 本阶段恒为 ``None``（ADR-0039 D3）。
+        :param task_id: 归属的 Task —— **经 Task 执行的助手消息必填**
+            （ADR-0041 D4 落地于 Phase 2.0e）；**同步路径**
+            （``POST /sessions/{id}/messages``）的消息**继续为** ``None``。
+        :param run_id: 归属的 Run —— 同 :attr:`task_id`：
+            **经 Task 执行的助手消息必填**，同步路径**继续为** ``None``。
         :param message_metadata: 附加元数据 —— 可空。
         :return: 消息的领域值对象。
         """

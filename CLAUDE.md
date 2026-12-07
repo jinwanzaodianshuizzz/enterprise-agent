@@ -451,7 +451,7 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 `httpx`（版本约束 `>=0.29`）。
 **尚未引入**：`langfuse` / `pymilvus` / `minio` —— 随各自模块接入逐个落地。
 
-**当前对外端点**（六个）：
+**当前对外端点**（七个）：
 
 * `POST {EA_API_PREFIX}/agent/execute` —— 同步执行一次 Agent 交互，
   请求体只有 `query`（必填）与 `metadata`（可选），**不含任何身份字段**；
@@ -462,10 +462,19 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 * `GET {EA_API_PREFIX}/sessions` —— 列出当前身份可见的会话（按最近活跃倒序）；
 * `GET {EA_API_PREFIX}/sessions/{session_id}/messages` —— 取消息历史（按 `seq` 升序）；
 * `POST {EA_API_PREFIX}/sessions/{session_id}/messages` —— 发消息
-  （落 user 消息 → 同步执行 → 落 assistant 消息）。
+  （落 user 消息 → 同步执行 → 落 assistant 消息）；
+* `POST {EA_API_PREFIX}/sessions/{session_id}/tasks` —— **创建任务**
+  （Phase 2.0e：返回 **202** + `{request_id, task_id, session_id, status}`；
+  同事务落「user 消息 + Task + Outbox 事件」；执行在 Worker 侧，
+  assistant 消息**带** `task_id` / `run_id`）。
 
 **会话相关端点一律不含身份字段** —— 租户与创建者由**服务端解析的身份**注入
 （与 `POST /agent/execute` 同一纪律）。
+
+**两条消息链路并存** —— `POST /sessions/{id}/messages`（**同步**）的 assistant
+消息 `task_id` / `run_id` **恒为 `NULL`**；`POST /sessions/{id}/tasks`
+（**异步**，经 Worker 执行）的 assistant 消息**必带** `task_id` / `run_id`
+（R3 生效；ADR-0041 D4）。
 
 错误契约见 [`docs/api/http-error-envelope.md`](docs/api/http-error-envelope.md)。
 

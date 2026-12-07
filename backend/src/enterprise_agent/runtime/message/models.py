@@ -101,9 +101,9 @@ class AgentMessage(Base, CommonColumnsMixin, CreatedAtMixin):
         ),
         nullable=False,
     )
-    #: 归属的 Task —— **Phase 1.2 恒为 NULL**（ADR-0039 D3）：
-    #: Task 行建不出来（``config_snapshot_id`` 是 ``NOT NULL`` 外键，
-    #: 而 PG 里没有配置数据），R3 的义务推迟到 Phase 2 切片 B。
+    #: 归属的 Task —— **经 Task 执行的助手消息必填**（ADR-0041 D4，
+    #: 落地于 Phase 2.0e）；**同步路径**（``POST /sessions/{id}/messages``）
+    #: 的消息**继续为** ``NULL``（ADR-0019 R3 的适用范围已收窄）。
     task_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid,
         ForeignKey(
@@ -113,7 +113,7 @@ class AgentMessage(Base, CommonColumnsMixin, CreatedAtMixin):
         ),
         nullable=True,
     )
-    #: 归属的 Run —— 同 :attr:`task_id`，本阶段恒为 NULL。
+    #: 归属的 Run —— 同 :attr:`task_id`。
     run_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid,
         ForeignKey(

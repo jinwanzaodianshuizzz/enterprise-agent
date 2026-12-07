@@ -55,6 +55,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 # ``NoReferencedTableError``。
 import enterprise_agent.application.orm_registry  # noqa: F401
 from enterprise_agent.application.iam.repository import UserRoleRepository
+from enterprise_agent.application.runtime_components import (
+    RuntimeComponents,
+    assemble_runtime_components,
+)
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
@@ -67,12 +71,9 @@ from enterprise_agent.infrastructure.resource_sets import (
     build_resources,
     find_database_resource,
 )
-from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
+from enterprise_agent.runtime.message.manager import MessageManager
 from enterprise_agent.runtime.messaging.outbox_publisher import OutboxPublisher
 from enterprise_agent.runtime.ports.messaging_port import MessagePort
-from enterprise_agent.runtime.run.manager import RunManager
-from enterprise_agent.runtime.session.manager import SessionManager
-from enterprise_agent.runtime.task.manager import TaskManager
 from enterprise_agent.runtime.task.repository import TaskRepository
 from enterprise_agent.runtime.worker.lease_manager import LeaseManager, WorkerIdentity
 
@@ -140,60 +141,6 @@ class DatabaseSessionProvider:
     async def stop(self) -> None:
         """释放资源。**幂等** —— 重复调用不抛异常。"""
         await self._manager.stop_all()
-
-
-@dataclass(frozen=True)
-class RuntimeComponents:
-    """Runtime 层组件的**装配产物**（组合层）。
-
-    **只有 Manager、没有会话** —— 三个 Manager 一律接收**外部传入**的
-    ``AsyncSession``，自身不开事务（规格 §9.3 / ADR-0023 D3）。
-    因此本产物是**无状态**的：会话由调用方在每次调用时传入，
-    装配层不替调用方决定事务边界。
-
-    **``CheckpointCoordinator`` 例外** —— 它经 Ports 通道被 Harness 调用，
-    而 Harness 手里没有会话（边界文档 §5.1），因此它持有的是**会话作用域**
-    （由组合层用基础设施层的 ``transaction()`` / ``read_session()`` 构造），
-    不是会话本身。
-
-    **为什么用 frozen dataclass 而不是四个独立的返回值** —— 四个组件
-    总是一起被 Worker 装配，捆成一个产物比让调用方记住四个装配函数更不易漏。
-
-    :param session_manager: 会话编排器。
-    :param task_manager: 任务编排器。
-    :param run_manager: 执行尝试编排器。
-    :param checkpoint_coordinator: Checkpoint 引用协调器。
-    """
-
-    session_manager: SessionManager
-    task_manager: TaskManager
-    run_manager: RunManager
-    checkpoint_coordinator: CheckpointCoordinator
-
-
-def assemble_runtime_components(
-    session_factory: async_sessionmaker[AsyncSession],
-) -> RuntimeComponents:
-    """装配 Runtime 层的四个组件（组合层入口）。
-
-    **不建立连接** —— Manager 及其仓储都是**无状态**的；
-    仓储默认自建（见各 Manager 的构造签名），调用方也可注入自定义仓储
-    以便替换实现。``CheckpointCoordinator`` 注入的是**会话作用域**，
-    作用域在**调用时**才产出会话 —— 装配本身不建连。
-
-    :param session_factory: 会话工厂 —— 供 ``CheckpointCoordinator``
-        构造读写两个会话作用域（规格 §9.4）。
-    :return: Runtime 组件的装配产物。
-    """
-    return RuntimeComponents(
-        session_manager=SessionManager(),
-        task_manager=TaskManager(),
-        run_manager=RunManager(),
-        checkpoint_coordinator=CheckpointCoordinator(
-            write_scope=lambda: transaction(session_factory),
-            read_scope=lambda: read_session(session_factory),
-        ),
-    )
 
 
 def ensure_rabbitmq_configured(settings: Settings) -> None:
@@ -290,9 +237,7 @@ async def assemble_worker_components(
     # **预取数** —— Broker 默认**不限**未确认消息，会一口气把队列里的
     # 消息全推给消费者；那些消息在本地排队等闸门，既占内存又对其它
     # Worker 不公平。预取数与**并发上限**对齐（在途未确认 ≤ 并发上限）。
-    await consume_channel.set_prefetch(
-        max(settings.rabbitmq_prefetch, options.max_concurrency)
-    )
+    await consume_channel.set_prefetch(max(settings.rabbitmq_prefetch, options.max_concurrency))
     consume_port = RabbitMQMessagePort(
         channel=consume_channel,
         exchange=settings.rabbitmq_exchange,
@@ -322,6 +267,9 @@ async def assemble_worker_components(
         read_scope=read_scope,
         options=options,
         roles=UserRoleRepository(),
+        # **消息编排器** —— Worker 执行成功后回写 assistant 消息
+        # （Phase 2.0e · EA-2E0-T05：R3 的落点）。
+        messages=MessageManager(),
     )
     consumer = WorkerConsumer(
         port=consume_port,

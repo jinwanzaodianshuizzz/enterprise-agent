@@ -24,6 +24,7 @@ Harness 侧对身份的态度是**消费，不判定**。
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -136,9 +137,36 @@ class StaticDevelopmentIdentity:
         )
 
 
+def parse_identity_uuid(value: str, *, field: str) -> uuid.UUID:
+    """把身份携带的**字符串**标识转成 UUID。
+
+    **身份标识必须是 UUID** —— ``iam.tenant.id`` / ``iam.user.id`` 是
+    ``uuid`` 列。令牌身份给出的是真实 UUID 串；开发态身份给出的是运维
+    配置的字符串，若它不是合法 UUID，则**无法定位到任何租户 / 用户行**
+    （调用方据此拒绝，而**不**静默写入错误的租户）。
+
+    **规则只有一份** —— 会话服务与 Task 服务共用本函数（Phase 2.0e
+    · EA-2E0-T04）：同一份「身份标识 → UUID」的判定有两处实现时，
+    两处的宽容度迟早漂移。
+
+    :param value: 身份提供方给出的标识（字符串）。
+    :param field: 字段名 —— 用于诊断。
+    :return: 对应的 UUID。
+    :raises DependencyUnavailableError: 标识不是合法 UUID。
+    """
+    try:
+        return uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise DependencyUnavailableError(
+            "身份标识无法解析，当前能力不可用",
+            details={"reason": "IDENTITY_ID_NOT_UUID", "field": field},
+        ) from exc
+
+
 __all__ = [
     "AuthenticatedIdentity",
     "IdentityProvider",
     "IdentityUnavailableError",
     "StaticDevelopmentIdentity",
+    "parse_identity_uuid",
 ]

@@ -87,6 +87,13 @@ UNIQUE (session_id) WHERE released_at IS NULL
 > 详见 [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D4
 > 与 [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D3
 > 的就地指针。**本块的两列可空性裁决不变**（`task_id` / `run_id` 仍为可空）。
+>
+> **就地指针（2026-12-07 · Phase 2.0e 已落地）** —— 上句 ②「**随 Phase 2 切片 E
+> 落地而生效**」**已兑现**：切片 E（`EA-2E0-T01 ~ T07`）已于 2026-12-07 实施完毕，
+> **R3 自此生效** —— 经 Task 执行的 assistant 消息**必带** `task_id` / `run_id`
+> （落点：`backend/apps/agent_worker/consumer.py` 的回写路径）；
+> **同步路径**的 assistant 消息**继续恒为 `NULL`**（适用范围不变）。
+> **两列仍为可空** —— R3 是**应用层义务**，不是 DDL 约束。
 
 ### 七、`runtime.worker` 不携带 `tenant_id`
 
@@ -129,3 +136,11 @@ Worker 是平台级资源，非租户业务数据（ADR-0015 默认项 10）。
   并新增「Worker 执行后回写 assistant 消息并带上 `task_id` / `run_id`」的写入）。
   **本 ADR 的其余决策不变** —— `agent_message.task_id` / `run_id`
   **两列仍为可空**。
+* **2026-12-07 · R3 已生效（Phase 2.0e 落地）** —— 切片 E
+  （`EA-2E0-T01 ~ T07`）实施完毕，**R3 自此生效**：
+  ① **适用范围不变** —— 只约束「经 Task 执行的助手消息」；
+  ② **落点** —— `backend/apps/agent_worker/consumer.py` 的回写路径
+  （先落 assistant 消息、再转 Run / Task 终态，同一事务）；
+  ③ **同步路径不变** —— `POST /sessions/{id}/messages` 的 assistant 消息
+  `task_id` / `run_id` **继续恒为 `NULL`**；
+  ④ **两列仍为可空** —— R3 是应用层义务，不是 DDL 约束。

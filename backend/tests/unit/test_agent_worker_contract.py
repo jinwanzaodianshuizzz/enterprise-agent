@@ -29,6 +29,7 @@ from apps.agent_worker.options import WorkerOptions
 from pydantic import ValidationError
 
 from enterprise_agent.runtime.errors import InvalidStateTransitionError, TaskNotFoundError
+from enterprise_agent.runtime.message.manager import MessageManager
 from enterprise_agent.runtime.messaging.contracts import TaskDispatchMessage
 from enterprise_agent.runtime.ports.messaging_port import ReceivedMessage
 from enterprise_agent.runtime.run.manager import RunManager
@@ -41,6 +42,7 @@ from enterprise_agent.runtime.worker.lease_manager import LeaseManager
 from .._support.worker_fakes import (
     FakeExecutor,
     FakeLeaseManager,
+    FakeMessageManager,
     FakeRunManager,
     FakeScope,
     FakeTaskManager,
@@ -181,6 +183,7 @@ def _装配(
     租约有效: bool = True,
     执行异常: Exception | None = None,
     推进异常: Exception | None = None,
+    消息异常: Exception | None = None,
 ) -> tuple[TaskDispatchHandler, dict[str, Any]]:
     """装配一个处理器与它依赖的替身。
 
@@ -192,7 +195,9 @@ def _装配(
     task编排器 = FakeTaskManager(transition_error=推进异常)
     租约编排器 = FakeLeaseManager(grant=make_lease_grant(), valid=租约有效)
     执行器 = FakeExecutor(error=执行异常)
+    消息编排器 = FakeMessageManager(error=消息异常)
     选项 = WorkerOptions(instance_id="test-worker")
+    写作用域 = FakeScope()
 
     处理器 = TaskDispatchHandler(
         tasks=cast(TaskRepository, 任务仓储),
@@ -200,15 +205,18 @@ def _装配(
         run_manager=cast(RunManager, run编排器),
         lease_manager=cast(LeaseManager, 租约编排器),
         executor=cast(TaskExecutor, 执行器),
-        write_scope=cast(SessionScope, FakeScope()),
+        write_scope=cast(SessionScope, 写作用域),
         read_scope=cast(SessionScope, FakeScope()),
         options=选项,
+        messages=cast(MessageManager, 消息编排器),
     )
     替身 = {
         "run_manager": run编排器,
         "task_manager": task编排器,
         "lease_manager": 租约编排器,
         "executor": 执行器,
+        "messages": 消息编排器,
+        "write_scope": 写作用域,
     }
     return 处理器, 替身
 
@@ -345,6 +353,109 @@ async def test_执行失败时回写失败终态() -> None:
     assert 替身["run_manager"].transition_calls[-1]["to_status"] == RunStatus.FAILED
     assert 替身["task_manager"].transition_calls[-1]["to_status"] == "FAILED"
     assert 替身["run_manager"].transition_calls[-1]["error_code"] == "INTERNAL_ERROR"
+
+
+# --------------------------------------------------------------------------------------
+# assistant 消息回写（Phase 2.0e · EA-2E0-T05）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_执行成功后落带task_id的assistant消息() -> None:
+    """执行成功 → 落一条 assistant 消息，**带 ``task_id`` 与 ``run_id``**（R3）。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert len(替身["messages"].append_calls) == 1
+    追加 = 替身["messages"].append_calls[0]
+    assert 追加["role"] == "assistant"
+    assert 追加["content"] == "测试答复"
+    assert 追加["task_id"] == 任务.id
+    assert 追加["run_id"] == run.id
+    assert 追加["session_id"] == 任务.session_id
+    assert 追加["tenant_id"] == 任务.tenant_id
+    # **不填** ``message_metadata`` —— 本切片不填（规格 §10.4）。
+    assert "message_metadata" not in 追加
+
+
+@pytest.mark.asyncio
+async def test_assistant消息落在SAVEPOINT里() -> None:
+    """消息落在 **SAVEPOINT** 内 —— 落库失败只回滚这一段。
+
+    外层事务仍可用，终态照常推进（规格 D20）。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    保存点 = [会话.savepoints for 会话 in 替身["write_scope"].sessions]
+    assert any("begin" in 记录 for 记录 in 保存点), f"没有开启保存点：{保存点}"
+    assert any("commit" in 记录 for 记录 in 保存点), f"保存点没有提交：{保存点}"
+
+
+@pytest.mark.asyncio
+async def test_执行失败不落assistant消息() -> None:
+    """执行**失败** → **不落** assistant 消息（只转 ``FAILED`` 终态）。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run, 执行异常=RuntimeError("模型炸了"))
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["messages"].append_calls == []
+    assert 替身["task_manager"].transition_calls[-1]["to_status"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_消息落库失败不改终态() -> None:
+    """消息落库失败 → Task **仍标** ``SUCCEEDED``（规格 D20）。
+
+    **执行成功是事实** —— 消息写不进去是**另一个**故障；
+    标 ``FAILED`` 会让用户以为「这次没算出来」并触发重试，白烧一次模型调用。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(
+        任务=任务, run=run, 消息异常=RuntimeError("消息表炸了")
+    )
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["task_manager"].transition_calls[-1]["to_status"] == "SUCCEEDED"
+    assert 替身["run_manager"].transition_calls[-1]["to_status"] == RunStatus.SUCCEEDED
+
+
+@pytest.mark.asyncio
+async def test_失权后不落assistant消息() -> None:
+    """失权 → **消息与状态都不写**（CLAUDE.md §5.9）。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run, 租约有效=False)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["messages"].append_calls == []
+    # **终态没有推进** —— 只发生「推进到 RUNNING」那一次。
+    assert [调用["to_status"] for 调用 in 替身["task_manager"].transition_calls] == ["RUNNING"]
+
+
+def test_消息管理器docstring不再称恒为None() -> None:
+    """``runtime/message/manager.py`` 的 docstring **不再**写「恒为 ``None``」。"""
+    源码 = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "enterprise_agent"
+        / "runtime"
+        / "message"
+        / "manager.py"
+    ).read_text(encoding="utf-8")
+
+    assert "恒为 ``None``" not in 源码, "消息管理器的 docstring 仍是旧口径"
 
 
 # --------------------------------------------------------------------------------------
