@@ -140,7 +140,11 @@ celerybeat.pid
 
 # RabbitMQ
 mnesia/
-rabbitmq/
+# **必须锚定到仓库根** —— 裸 `rabbitmq/` 会匹配**任何**同名目录，
+# 包括本工程的**源码包** `backend/src/enterprise_agent/infrastructure/rabbitmq/`
+# 与测试包 `backend/tests/integration/rabbitmq/`（第 1 轮因此漏提交，
+# 直到第 4 轮才发现 —— 适配器只存在于工作区，从未进版本库）。
+/rabbitmq/
 rabbitmq-data/
 
 # ActiveMQ

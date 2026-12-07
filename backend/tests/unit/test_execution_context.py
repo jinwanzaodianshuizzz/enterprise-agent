@@ -154,30 +154,30 @@ def test_metadata传入普通字典后被冻结() -> None:
 
 
 # --------------------------------------------------------------------------------------
-# 三个恒 None 的 ID（规格 §9.2）
+# 三个运行时 ID（Phase 2.0b · EA-2B0-T07 起有生产者）
 # --------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("字段名", ["session_id", "task_id", "run_id"])
-def test_三个ID恒为None(字段名: str) -> None:
-    """构造时传入非 ``None`` → **被规整为 ``None``**。
+def test_三个ID原样保留(字段名: str) -> None:
+    """构造时传入非 ``None`` → **原样保留**。
 
-    行为是**确定的**（规整而非拒绝）—— 见 ``__post_init__`` 的说明。
-    本阶段这三个标识符没有生产者，恒为 ``None`` 是刻意的留白。
+    Phase 1.0 期间这三个标识符没有生产者，被丢弃并记 warning；
+    Phase 2.0b 起 **Worker 按行反查后填入**（切片 B · EA-2B0-T07），
+    丢弃的纪律随之失效 —— 继续丢弃会让 Worker 明明知道标识符却传不过去。
     """
     上下文 = _构造(**{字段名: "x-1"})
 
-    assert getattr(上下文, 字段名) is None
+    assert getattr(上下文, 字段名) == "x-1"
 
 
 def test_三个ID的注释说明存在() -> None:
-    """契约文档里必须写明「本阶段无持久化来源，恒为 None」（规格 §9.2）。
+    """契约文档里必须写明三个运行时 ID 的语义与来源。
 
     审查时需要盯住「顺手用 ``request_id`` 顶替」这类越界（规格 §18.3 #5）。
     """
     文档 = ExecutionContext.__doc__ or ""
 
-    assert "恒为" in 文档
     assert "session_id" in 文档
     assert "task_id" in 文档
     assert "run_id" in 文档
@@ -190,10 +190,13 @@ def test_默认值映射不可被调用方改写() -> None:
     assert isinstance(上下文.conversation_metadata, types.MappingProxyType)
 
 
-def test_丢弃非空运行时ID时记warning(caplog: pytest.LogCaptureFixture) -> None:
-    """**审计问题 #10**：丢弃**可见** —— 传入非 ``None`` 值时记一条 warning。
+def test_填入运行时ID时不再记warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """填入运行时 ID **不再**触发「本阶段尚无持久化来源」的 warning。
 
-    静默丢弃会让 Phase 2 的实现者以为标识符已经带上去了。
+    Phase 1.0 的丢弃纪律已经随生产者（Worker）的出现而失效；
+    继续记这条 warning 只会在正常运行时刷噪音。
     """
     with caplog.at_level("WARNING", logger="enterprise_agent.shared.execution_context"):
         上下文 = ExecutionContext(
@@ -204,7 +207,7 @@ def test_丢弃非空运行时ID时记warning(caplog: pytest.LogCaptureFixture) 
             run_id="run-1",
         )
 
-    assert 上下文.session_id is None
-    assert 上下文.task_id is None
-    assert 上下文.run_id is None
-    assert "session_id" in caplog.text
+    assert 上下文.session_id == "s-1"
+    assert 上下文.task_id == "task-1"
+    assert 上下文.run_id == "run-1"
+    assert "尚无持久化来源" not in caplog.text

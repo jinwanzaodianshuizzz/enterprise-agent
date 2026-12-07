@@ -150,9 +150,16 @@ class LeaseManager:
         :return: 租约凭证。
         :raises RuntimeError: 既没有给 ``worker_id``，也没有配置 Worker 身份。
         """
-        holder_id = worker_id if worker_id is not None else await self._resolve_worker(session)
+        holder_id = worker_id if worker_id is not None else await self.ensure_worker(session)
         token = await self._token_source(session)
         expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
+
+        # **抢占：作废前任持有者的租约** —— 不作废的话，旧持有者的租约
+        # 仍然「未释放且未过期」，``is_valid`` 依然为真，它就**还能写状态**
+        # —— 「被抢占即失权」这条等价判据（规格 §10.3）当场断掉。
+        # 换新 token 本身**不足以**让旧 Worker 失权：旧 Worker 校验的
+        # 是**自己那一条**租约。
+        await self._revoke_previous(session, task_id=task_id, run_id=run_id)
 
         lease = await self._leases.create(
             session,
@@ -170,10 +177,38 @@ class LeaseManager:
             expires_at=lease.expires_at,
         )
 
-    async def _resolve_worker(self, session: AsyncSession) -> uuid.UUID:
-        """按进程身份找到（或首次创建）Worker 行。
+    async def _revoke_previous(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID | None,
+    ) -> None:
+        """作废同一个 Task（或 Run）上的**既有活跃租约**。
 
-        :param session: 外部传入的会话。
+        **「抢占」的执行权语义**（规格 §10.3）—— 新持有者进场，
+        前任的租约立即作废；前任的 ``renew`` / ``is_valid`` 随之失败，
+        它**不得再写 Runtime 状态**。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task_id: 被占用的 Task。
+        :param run_id: 被占用的 Run；``None`` 时按 Task 作废。
+        """
+        existing = await self._leases.list_active_by_task(
+            session, task_id=task_id, run_id=run_id
+        )
+        for record in existing:
+            await self._leases.release(
+                session, record.id, fencing_token=record.fencing_token
+            )
+
+    async def ensure_worker(self, session: AsyncSession) -> uuid.UUID:
+        """按进程身份找到（或首次创建）Worker 行（**不提交**）。
+
+        **进程启动时登记自己** —— 有了 Worker 行，心跳才有地方可写
+        （规格 §10.4），运维看板也才看得到「这个 Worker 在跑」。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :return: Worker 行标识。
         :raises RuntimeError: 管理器未配置 Worker 身份。
         """

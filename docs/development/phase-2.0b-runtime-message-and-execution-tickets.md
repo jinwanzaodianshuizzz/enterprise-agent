@@ -22,7 +22,7 @@
 | `EA-2B0-T04` | `V0003` Schema 变更（`outbox_event`） | 无（可立即开始） | 数据库 | ✅ 已实施 |
 | `EA-2B0-T05` | Outbox 抢占与 Publisher | T02、T03、T04 | Runtime | ✅ 已实施 |
 | `EA-2B0-T06` | Lease Manager（执行权编排） | 无（可立即开始） | Runtime | ✅ 已实施 |
-| `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06、T11 | 组合层 / Runtime | ⬜ 未开始 |
+| `EA-2B0-T07` | Agent Worker 消费循环与进程入口 | T03、T05、T06、T11 | 组合层 / Runtime | ✅ 已实施 |
 | `EA-2B0-T08` | 配置项与 Worker 装配 | T02、T06 | Infrastructure / 组合层 | ⬜ 未开始 |
 | `EA-2B0-T09` | 测试栈 `rabbitmq-test` 实例与集成测试 | T02 | 测试 | ⬜ 未开始 |
 | `EA-2B0-T10` | 文档回填（ADR-0034 / 台账 / `CLAUDE.md` / 规格） | T01 ~ T09、T11 全部 | 文档 | ⬜ 未开始 |
@@ -65,7 +65,7 @@
 | 1 | T01、T02、T04、T06 | 四票**互不依赖**，可并行 |
 | 2 | T03、T05 | T03 定接口形状，T05 依赖它 |
 | 3 | **T11** | 生产者侧（**2026-12-06 第 2 轮后新增**）—— ✅ 已实施 |
-| 4 | T07 | 消费循环 + 内嵌投递器，依赖 T03 / T05 / T06 / **T11** |
+| 4 | T07 | 消费循环 + 内嵌投递器，依赖 T03 / T05 / T06 / **T11** —— ✅ 已实施 |
 | 5 | T08、T09 | 配置装配与测试栈 |
 | 6 | T10 | 文档回填 |
 
@@ -283,6 +283,107 @@ SAVEPOINT 回滚会把**事件一起撤掉**；否则会留下一条指向
 * **投递器的进程归属** —— 已由裁决 D15 定为「Agent Worker 进程内嵌」，实施属 **T07 / T08**；
 * **真实 Broker 往返** —— 属 **T09**（``rabbitmq-test`` 实例）；
 * **消费端幂等**（同一 ``event_id`` 被投递两次时的收敛）—— 属 **T07**。
+
+---
+
+### 一·五·五 · 第 4 轮实施记录（2026-12-06）
+
+**第 4 轮一票（T07 · Agent Worker 消费循环与进程入口）实施完毕。**
+消息第一次**真的被执行**：消费 → 领 Task → 建 Run → 取执行权 → 执行 →
+回写 → ACK。
+
+### 实施口径（三处「票面没写死」的落法）
+
+| 口径 | 落法 | 理由 |
+|---|---|---|
+| **端口实现的位置** | 落在**组合层**（`apps/agent_worker/messaging.py`）—— 既不落基础设施层，也不落 Runtime 层 | 基础设施层 import Runtime 的端口协议 = **反向依赖**（架构守卫规则②）；Runtime 不该知道「RabbitMQ」这个具体 Broker。组合层正是**依赖注入的装配点** |
+| **执行入口** | 抽成窄接口 `TaskExecutor`（协议）+ `AgentEngineExecutor`（Harness 实现） | US-07「Worker 的执行入口是**可装配、可注入**的」—— 切片 C 接 Checkpointer 时不必回头改 Worker 骨架 |
+| **并发闸门的位置** | 在**端口实现内部**（处理任务里），不在调用方 | 「确认」必须与「处理完成」**绑定**；闸门若卡在调用方，确认就会早于处理完成 —— 那正是端口语义要防的事 |
+
+### 落地差异（超出票面文件清单的部分）
+
+| 票 | 额外触及的文件 | 理由 |
+|---|---|---|
+| T07 | `infrastructure/rabbitmq/resource.py` | 第 2 轮遗留项落地：加**中立 DTO** `IncomingEnvelope`（body / routing_key / delivery_tag / redelivered + ack / nack）与 `consume_envelopes` —— `aio_pika` 的 `IncomingMessage` **不得**越出基础设施层 |
+| T07 | `shared/execution_context.py` | Phase 1.0 的「丢弃 `session_id` / `task_id` / `run_id`」纪律**随 Worker 的出现而失效** —— Worker 是这三个标识符的**第一个生产者**（规格 §18） |
+| T07 | `runtime/errors.py`（新增 `TaskNotFoundError`） | 「消息指向的 Task 不存在」需要**可分支判断**的稳定错误码（毒消息 → 死信） |
+| T07 | `runtime/worker/lease_manager.py`（新增 `ensure_worker`） | 进程启动时**登记 Worker 自身** —— 心跳才有地方可写（规格 §10.4） |
+| T07 | `infrastructure/resource_sets.py` | 裁决 D15 / J2：`RabbitMQResource` **进入** Worker 角色的资源集合（仍**不含** Redis） |
+| T07 | `apps/agent_worker/{options,executor,errors,topology}.py`（新建） | 票面只列了 `main.py` 与 `consumer.py`，但「Worker 参数」「执行入口」「装配期异常」「拓扑声明」这四块职责必须有**专属落点** —— 塞进 `main.py` 会让它变成第二个 `assembly.py` |
+| T07 | `deploy/compose/compose.test.yaml` + `backend/tests/settings.py` + `tests/unit/test_future_resource_contracts.py` | **T09 的前置**：T07 的集成验收需要**真实 Broker** —— 提前落了 `rabbitmq-test` 实例；T09 的其余部分（失败留痕纪律、管理接口清理）留待第 5 轮 |
+| T07 | `tests/unit/test_execution_context.py`、`tests/unit/test_lifespan.py` | 存量守护随行为变更同步（Phase 2 的生产者出现 / Worker 资源集合新增 RabbitMQ） |
+| T07 | `backend/pyproject.toml`（**mypy 覆盖组合层**） | 组合层此前**不在 mypy 的检查范围**里 —— 本轮 `find_rabbitmq_resource` 的缺失正是被它漏掉的（直到**进程冒烟**才暴露）。把 `apps` 纳入 `packages` 后，组合层与业务层**同一把尺子** |
+| T07 | `.gitignore`（`rabbitmq/` → `/rabbitmq/`） | **第 1 轮的 RabbitMQ 适配器从未进版本库** —— 裸 `rabbitmq/` 模式匹配**任何**同名目录，把 `backend/src/enterprise_agent/infrastructure/rabbitmq/`（源码包）与 `backend/tests/integration/rabbitmq/`（测试包）一起忽略了。锚定到仓库根后，两个包**恢复可跟踪** |
+
+### 三个**坑**（实测踩到，值得记一笔）
+
+> **第 0 个坑（也是本轮最贵的一个）** —— 组合层**不在 mypy 的检查范围**里：
+> `find_rabbitmq_resource` 写漏了，单元测试、集成测试、mypy **全绿**，
+> 直到**进程冒烟**（真起一个 Worker 进程）才炸。组合层从此纳入 mypy。
+>
+> **第 0·5 个坑（更贵）** —— **第 1 轮的 RabbitMQ 适配器根本没进版本库**：
+> `.gitignore` 里的裸 `rabbitmq/` 模式匹配**任何**同名目录，把
+> `backend/src/enterprise_agent/infrastructure/rabbitmq/` 一并忽略了 ——
+> 适配器只存在于工作区，**任何一次 clone 都拿不到它**（而第 1 轮的
+> 提交信息明写着「RabbitMQ 适配器」已落地）。本轮把模式锚定到仓库根，
+> 源码包与测试包**恢复可跟踪**。
+
+
+1. **鲁棒通道必须显式 `initialize()`** —— `aio_pika` 的 `RobustChannel` 在
+   **连接已建立之后**创建时，「已恢复」标记**不会被置位**；不显式初始化，
+   第一次 `await`（如 `declare_exchange`）会**永远等下去**
+   （实测：集成用例整体挂死）。修复落在
+   `RabbitMQResource._channel_for_use()`，并补了一条**单元守护**钉住它。
+2. **「开了通道」不等于「通道可用」** —— `open_channel()` 因此变成**协程**
+   （要 await 初始化），`assemble_worker_components` 随之变成协程。
+3. **「执行被调用」不是「完成」** —— 集成用例最初拿「执行器被调用」当完成
+   信号，读到的是**中间态**（状态回写发生在执行**之后**）。改为
+   **等状态到终态**。
+
+### 本轮的一处**设计取舍**
+
+**确认权在端口实现、执行权在 Runtime 编排** —— 端口只暴露「发布 / 消费」，
+ACK / NACK 由**适配器**独占（端口 docstring 已定）；而「租约有效性校验」
+与「状态回写」留在 **Runtime 侧编排层**（规格 §10.3 · ADR-0033 D4）。
+两者不冲突：**消息层面**的确认归端口适配器，**状态层面**的执行权归 Worker
+的编排 —— 各管各的，不互相越界。
+
+### 验收项核对
+
+- [x] 重复投递只创建**一条** Run 且只**执行一次**（集成：真实 Broker + 真实 PostgreSQL）；
+- [x] 执行期间**不持有**数据库事务（执行在事务外；状态回写是独立短事务）；
+- [x] 失权后**不写**状态（单元 + 集成）；
+- [x] `apps/` 零 `aio_pika` import、零 Checkpointer import（源码级守护）；
+- [x] 投递器与消费循环**并行**运行，各持各的 Channel（裁决 J2 / D15）。
+
+### 本轮审查（Standards 轴 + Spec 轴）的处置
+
+两轴共提出 13 条。**10 条已处置**，3 条**经评估后不采纳 / 改判**（附理由）：
+
+| # | 来源 | 发现 | 处置 |
+|---|---|---|---|
+| 1 | Standards | **停机顺序违反技能 §4**：心跳与消费**并发**停 —— 在途任务期间已无心跳，租约会过期被误判崩溃；在途收尾**无超时上限** | **已修** —— 心跳改用**独立的停机信号**且**最后停**（停收 → 跑完在途 → 释放租约 → 取消订阅 → 心跳停止）；在途收尾加**超时上限**（`drain_timeout`，超时即取消剩余任务） |
+| 2 | Standards / Spec | **prefetch 从未设置** —— `EA_RABBITMQ_PREFETCH` 成死配置，Broker 无限投递 | **已修** —— 消费通道 `set_prefetch(max(配置值, 并发上限))`；「在途上限由 prefetch 兜底」的注释**从此成立** |
+| 3 | Spec | **A8 只做了假件** —— `acquire` 只**新建**租约行，旧行不失效 ⇒ 旧 Worker 的 `is_valid` 仍为真，**仍可回写** | **已修** —— `acquire` 现在**作废同一 Task/Run 上的既有活跃租约**（新增 `list_active_by_task`）；「抢占即失权」这条等价判据这才真正成立。补**集成用例**（A8）+ 单元用例 |
+| 4 | Spec | **失联判定未落地**（规格 §10.4「本进程内的判定」）—— 只有心跳写入，没有「判自己失联」 | **已修** —— 心跳停滞超过**租约时长**即把 Worker 行标成 `LOST`（心跳恢复则撤销判定）。阈值**取租约时长**而非另立一个 —— 避免两个口径打架 |
+| 5 | Spec | 「apps/ 零 Checkpointer」断言**空转** —— 只匹配 `ast.Import`（漏 `ast.ImportFrom`），且把 Runtime 的**引用协调器**也当成了 Checkpointer | **已修** —— 断言改为**覆盖两种导入语法**，并拆成两条：①组合层零 **Checkpointer 实现**（`langgraph.checkpoint` / `langgraph_checkpoint_postgres`）；②**Worker 包**零 `checkpoint` 相关导入（连引用协调器都不碰） |
+| 6 | Standards | `LeaseManager._resolve_worker` 成了**转发层**（Middle Man） | **已修** —— 删掉转发层，`acquire` 直接调 `ensure_worker` |
+| 7 | Standards | **Speculative Generality** —— `WorkerOptions.lost_after_seconds` 无消费方 | **已修** —— 删掉该字段；失联阈值改由**租约时长**派生（见第 4 条） |
+| 8 | Standards | `build_worker_options(settings)` **不读** `settings`（第二配置来源的嫌疑）；且与装配层**重复**同一份启动护栏 | **已修** —— 参数去掉（`EA_WORKER_*` 属 T08），docstring 写明「宁可只有一个来源且暂时写死，也不要第二处口径」；重复的护栏**只留装配层一处** |
+| 9 | Standards | Worker 复用 `application/api/app.py` 的 `assemble_agent_runtime` —— Worker 随 API 层演进而动（Divergent Change） | **已修** —— 把装配抽到**新模块** `application/agent_runtime.py`（`assemble_agent_engine` 给 Worker，`assemble_agent_runtime` 给 API）；三个测试文件的 monkeypatch 目标随之更新 |
+| 10 | Standards | `execution_context.py` 删掉 warning 后 `logger` 成死代码；`main.py` 的 `agent_runtime: Any` 擦除类型 | **已修** —— 删死代码；类型改为 `AgentRuntime | None` |
+| 11 | Standards | `MessagePort` 实现落在**组合层** —— 与 CLAUDE.md §5.9「Runtime 窄接口由 Runtime 提供实现」有张力 | **不采纳，但补口径** —— 基础设施层实现 Runtime 的端口 = **反向依赖**（守卫规则②）；Runtime 层实现则要认识具体 Broker。落点已由**规格 D17** 明确记录；**建议 T10 时把这条口径写进 ADR-0034 的修订段** |
+| 12 | Spec | 「T09 的测试栈 / mypy 覆盖 apps / `ExecutionContext` 解除丢弃 / 第 1 轮适配器重新入库」属**范围蔓延** | **不采纳（各有理由）** —— ①`rabbitmq-test` 是 T07 **集成验收的前置**（没有真实 Broker 就验不了「重复投递只执行一次」），T09 的其余部分仍留待第 5 轮；②组合层此前**不在 mypy 范围内**（本轮漏写 `find_rabbitmq_resource` 直到进程冒烟才暴露）；③`ExecutionContext` 的「丢弃」纪律**随 Worker 这个第一个生产者出现而失效**；④适配器未入库是 **`.gitignore` 的误伤**，补入是修复不是蔓延 |
+| 13 | Spec | 规格 §9.2 的顺序是「申请 Lease → 状态闸门」，实现把闸门前置；Task 用 `transition_task` 而非 §9.4 提到的 `claim_task` | **不采纳（等价且更安全）** —— 闸门前置**少一次租约申请**（不必为一条注定不执行的消息申请执行权）；`transition_task` 同样是**条件 UPDATE**（`WHERE status = 当前状态`），与 `claim_task` 的判定手法一致 |
+
+### 遗留项（属后续票，不在本轮）
+
+- **配置项**（T08）—— 本轮把 Worker 参数收进 `WorkerOptions`
+  （默认值与规格 §12 **逐字一致**）；`EA_WORKER_*` 配置项、启动期护栏与
+  `assemble_worker_components` 的配置化属 T08；
+- **测试栈的其余纪律**（T09）—— `rabbitmq-test` 实例已落地；
+  「失败留痕 + 脱敏清理命令」「管理接口清理」属 T09；
+- **文档回填**（T10）—— ADR-0034 / 台账 / `CLAUDE.md` / 规格回写。
 
 ---
 

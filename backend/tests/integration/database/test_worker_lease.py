@@ -233,3 +233,51 @@ async def test_已过期时续租失败(db_session: AsyncSession) -> None:
     assert not await 管理器.is_valid(
         db_session, 凭证.lease_id, fencing_token=凭证.fencing_token
     )
+
+
+# --------------------------------------------------------------------------------------
+# 抢占（规格 §10.3 · 验收 A8）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_抢占后前任持有者立即失权(db_session: AsyncSession) -> None:
+    """**抢占即失权** —— 新持有者进场，前任的租约**当场作废**。
+
+    **这是执行权语义的关键一环**（规格 §10.3）：换一枚新的
+    ``fencing_token`` **不足以**让前任失权 —— 前任校验的是
+    **自己那一条**租约；只有把那条租约**作废**（``released_at``），
+    它的 ``is_valid`` / ``renew`` 才会失败，它才**不得再写状态**。
+    """
+    租户, 任务 = await _备好任务(db_session)
+
+    前任 = _管理器("worker-a")
+    后任 = _管理器("worker-b")
+
+    前任租约 = await 前任.acquire(
+        db_session, tenant_id=租户, task_id=任务, ttl_seconds=60
+    )
+    assert await 前任.is_valid(
+        db_session, 前任租约.lease_id, fencing_token=前任租约.fencing_token
+    )
+
+    # **抢占** —— 另一个 Worker 申请同一个 Task 的租约。
+    后任租约 = await 后任.acquire(
+        db_session, tenant_id=租户, task_id=任务, ttl_seconds=60
+    )
+
+    assert 后任租约.fencing_token != 前任租约.fencing_token
+    # **前任立即失权** —— 租约已作废、续租也失败。
+    assert not await 前任.is_valid(
+        db_session, 前任租约.lease_id, fencing_token=前任租约.fencing_token
+    )
+    assert not await 前任.renew(
+        db_session,
+        前任租约.lease_id,
+        fencing_token=前任租约.fencing_token,
+        ttl_seconds=60,
+    )
+    # **后任持有有效租约**。
+    assert await 后任.is_valid(
+        db_session, 后任租约.lease_id, fencing_token=后任租约.fencing_token
+    )

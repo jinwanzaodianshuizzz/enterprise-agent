@@ -188,7 +188,7 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 # 同时检查生产代码与测试代码 —— 测试基础设施本身就是生产资产的一部分，
 # 它的类型错误同样会让测试「以错误的方式通过」。
-packages = ["enterprise_agent", "tests"]
+packages = ["enterprise_agent", "tests", "apps"]
 strict = true
 warn_unused_ignores = true
 disallow_untyped_defs = true

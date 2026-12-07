@@ -110,3 +110,37 @@ services:
       # 启动宽限期 —— 容器刚起来时健康检查的失败**不算**不健康
       #（与开发栈的编排约定一致，见 deploy/compose/README.md）。
       start_period: 5s
+
+  # -------------------------------------------------------------------
+  # RabbitMQ —— 消息队列（Phase 2.0b 切片 B · EA-2B0-T09）
+  #
+  # 与开发栈**完全独立**：独立容器、独立数据目录（tmpfs）、独立端口
+  # （15673），独立一次性口令 —— 容器销毁即消失，不可能污染开发数据。
+  #
+  # 端口选择：15673 避开开发栈的 5672（AMQP）与 15672（管理台）。
+  #
+  # 连接串（与 backend/tests/settings.py 的默认值一致）：
+  #   amqp://ea_test:test-only-pw@127.0.0.1:15673/
+  # -------------------------------------------------------------------
+  rabbitmq-test:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      # 测试专用的一次性口令 —— 该实例只监听 127.0.0.1、数据目录在 tmpfs，
+      # 容器销毁即消失。请勿用于任何真实环境，也不要复用到开发 / 生产库。
+      RABBITMQ_DEFAULT_USER: ea_test
+      RABBITMQ_DEFAULT_PASS: test-only-pw
+    ports:
+      # 15673 避开开发栈的 5672（AMQP）
+      - "127.0.0.1:15673:5672"
+    tmpfs:
+      # 数据目录不落盘，容器销毁即彻底清除
+      - /var/lib/rabbitmq
+    healthcheck:
+      # 比「探 5672 端口」可靠：容器端口已监听 ≠ Erlang VM 已就绪。
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      # 启动宽限期 —— 容器刚起来时健康检查的失败**不算**不健康
+      #（与开发栈的编排约定一致，见 deploy/compose/README.md）。
+      start_period: 20s

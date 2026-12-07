@@ -259,6 +259,36 @@ class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
         )
         return affected_rows(result) == 1
 
+    async def list_active_by_task(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID | None = None,
+    ) -> list[WorkerLeaseRecord]:
+        """列出某个 Task（或某个 Run）的**未释放**租约。
+
+        **用途** —— 「抢占」时把**前任持有者**的租约作废：
+        新持有者进场时，旧持有者的租约若仍然有效，它就**还能写状态**
+        （规格 §10.3 的等价判据就断了）。
+
+        **``run_id`` 为 ``None`` 时只按 Task 过滤** —— 调用方不知道
+        Run 时（还没建 Run 的场合）用这个口径。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task_id: 被占用的 Task。
+        :param run_id: 被占用的 Run；``None`` 时不按 Run 过滤。
+        :return: 租约记录列表。
+        """
+        conditions = [
+            WorkerLease.task_id == task_id,
+            WorkerLease.released_at.is_(None),
+        ]
+        if run_id is not None:
+            conditions.append(WorkerLease.run_id == run_id)
+        result = await session.execute(select(WorkerLease).where(*conditions))
+        return [_to_lease_record(obj) for obj in result.scalars().all()]
+
     async def list_active_by_worker(
         self, session: AsyncSession, worker_id: uuid.UUID
     ) -> list[WorkerLeaseRecord]:

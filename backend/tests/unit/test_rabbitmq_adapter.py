@@ -37,12 +37,17 @@ pytestmark = [pytest.mark.unit, pytest.mark.contract]
 
 
 class 假通道:
-    """假 Channel —— 只记录关闭顺序。"""
+    """假 Channel —— 只记录关闭顺序与初始化。"""
 
     def __init__(self, 记录: list[str], 名字: str) -> None:
         self._记录 = 记录
         self._名字 = 名字
         self.is_closed = False
+        self.已初始化 = False
+
+    async def initialize(self) -> None:
+        """记录一次初始化 —— 鲁棒通道必须显式初始化才可用。"""
+        self.已初始化 = True
 
     async def close(self) -> None:
         self.is_closed = True
@@ -244,12 +249,37 @@ async def test_释放顺序是channel先于connection(
 
     资源 = RabbitMQResource(_配置(rabbitmq_url="amqp://broker.internal"))
     await 资源.start()
-    资源.open_channel()
-    资源.open_channel()
+    await 资源.open_channel()
+    await 资源.open_channel()
 
     await 资源.stop()
 
     assert 连接.关闭记录 == ["channel-2", "channel-1", "connection"]
+
+
+@pytest.mark.asyncio
+async def test_开通道会显式初始化(monkeypatch: pytest.MonkeyPatch) -> None:
+    """开出的通道**必须已初始化** —— 否则第一次 await 会永远挂死。
+
+    ``aio_pika`` 的**鲁棒通道**在连接建立**之后**创建时，「已恢复」标记
+    不会被置位；不显式 ``initialize()``，``declare_exchange`` 之类的
+    第一次 await 会**永远等下去**（实测挂死）。
+    """
+    连接 = 假连接()
+
+    async def _假的连接(*args: object, **kwargs: object) -> 假连接:
+        return 连接
+
+    monkeypatch.setattr(
+        "enterprise_agent.infrastructure.rabbitmq.resource.connect_rabbitmq",
+        _假的连接,
+    )
+
+    资源 = RabbitMQResource(_配置(rabbitmq_url="amqp://broker.internal"))
+    await 资源.start()
+    句柄 = await 资源.open_channel()
+
+    assert 句柄._channel.已初始化  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio

@@ -11,12 +11,12 @@ from typing import Any, cast
 import pytest
 from asgi_lifespan import LifespanManager
 
-from enterprise_agent.application.api import app as app模块
-from enterprise_agent.application.api.app import (
+from enterprise_agent.application import agent_runtime as 运行时模块
+from enterprise_agent.application.agent_runtime import (
     AgentRuntime,
     assemble_agent_runtime,
-    create_app,
 )
+from enterprise_agent.application.api.app import create_app
 from enterprise_agent.application.api.deps import (
     get_agent_engine,
     get_identity_provider,
@@ -109,7 +109,7 @@ async def test_模型参数未配置不构成启动失败() -> None:
 async def test_关闭期释放模型客户端(monkeypatch: pytest.MonkeyPatch) -> None:
     """关闭期模型的 HTTP 客户端被 ``aclose()``。"""
     假 = 假模型()
-    monkeypatch.setattr(app模块, "build_chat_model", lambda settings: 假)
+    monkeypatch.setattr(运行时模块, "build_chat_model", lambda settings: 假)
     应用 = create_app(_配置())
     async with LifespanManager(应用):
         assert 假.关闭次数 == 0
@@ -126,7 +126,7 @@ async def test_关闭期释放失败不影响进程退出(monkeypatch: pytest.Mo
             raise RuntimeError("释放失败")
 
     假 = 炸裂模型()
-    monkeypatch.setattr(app模块, "build_chat_model", lambda settings: 假)
+    monkeypatch.setattr(运行时模块, "build_chat_model", lambda settings: 假)
     应用 = create_app(_配置())
     async with LifespanManager(应用):
         pass
@@ -146,7 +146,7 @@ async def test_构图失败导致启动失败(monkeypatch: pytest.MonkeyPatch) -
     def 坏构图(**kwargs: Any) -> Any:
         raise RuntimeError("构图写错了")
 
-    monkeypatch.setattr(app模块, "build_state_graph", 坏构图)
+    monkeypatch.setattr(运行时模块, "build_state_graph", 坏构图)
     应用 = create_app(_配置())
     with pytest.raises(RuntimeError, match="构图写错了"):
         async with LifespanManager(应用):
@@ -162,7 +162,7 @@ async def test_装配失败时释放已建立资源(monkeypatch: pytest.MonkeyPa
     def 坏构图(**kwargs: Any) -> Any:
         raise RuntimeError("构图写错了")
 
-    monkeypatch.setattr(app模块, "build_state_graph", 坏构图)
+    monkeypatch.setattr(运行时模块, "build_state_graph", 坏构图)
     应用 = create_app(_配置())
     with pytest.raises(RuntimeError):
         async with LifespanManager(应用):

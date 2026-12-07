@@ -67,6 +67,10 @@ class 假租约仓储:
         self.创建参数: dict[str, object] | None = None
         self.续租结果 = True
         self.释放结果 = True
+        #: 被抢占时**仍有效**的既有租约 —— 作废逻辑要动它们。
+        self.既有活跃租约: list[WorkerLeaseRecord] = []
+        #: 被作废的租约标识 —— 断言「抢占即作废」用。
+        self.已作废: list[uuid.UUID] = []
 
     async def create(self, session: AsyncSession, **kwargs: object) -> WorkerLeaseRecord:
         """记录创建参数并返回一条租约。"""
@@ -100,7 +104,8 @@ class 假租约仓储:
         return self.续租结果
 
     async def release(self, session: AsyncSession, lease_id: uuid.UUID, **kwargs: object) -> bool:
-        """返回预置的释放结果。"""
+        """返回预置的释放结果，并记录一次作废。"""
+        self.已作废.append(lease_id)
         return self.释放结果
 
     async def list_active_by_worker(
@@ -108,6 +113,16 @@ class 假租约仓储:
     ) -> list[WorkerLeaseRecord]:
         """返回空列表。"""
         return []
+
+    async def list_active_by_task(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID | None = None,
+    ) -> list[WorkerLeaseRecord]:
+        """返回预置的「既有活跃租约」—— 模拟被抢占的前任持有者。"""
+        return list(self.既有活跃租约)
 
 
 class 假worker仓储:
@@ -415,3 +430,46 @@ async def test_令牌不符判定为无效() -> None:
     )
 
     assert 结果 is False
+
+
+@pytest.mark.asyncio
+async def test_申请租约会作废同一任务上的既有租约() -> None:
+    """**抢占即作废** —— 新持有者进场，前任的租约**当场作废**。
+
+    **为什么必须作废** —— 换一枚新的 ``fencing_token`` 并不能让前任失权：
+    前任校验的是**自己那一条**租约（``is_valid`` / ``renew`` 都按
+    ``lease_id + fencing_token`` 走）。不把那条租约作废，两个 Worker
+    就能**同时**持有有效执行权（规格 §10.3）。
+    """
+    仓储 = 假租约仓储()
+    前任 = WorkerLeaseRecord(
+        id=uuid.uuid4(),
+        tenant_id=uuid.uuid4(),
+        worker_id=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        run_id=None,
+        fencing_token=7,
+        heartbeat_at=datetime.now(UTC),
+        expires_at=datetime.now(UTC) + timedelta(seconds=60),
+        acquired_at=datetime.now(UTC),
+        released_at=None,
+        created_at=datetime.now(UTC),
+    )
+    仓储.既有活跃租约 = [前任]
+
+    管理器 = _管理器(仓储, identity=WorkerIdentity(pool_type="agent", instance_id="worker-b"))
+    租户 = uuid.uuid4()
+    任务 = uuid.uuid4()
+
+    凭证 = await 管理器.acquire(
+        cast(AsyncSession, None),
+        tenant_id=租户,
+        task_id=任务,
+        ttl_seconds=60,
+        worker_id=uuid.uuid4(),
+    )
+
+    # **新租约的令牌是新的**（与前任那枚不同）。
+    assert 凭证.fencing_token != 前任.fencing_token
+    # **前任的租约被作废**。
+    assert 仓储.已作废 == [前任.id]

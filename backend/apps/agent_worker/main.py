@@ -1,0 +1,272 @@
+"""Agent Worker **进程入口**（组合层）。
+
+（Phase 2.0b · 切片 B · EA-2B0-T07 · 规格 §9.1 / §13）
+
+启动方式：
+
+.. code-block:: bash
+
+    cd backend && uv run python -m apps.agent_worker.main
+
+**进程里同时跑三件事**（规格 §13 · 裁决 D15）：
+
+1. **消费循环** —— 从队列取「Task 被创建了」的消息并执行；
+2. **Outbox 投递器** —— 把 ``PENDING`` 事件投进 RabbitMQ
+   （**内嵌**在 Worker 进程：Worker 必须有 MQ，因此「Worker 起来了就在投递」
+   是结构性保证）；
+3. **心跳** —— 周期更新 ``runtime.worker.last_heartbeat_at``（规格 §10.4）。
+
+**优雅停机**（规格 §9.1）—— 收到 SIGTERM / SIGINT 后：
+停止取新消息 → 跑完在途 → 释放租约 → 关连接（资源由
+``ResourceManager`` 逆序释放：先 MQ 后数据库）。
+
+**配置只构造一次** —— 与 API 进程同一纪律（Phase 0.5F-01）：
+组合层构造配置 → 用**这一份**配置装配全部组件。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import socket
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from enterprise_agent.application.agent_runtime import AgentRuntime, assemble_agent_runtime
+from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.database.session import transaction
+from enterprise_agent.infrastructure.lifecycle import ResourceManager
+from enterprise_agent.infrastructure.logging.setup import configure_logging
+from enterprise_agent.infrastructure.resource_sets import (
+    ProcessRole,
+    build_resources,
+    find_database_resource,
+    find_rabbitmq_resource,
+)
+from enterprise_agent.runtime.worker.models import WorkerStatus
+from enterprise_agent.runtime.worker.repository import WorkerRepository
+
+from ..assembly import assemble_worker_components
+from .executor import AgentEngineExecutor
+from .options import WorkerOptions
+from .topology import declare_topology
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["build_worker_options", "main", "run_worker"]
+
+
+def build_worker_options() -> WorkerOptions:
+    """构造 Worker 的运行参数。
+
+    **实例标识派生自「主机名 + 进程号」** —— 同一台机器上跑两个 Worker
+    实例时，两者的 ``instance_id`` 必须**不同**（该列唯一）；
+    「主机名 + pid」天然满足，且重启后自然变化（新进程是新实例）。
+
+    **本函数暂不读进程配置** —— ``EA_WORKER_*`` 配置项属 **T08**；
+    在那之前，参数取 :class:`WorkerOptions` 的默认值（与规格 §12 逐字
+    一致）。**不从环境变量另取一套** —— 宁可「只有一个来源」且暂时
+    写死，也不要出现第二处配置口径。
+
+    :return: Worker 运行参数。
+    """
+    return WorkerOptions(
+        instance_id=f"{socket.gethostname()}-{os.getpid()}",
+        hostname=socket.gethostname(),
+        pool_type="agent",
+    )
+
+
+async def _heartbeat_loop(
+    stop: asyncio.Event,
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    workers: WorkerRepository,
+    worker_id: uuid.UUID,
+    interval: float,
+    lost_after: float,
+) -> None:
+    """周期更新 Worker 的心跳时间，并做**进程内**的失联判定（规格 §10.4）。
+
+    **失联判定（本进程内）** —— 心跳**停滞**超过 ``lost_after`` 秒
+    （取值为**租约时长**：租约多久不过期，就多久算活着）时，本进程
+    判定**自己已经失联**，把 Worker 行标成 ``LOST``。
+
+    **为什么由本进程判自己** —— 「批量回收**别人**的失联 Worker」需要
+    扫描全部 Worker 行，属**切片 D**（Scheduler + Maintenance Worker）；
+    本切片只做**自己这一份**的判定（规格 §10.4 的明确限定）。
+
+    **阈值取租约时长** —— 租约是「多久不动就失效」的既有事实；
+    另立一个阈值就会出现**两个口径**（租约 60 秒、判定 30 秒之类），
+    谁先到谁说了算 —— 那正是要避免的。
+
+    :param stop: 停机信号。
+    :param workers: Worker 仓储。
+    :param worker_id: Worker 行标识。
+    :param interval: 心跳间隔（秒）。
+    :param lost_after: 失联判定阈值（秒）。
+    """
+    last_success = datetime.now(UTC)
+    judged_lost = False
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+            return
+        except TimeoutError:
+            pass
+        now = datetime.now(UTC)
+        try:
+            async with transaction(session_factory) as session:
+                await workers.heartbeat(session, worker_id, at=now)
+            last_success = now
+            if judged_lost:
+                # **恢复了** —— 心跳重新写得进去，就把「失联」的判定撤掉
+                # （Worker 回到可用状态，而不是永远挂着 LOST）。
+                async with transaction(session_factory) as session:
+                    await workers.update_status(
+                        session, worker_id, to_status=WorkerStatus.IDLE.value
+                    )
+                judged_lost = False
+        except Exception:
+            logger.exception("心跳更新失败（已忽略，下一轮继续）")
+
+        if judged_lost:
+            continue
+        if (now - last_success).total_seconds() < lost_after:
+            continue
+
+        # **判定失联** —— 心跳停滞太久。
+        logger.warning(
+            "心跳停滞超过 %.0f 秒，判定本 Worker 失联（worker_id=%s）",
+            lost_after,
+            worker_id,
+        )
+        try:
+            async with transaction(session_factory) as session:
+                await workers.update_status(
+                    session, worker_id, to_status=WorkerStatus.LOST.value
+                )
+            judged_lost = True
+        except Exception:
+            logger.exception("标记 Worker 失联失败（已忽略，下一轮继续）")
+
+
+async def run_worker(settings: Settings) -> None:
+    """运行 Agent Worker 进程（**直到收到停机信号**）。
+
+    :param settings: 进程配置。
+    :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``。
+    """
+    resources = build_resources(ProcessRole.WORKER, settings)
+    manager = ResourceManager()
+    for resource in resources:
+        manager.add(resource)
+
+    #: Agent 运行时 —— 装配失败时为 ``None``（释放路径要判空）。
+    agent_runtime: AgentRuntime | None = None
+
+    await manager.start_all()
+    try:
+        database = find_database_resource(resources)
+        rabbitmq = find_rabbitmq_resource(resources)
+
+        options = build_worker_options()
+        # **复用 API 侧的 Agent 运行时装配** —— 构图与编译只有**一份**实现
+        # （两处各写一份 = 两处会漂移的副本）。
+        agent_runtime = await assemble_agent_runtime(
+            settings, session_factory=database.session_factory
+        )
+
+        components = await assemble_worker_components(
+            settings=settings,
+            session_factory=database.session_factory,
+            rabbitmq=rabbitmq,
+            executor=AgentEngineExecutor(agent_runtime.engine),
+            options=options,
+        )
+
+        await declare_topology(components.consume_channel, settings)
+
+        # **登记 Worker 自身** —— 心跳要有地方可写（规格 §10.4）。
+        async with transaction(database.session_factory) as session:
+            worker_id = await components.lease_manager.ensure_worker(session)
+
+        # **两个停机信号** —— 消费侧与心跳**分开**：
+        # 心跳必须**最后**停 —— 在途任务还在跑时，心跳一停，租约就会
+        # 过期，正在执行的 Worker 会被判成「失联」（技能 §4 的关闭顺序：
+        # 停止接新消息 → 等在途收尾 → 释放租约 → 取消订阅 → 心跳停止）。
+        stop = asyncio.Event()
+        heartbeat_stop = asyncio.Event()
+        _install_signal_handlers(stop)
+
+        consumer_task = asyncio.create_task(
+            components.consumer.run(stop=stop), name="agent-worker-consumer"
+        )
+        publisher_task = asyncio.create_task(
+            components.publisher.run(stop=stop), name="agent-worker-publisher"
+        )
+        heartbeat_task = asyncio.create_task(
+            _heartbeat_loop(
+                heartbeat_stop,
+                session_factory=database.session_factory,
+                workers=WorkerRepository(),
+                worker_id=worker_id,
+                interval=options.heartbeat_interval_seconds,
+                lost_after=options.lease_ttl_seconds,
+            ),
+            name="agent-worker-heartbeat",
+        )
+        try:
+            await stop.wait()
+            # **等消费侧收尾** —— 端口在迭代结束时完成「停收新消息 →
+            # 跑完在途 → 释放租约」。
+            await asyncio.gather(consumer_task, publisher_task)
+        finally:
+            # **确定的收尾顺序** —— 先让三个协程**彻底结束**，再关资源：
+            # 顺序反了会出现「连接已关、消费者还在取消订阅」的噪音
+            # （取消订阅失败已被端口捕获并记日志，但那是症状不是原因）。
+            heartbeat_stop.set()
+            for task in (consumer_task, publisher_task, heartbeat_task):
+                task.cancel()
+            await asyncio.gather(
+                consumer_task, publisher_task, heartbeat_task, return_exceptions=True
+            )
+    finally:
+        # **释放模型客户端** —— 它的 HTTP 连接池挂在进程上。
+        if agent_runtime is not None:
+            await agent_runtime.chat_model.aclose()
+        await manager.stop_all()
+
+
+def _install_signal_handlers(stop: asyncio.Event) -> None:
+    """把 SIGTERM / SIGINT 接到停机信号上。
+
+    **只在 Unix 上装** —— Windows 没有 ``add_signal_handler``；
+    那里退回到默认的键盘中断行为。
+
+    :param stop: 停机信号。
+    """
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):  # pragma: no cover —— 非 Unix
+            logger.warning("无法注册信号处理：%s", sig)
+
+
+def main() -> None:
+    """启动 Agent Worker 进程。
+
+    配置与日志在**启动前**完成初始化。
+    """
+    settings = Settings()
+    configure_logging(settings)
+    asyncio.run(run_worker(settings))
+
+
+if __name__ == "__main__":
+    main()

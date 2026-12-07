@@ -84,6 +84,30 @@ def test_redis_url() -> str:
     """
     return os.environ.get("EA_TEST_REDIS_URL") or DEFAULT_TEST_REDIS_URL
 
+# --------------------------------------------------------------------------------------
+# RabbitMQ 测试配置（Phase 2.0b · 切片 B）
+# --------------------------------------------------------------------------------------
+
+#: 缺省 RabbitMQ 测试连接串 —— 指向 deploy/compose/compose.test.yaml 起的
+#: **独立测试实例**（本机 15673，与开发栈的 5672 完全隔离）。
+#:
+#: 口令是**测试专用的一次性值**，与开发 / 生产环境的口令无任何关系；
+#: 该实例只监听 127.0.0.1、数据目录在 tmpfs，容器销毁即消失。
+DEFAULT_TEST_RABBITMQ_URL = "amqp://ea_test:test-only-pw@127.0.0.1:15673/"
+
+
+def test_rabbitmq_url() -> str:
+    """读取测试用 RabbitMQ 连接串。
+
+    **每次调用都读环境变量** —— 与 :func:`test_redis_url` 同一纪律：
+    两套口径并存时，同一份配置会在**两个不同的时机**生效。
+
+    只认 ``EA_TEST_RABBITMQ_URL`` —— **绝不**读取 ``RABBITMQ_URL`` 之类
+    的通用变量（那会让人误连到开发 / 生产 Broker）。
+    """
+    return os.environ.get("EA_TEST_RABBITMQ_URL") or DEFAULT_TEST_RABBITMQ_URL
+
+
 #: 允许在测试中使用的通用环境变量前缀 —— 仅用于**主动拒绝**，
 #: 保证测试不会因为外部环境里存在 ``DATABASE_URL`` 就被误导。
 GENERIC_URL_ENV_VARS = (

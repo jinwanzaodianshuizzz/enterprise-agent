@@ -1,0 +1,523 @@
+"""Agent Worker 的**契约测试**与**单元行为测试**。
+
+（Phase 2.0b · 切片 B · EA-2B0-T07 · 规格 §9 / §15.2）
+
+覆盖三块：
+
+1. **源码级契约** —— ``apps/`` 下零 ``aio_pika`` import（架构守卫规则五
+   覆盖组合层）、零 Checkpointer import（切片 B **不接** Checkpointer，
+   规格 §15.2 A9）；
+2. **消息处理的单元行为** —— 幂等建 Run、状态闸门、失权不写状态、
+   毒消息明确失败；
+3. **端口实现的单元行为** —— 确认与拒绝的时机（处理完成才确认）。
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from apps.agent_worker.consumer import TaskDispatchHandler, WorkerConsumer
+from apps.agent_worker.executor import TaskExecutor
+from apps.agent_worker.messaging import RabbitMQMessagePort
+from apps.agent_worker.options import WorkerOptions
+from pydantic import ValidationError
+
+from enterprise_agent.runtime.errors import InvalidStateTransitionError, TaskNotFoundError
+from enterprise_agent.runtime.messaging.contracts import TaskDispatchMessage
+from enterprise_agent.runtime.ports.messaging_port import ReceivedMessage
+from enterprise_agent.runtime.run.manager import RunManager
+from enterprise_agent.runtime.run.models import RunStatus
+from enterprise_agent.runtime.scopes import SessionScope
+from enterprise_agent.runtime.task.manager import TaskManager
+from enterprise_agent.runtime.task.repository import TaskRepository
+from enterprise_agent.runtime.worker.lease_manager import LeaseManager
+
+from .._support.worker_fakes import (
+    FakeExecutor,
+    FakeLeaseManager,
+    FakeRunManager,
+    FakeScope,
+    FakeTaskManager,
+    FakeTaskRepository,
+    make_lease_grant,
+    make_run_record,
+    make_task_record,
+)
+
+pytestmark = pytest.mark.unit
+
+#: 组合层源码目录。
+组合层目录 = Path(__file__).resolve().parents[2] / "apps"
+
+
+# --------------------------------------------------------------------------------------
+# 源码级契约
+# --------------------------------------------------------------------------------------
+
+
+def _组合层源码() -> list[tuple[Path, ast.Module]]:
+    """解析 ``apps/`` 下的全部 Python 文件。"""
+    模块列表: list[tuple[Path, ast.Module]] = []
+    for 路径 in sorted(组合层目录.rglob("*.py")):
+        模块列表.append((路径, ast.parse(路径.read_text(encoding="utf-8"))))
+    return 模块列表
+
+
+def test_组合层零aio_pika导入() -> None:
+    """``apps/`` 下**零** ``aio_pika`` import（架构守卫规则五）。
+
+    SDK 的类型一旦越过 ``infrastructure/rabbitmq/``，边界当场失效 ——
+    而组合层是最容易被「顺手 import 一下」破防的地方。
+    """
+    违例 = [
+        f"{路径.relative_to(组合层目录)}"
+        for 路径, 模块 in _组合层源码()
+        for 节点 in ast.walk(模块)
+        if isinstance(节点, ast.Import)
+        for 名字 in 节点.names
+        if 名字.name.split(".")[0] == "aio_pika"
+    ]
+
+    assert 违例 == [], f"组合层出现了 aio_pika 导入：{违例}"
+
+
+def _导入的模块名(模块: ast.Module) -> list[str]:
+    """取出模块里的**全部**导入目标（``import x`` 与 ``from x import y`` 都算）。
+
+    **两种语法都要覆盖** —— 只查 ``ast.Import`` 会漏掉
+    ``from langgraph.checkpoint.postgres import ...`` —— 那正是最该拦住的
+    那种写法。
+    """
+    名字列表: list[str] = []
+    for 节点 in ast.walk(模块):
+        if isinstance(节点, ast.Import):
+            名字列表.extend(别名.name for 别名 in 节点.names)
+        elif isinstance(节点, ast.ImportFrom) and 节点.module:
+            名字列表.append(节点.module)
+    return 名字列表
+
+
+def test_组合层零Checkpointer实现导入() -> None:
+    """``apps/`` 下**零** Checkpointer **实现**的 import（切片 B 不接 Checkpointer）。
+
+    Checkpointer 属**切片 C**；这一票若偷偷接上，验收项 A9
+    「Worker 不接 Checkpointer、不写 ``execution_checkpoint_ref``」
+    就名存实亡。
+
+    **只拦「实现」不拦「Runtime 的引用协调器」** ——
+    ``enterprise_agent.runtime.checkpoint.coordinator`` 是 Runtime 侧的
+    **引用登记**协调器（切片 C 才真正用它登记 Checkpoint 引用），
+    它**不是** Checkpointer 实现；组合层装配它不构成「接了 Checkpointer」。
+    """
+    违例 = [
+        f"{路径.relative_to(组合层目录)}: {名字}"
+        for 路径, 模块 in _组合层源码()
+        for 名字 in _导入的模块名(模块)
+        if 名字.startswith("langgraph.checkpoint")
+        or 名字.startswith("langgraph_checkpoint_postgres")
+        or 名字.startswith("checkpointer")
+    ]
+
+    assert 违例 == [], f"组合层出现了 Checkpointer 实现导入：{违例}"
+
+
+def test_Worker包零Checkpoint引用导入() -> None:
+    """``apps/agent_worker/`` 下**零** ``runtime.checkpoint`` 的 import。
+
+    **比上一条更严** —— Worker 进程**连引用协调器都不该碰**：
+    规格 §9.5 / D12 明确「切片 B 不接 Checkpointer、不写
+    ``execution_checkpoint_ref``」。
+    """
+    违例 = [
+        f"{路径.relative_to(组合层目录)}: {名字}"
+        for 路径, 模块 in _组合层源码()
+        if 路径.is_relative_to(组合层目录 / "agent_worker")
+        for 名字 in _导入的模块名(模块)
+        if "checkpoint" in 名字.lower()
+    ]
+
+    assert 违例 == [], f"Worker 包出现了 Checkpoint 相关导入：{违例}"
+
+
+# --------------------------------------------------------------------------------------
+# 消息处理（单元层）
+# --------------------------------------------------------------------------------------
+
+
+def _消息(载荷: str) -> ReceivedMessage:
+    """构造一条已收到的消息。"""
+    return ReceivedMessage(
+        body=载荷,
+        routing_key="task.created",
+        delivery_tag=1,
+        redelivered=False,
+    )
+
+
+def _契约(任务id: uuid.UUID, **覆盖: Any) -> TaskDispatchMessage:
+    """构造一条消息契约。"""
+    参数: dict[str, Any] = {
+        "event_id": uuid.uuid4(),
+        "tenant_id": uuid.uuid4(),
+        "task_id": 任务id,
+        "session_id": uuid.uuid4(),
+        "attempt": 1,
+    }
+    参数.update(覆盖)
+    return TaskDispatchMessage(**参数)
+
+
+def _装配(
+    *,
+    任务: Any,
+    run: Any,
+    任务存在: bool = True,
+    租约有效: bool = True,
+    执行异常: Exception | None = None,
+    推进异常: Exception | None = None,
+) -> tuple[TaskDispatchHandler, dict[str, Any]]:
+    """装配一个处理器与它依赖的替身。
+
+    **替身用 ``cast`` 顶替具体类型** —— 单元层不连数据库，用的是**形状
+    相同**的替身；真实类型的校验由集成层承担。
+    """
+    任务仓储 = FakeTaskRepository(tasks={任务.id: 任务} if 任务存在 else {})
+    run编排器 = FakeRunManager(run=run, transition_error=推进异常)
+    task编排器 = FakeTaskManager(transition_error=推进异常)
+    租约编排器 = FakeLeaseManager(grant=make_lease_grant(), valid=租约有效)
+    执行器 = FakeExecutor(error=执行异常)
+    选项 = WorkerOptions(instance_id="test-worker")
+
+    处理器 = TaskDispatchHandler(
+        tasks=cast(TaskRepository, 任务仓储),
+        task_manager=cast(TaskManager, task编排器),
+        run_manager=cast(RunManager, run编排器),
+        lease_manager=cast(LeaseManager, 租约编排器),
+        executor=cast(TaskExecutor, 执行器),
+        write_scope=cast(SessionScope, FakeScope()),
+        read_scope=cast(SessionScope, FakeScope()),
+        options=选项,
+    )
+    替身 = {
+        "run_manager": run编排器,
+        "task_manager": task编排器,
+        "lease_manager": 租约编排器,
+        "executor": 执行器,
+    }
+    return 处理器, 替身
+
+
+@pytest.mark.asyncio
+async def test_消息驱动一次执行并回写终态() -> None:
+    """一条消息 → 建 Run → 执行一次 → 回写终态。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert len(替身["executor"].calls) == 1
+    上下文, 查询 = 替身["executor"].calls[0]
+    assert 查询 == "查询付款记录"
+    # **身份来自数据库行，不来自消息** —— 租户与用户取自 Task 行。
+    assert 上下文.tenant_id == str(任务.tenant_id)
+    assert 上下文.user_id == str(任务.user_id)
+    assert 上下文.task_id == str(任务.id)
+    assert 上下文.session_id == str(任务.session_id)
+    # **Run 与 Task 都推进到终态**。
+    assert 替身["run_manager"].transition_calls[-1]["to_status"] == RunStatus.SUCCEEDED
+    assert 替身["task_manager"].transition_calls[-1]["to_status"] == "SUCCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_重复消息只建一条Run且只执行一次() -> None:
+    """同一条消息处理两次 → Run 幂等、**执行只发生一次**。
+
+    第二次到达时 Run 已不是 ``PENDING`` → 闸门直接放行（ACK），不重复执行。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+    载荷 = _契约(任务.id).model_dump_json()
+
+    await 处理器(_消息(载荷))
+    # **第二次**：Run 已被推进到 RUNNING（终态回写后为 SUCCEEDED）。
+    替身["run_manager"].run = make_run_record(
+        task_id=任务.id, tenant_id=任务.tenant_id, status=RunStatus.SUCCEEDED.value
+    )
+    await 处理器(_消息(载荷))
+
+    assert len(替身["executor"].calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_非PENDING的Run不执行() -> None:
+    """Run 已在跑（``RUNNING``）→ **不重复执行**（规格 §9.4）。"""
+    任务 = make_task_record()
+    run = make_run_record(
+        task_id=任务.id, tenant_id=任务.tenant_id, status=RunStatus.RUNNING.value
+    )
+    处理器, 替身 = _装配(任务=任务, run=run)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["executor"].calls == []
+    assert 替身["run_manager"].transition_calls == []
+
+
+@pytest.mark.asyncio
+async def test_别人抢先时不执行() -> None:
+    """推进到 ``RUNNING`` 失败（条件更新受影响行数为 0）→ **不执行**。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(
+        任务=任务,
+        run=run,
+        推进异常=InvalidStateTransitionError(
+            from_status="RUNNING", to_status="RUNNING", entity_type="run"
+        ),
+    )
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["executor"].calls == []
+    # **租约仍被释放** —— 抢不到执行权也不能占着租约。
+    assert len(替身["lease_manager"].released) == 1
+
+
+@pytest.mark.asyncio
+async def test_失权后不写状态() -> None:
+    """租约失效 → **不执行、也不写状态**（CLAUDE.md §5.9）。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run, 租约有效=False)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["executor"].calls == []
+    # 状态推进只发生了「推进到 RUNNING」那一次；**终态回写没有发生**。
+    assert len(替身["run_manager"].transition_calls) == 1
+    assert 替身["run_manager"].transition_calls[0]["to_status"] == RunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_任务不存在时明确失败() -> None:
+    """消息指向的 Task 不存在 → **明确失败**（毒消息进死信）。"""
+    任务 = make_task_record()
+    run = make_run_record()
+    # **仓储里没有这条 Task** —— 模拟 Task 已被删除。
+    处理器, 替身 = _装配(任务=任务, run=run, 任务存在=False)
+
+    with pytest.raises(TaskNotFoundError):
+        await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["executor"].calls == []
+
+
+@pytest.mark.asyncio
+async def test_载荷不合契约时明确失败() -> None:
+    """载荷不是合法契约 → **明确失败**（不静默吞掉）。"""
+    任务 = make_task_record()
+    run = make_run_record()
+    处理器, 替身 = _装配(任务=任务, run=run)
+
+    with pytest.raises(ValidationError):
+        await 处理器(_消息('{"不是": "契约"}'))
+
+    assert 替身["executor"].calls == []
+
+
+@pytest.mark.asyncio
+async def test_执行失败时回写失败终态() -> None:
+    """执行抛错 → Run / Task 推进到 **FAILED**，并带上错误分类。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run, 执行异常=RuntimeError("模型炸了"))
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["run_manager"].transition_calls[-1]["to_status"] == RunStatus.FAILED
+    assert 替身["task_manager"].transition_calls[-1]["to_status"] == "FAILED"
+    assert 替身["run_manager"].transition_calls[-1]["error_code"] == "INTERNAL_ERROR"
+
+
+# --------------------------------------------------------------------------------------
+# 端口实现（单元层）
+# --------------------------------------------------------------------------------------
+
+
+class _假信封:
+    """假的中立信封 —— 记录确认与拒绝。"""
+
+    def __init__(self) -> None:
+        self.acked = 0
+        self.rejected = 0
+        self.body = "{}"
+        self.routing_key = "task.created"
+        self.delivery_tag = 1
+        self.redelivered = False
+
+    async def acknowledge(self) -> None:
+        """记录一次确认。"""
+        self.acked += 1
+
+    async def reject(self) -> None:
+        """记录一次拒绝。"""
+        self.rejected += 1
+
+
+class _假通道:
+    """假的 Channel 句柄 —— 只实现端口用到的两个方法。"""
+
+    def __init__(self) -> None:
+        self.published: list[dict[str, Any]] = []
+        self.envelope: Any = None
+        self.handler: Any = None
+        self.cancelled: list[tuple[str, str]] = []
+
+    async def publish(self, **kwargs: Any) -> None:
+        """记录一次发布。"""
+        self.published.append(kwargs)
+
+    async def consume_envelopes(self, queue: str, *, handler: Any) -> str:
+        """注册消费者 —— 立刻投递一条预设的信封。"""
+        self.handler = handler
+        if self.envelope is not None:
+            await handler(self.envelope)
+        return "consumer-tag"
+
+    async def cancel_consumer(self, queue: str, consumer_tag: str) -> None:
+        """记录一次取消消费。"""
+        self.cancelled.append((queue, consumer_tag))
+
+
+@pytest.mark.asyncio
+async def test_发布走通道且带上交换机() -> None:
+    """发布 → 经通道发出，带上**交换机名**与消息类型。"""
+    通道 = _假通道()
+    端口 = RabbitMQMessagePort(channel=通道, exchange="ea.events")  # type: ignore[arg-type]
+
+    await 端口.publish("task.created", "{}", message_type="TASK_CREATED")
+
+    assert 通道.published == [
+        {
+            "exchange": "ea.events",
+            "routing_key": "task.created",
+            "body": "{}",
+            "message_type": "TASK_CREATED",
+        }
+    ]
+
+
+async def _取一条(迭代器: AsyncIterator[ReceivedMessage]) -> ReceivedMessage:
+    """从迭代器里取**一条**消息（包成协程，便于放进任务里）。"""
+    return await 迭代器.__anext__()
+
+
+@pytest.mark.asyncio
+async def test_处理完成后才确认() -> None:
+    """处理正常返回 → **确认**；处理抛错 → **拒绝**（不重新入队）。"""
+    通道 = _假通道()
+    信封 = _假信封()
+    通道.envelope = 信封
+    端口 = RabbitMQMessagePort(channel=通道, exchange="ea.events")  # type: ignore[arg-type]
+
+    async def _正常(消息: ReceivedMessage) -> None:
+        return None
+
+    async def _抛错(消息: ReceivedMessage) -> None:
+        raise RuntimeError("处理失败")
+
+    # **正常路径** —— 消费在首次迭代时注册，假通道随即投递信封。
+    迭代器 = 端口.consume("ea.agent.tasks", handler=_正常)
+    消费任务: asyncio.Task[ReceivedMessage] = asyncio.create_task(_取一条(迭代器))
+    await asyncio.sleep(0.05)
+    消费任务.cancel()
+    await asyncio.gather(消费任务, return_exceptions=True)
+
+    assert 信封.acked == 1
+    assert 信封.rejected == 0
+
+    # **失败路径** —— 同一形状，换一个会抛错的处理函数。
+    通道2 = _假通道()
+    信封2 = _假信封()
+    通道2.envelope = 信封2
+    端口2 = RabbitMQMessagePort(channel=通道2, exchange="ea.events")  # type: ignore[arg-type]
+    迭代器2 = 端口2.consume("ea.agent.tasks", handler=_抛错)
+    消费任务2: asyncio.Task[ReceivedMessage] = asyncio.create_task(_取一条(迭代器2))
+    await asyncio.sleep(0.05)
+    消费任务2.cancel()
+    await asyncio.gather(消费任务2, return_exceptions=True)
+
+    assert 信封2.acked == 0
+    assert 信封2.rejected == 1
+
+
+@pytest.mark.asyncio
+async def test_迭代结束即取消消费() -> None:
+    """迭代器是**消费的生命周期句柄** —— 迭代结束即取消消费者。"""
+    通道 = _假通道()
+    端口 = RabbitMQMessagePort(channel=通道, exchange="ea.events")  # type: ignore[arg-type]
+
+    async def _处理(消息: ReceivedMessage) -> None:
+        return None
+
+    迭代器 = 端口.consume("ea.agent.tasks", handler=_处理)
+    # **先启动迭代**（消费在首次迭代时才注册），再取消它。
+    消费任务: asyncio.Task[ReceivedMessage] = asyncio.create_task(_取一条(迭代器))
+    await asyncio.sleep(0)
+    消费任务.cancel()
+    await asyncio.gather(消费任务, return_exceptions=True)
+
+    assert 通道.cancelled == [("ea.agent.tasks", "consumer-tag")]
+
+
+# --------------------------------------------------------------------------------------
+# 运行参数
+# --------------------------------------------------------------------------------------
+
+
+def test_心跳间隔必须小于租约时长的一半() -> None:
+    """心跳间隔 ≥ 租约时长 / 2 → **构造期就拒绝**（规格 §12）。"""
+    with pytest.raises(ValueError, match="heartbeat_interval_seconds"):
+        WorkerOptions(instance_id="w-1", lease_ttl_seconds=60.0, heartbeat_interval_seconds=30.0)
+
+
+def test_并发上限必须至少为1() -> None:
+    """并发上限 < 1 → 构造期拒绝。"""
+    with pytest.raises(ValueError, match="max_concurrency"):
+        WorkerOptions(instance_id="w-1", max_concurrency=0)
+
+
+# --------------------------------------------------------------------------------------
+# 消费循环
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_消费循环收到停机信号即退出() -> None:
+    """停机信号置位 → 消费循环**退出**（优雅停机的第一步）。"""
+
+    class _假端口:
+        def consume(self, queue: str, *, handler: Any) -> Any:
+            async def _生成器() -> Any:
+                await asyncio.sleep(3600)
+                yield None  # pragma: no cover —— 不会走到
+
+            return _生成器()
+
+    循环 = WorkerConsumer(
+        port=_假端口(),  # type: ignore[arg-type]
+        queue="ea.agent.tasks",
+        handler=None,  # type: ignore[arg-type]
+    )
+    停机 = asyncio.Event()
+    停机.set()
+
+    await asyncio.wait_for(循环.run(stop=停机), timeout=5)

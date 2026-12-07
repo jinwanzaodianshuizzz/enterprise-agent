@@ -20,7 +20,7 @@ from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from pydantic import SecretStr
 
-from enterprise_agent.application.api import app as app模块
+from enterprise_agent.application import agent_runtime as 运行时模块
 from enterprise_agent.application.api.app import create_app
 from enterprise_agent.application.iam.identity import AuthenticatedIdentity
 from enterprise_agent.infrastructure.config.settings import Settings
@@ -70,14 +70,14 @@ async def _完整应用(
     基础.update(设置覆盖)
     应用 = create_app(Settings(**基础))
 
-    原构造 = app模块.build_chat_model
+    原构造 = 运行时模块.build_chat_model
     if 模型 is not None:
-        app模块.build_chat_model = lambda settings: 模型  # type: ignore[assignment]
+        运行时模块.build_chat_model = lambda settings: 模型  # type: ignore[assignment]
     try:
         async with LifespanManager(应用):
             yield 应用
     finally:
-        app模块.build_chat_model = 原构造  # type: ignore[assignment]
+        运行时模块.build_chat_model = 原构造  # type: ignore[assignment]
 
 
 # --------------------------------------------------------------------------------------

@@ -43,6 +43,7 @@ Ports 通道**不传数据库 Session**（边界文档 §5.1），Harness 手里
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,20 +54,41 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 # 跨 Schema 外键的目标表不在元数据里时，flush 会抛
 # ``NoReferencedTableError``。
 import enterprise_agent.application.orm_registry  # noqa: F401
+from enterprise_agent.application.iam.repository import UserRoleRepository
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
+from enterprise_agent.infrastructure.rabbitmq.resource import (
+    RabbitMQChannel,
+    RabbitMQResource,
+)
 from enterprise_agent.infrastructure.resource_sets import (
     ProcessRole,
     build_resources,
     find_database_resource,
 )
 from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
+from enterprise_agent.runtime.messaging.outbox_publisher import OutboxPublisher
+from enterprise_agent.runtime.ports.messaging_port import MessagePort
 from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.session.manager import SessionManager
 from enterprise_agent.runtime.task.manager import TaskManager
+from enterprise_agent.runtime.task.repository import TaskRepository
+from enterprise_agent.runtime.worker.lease_manager import LeaseManager, WorkerIdentity
 
-__all__ = ["DatabaseSessionProvider", "RuntimeComponents", "assemble_runtime_components"]
+from .agent_worker.consumer import TaskDispatchHandler, WorkerConsumer
+from .agent_worker.errors import WorkerConfigurationError
+from .agent_worker.executor import TaskExecutor
+from .agent_worker.messaging import RabbitMQMessagePort
+from .agent_worker.options import WorkerOptions
+
+__all__ = [
+    "DatabaseSessionProvider",
+    "RuntimeComponents",
+    "WorkerComponents",
+    "assemble_runtime_components",
+    "assemble_worker_components",
+]
 
 
 class DatabaseSessionProvider:
@@ -170,4 +192,132 @@ def assemble_runtime_components(
             write_scope=lambda: transaction(session_factory),
             read_scope=lambda: read_session(session_factory),
         ),
+    )
+
+
+@dataclass(frozen=True)
+class WorkerComponents:
+    """Agent Worker 的**装配产物**（组合层）。
+
+    **两个端口实现、两个 Channel** —— 投递器与消费循环**各持各的通道**
+    （契约 ``channel_scope="scope"``：Channel 不是并发安全的，跨协程
+    共享是常见事故源）。两者共用同一个**协议**（``MessagePort``），
+    但**不是同一个实例**。
+
+    :param runtime: Runtime 层组件（三个 Manager + Checkpoint 协调器）。
+    :param lease_manager: 租约编排器 —— 执行权的申请 / 续租 / 释放。
+    :param consumer: 消费循环。
+    :param publisher: Outbox 投递器（**内嵌在 Worker 进程**，裁决 D15）。
+    :param consume_channel: 消费侧的 Channel 句柄（拓扑声明用）。
+    :param publish_channel: 投递侧的 Channel 句柄。
+    :param consume_port: 消费侧的消息端口实现。
+    :param publish_port: 投递侧的消息端口实现。
+    """
+
+    runtime: RuntimeComponents
+    lease_manager: LeaseManager
+    consumer: WorkerConsumer
+    publisher: OutboxPublisher
+    consume_channel: RabbitMQChannel
+    publish_channel: RabbitMQChannel
+    consume_port: MessagePort
+    publish_port: MessagePort
+
+
+async def assemble_worker_components(
+    *,
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    rabbitmq: RabbitMQResource,
+    executor: TaskExecutor,
+    options: WorkerOptions,
+) -> WorkerComponents:
+    """装配 Agent Worker 的全部组件（组合层入口）。
+
+    **不建立连接** —— 资源（数据库 / RabbitMQ）的启动由进程入口负责；
+    本函数只把**已经就绪的能力**接在一起（依赖注入）。
+
+    **启动期护栏** —— 未配置 ``EA_RABBITMQ_URL`` 时**直接抛错**：
+    Worker 没有 MQ 就既不能消费也不能投递，「起来了也不干活」的进程
+    比「起不来」更难排查（规格 §12 的配置约束）。
+
+    :param settings: 进程配置。
+    :param session_factory: 会话工厂。
+    :param rabbitmq: RabbitMQ 资源（**必须已启动**）。
+    :param executor: 执行入口（Harness 的 Agent Engine 或其替身）。
+    :param options: Worker 运行参数。
+    :return: Worker 组件的装配产物。
+    :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``。
+    """
+    if settings.rabbitmq_url is None:
+        raise WorkerConfigurationError(
+            "未配置 EA_RABBITMQ_URL —— Agent Worker 拒绝启动"
+            "（没有 MQ 就既不能消费消息，也不能投递 Outbox 事件）"
+        )
+
+    runtime = assemble_runtime_components(session_factory)
+    lease_manager = LeaseManager(
+        WorkerIdentity(
+            pool_type=options.pool_type,
+            instance_id=options.instance_id,
+            hostname=options.hostname,
+            max_concurrency=options.max_concurrency,
+        )
+    )
+
+    # **两个 Channel，两个端口实例** —— 通道不共享。
+    consume_channel = await rabbitmq.open_channel()
+    publish_channel = await rabbitmq.open_channel()
+
+    # **预取数** —— Broker 默认**不限**未确认消息，会一口气把队列里的
+    # 消息全推给消费者；那些消息在本地排队等闸门，既占内存又对其它
+    # Worker 不公平。预取数与**并发上限**对齐（在途未确认 ≤ 并发上限）。
+    await consume_channel.set_prefetch(
+        max(settings.rabbitmq_prefetch, options.max_concurrency)
+    )
+    consume_port = RabbitMQMessagePort(
+        channel=consume_channel,
+        exchange=settings.rabbitmq_exchange,
+        max_concurrency=options.max_concurrency,
+    )
+    publish_port = RabbitMQMessagePort(
+        channel=publish_channel,
+        exchange=settings.rabbitmq_exchange,
+    )
+
+    def write_scope() -> AbstractAsyncContextManager[AsyncSession]:
+        """写会话作用域 —— 每次调用产出一个**处于事务中**的会话。"""
+        return transaction(session_factory)
+
+    def read_scope() -> AbstractAsyncContextManager[AsyncSession]:
+        """读会话作用域 —— 每次调用产出一个**只读**会话。"""
+        return read_session(session_factory)
+
+    publisher = OutboxPublisher(port=publish_port, write_scope=write_scope)
+    handler = TaskDispatchHandler(
+        tasks=TaskRepository(),
+        task_manager=runtime.task_manager,
+        run_manager=runtime.run_manager,
+        lease_manager=lease_manager,
+        executor=executor,
+        write_scope=write_scope,
+        read_scope=read_scope,
+        options=options,
+        roles=UserRoleRepository(),
+    )
+    consumer = WorkerConsumer(
+        port=consume_port,
+        queue=settings.rabbitmq_queue,
+        handler=handler,
+    )
+
+    return WorkerComponents(
+        runtime=runtime,
+        lease_manager=lease_manager,
+        consumer=consumer,
+        publisher=publisher,
+        consume_channel=consume_channel,
+        publish_channel=publish_channel,
+        consume_port=consume_port,
+        publish_port=publish_port,
     )

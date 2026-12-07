@@ -31,6 +31,7 @@ Harness import 它即违反边界文档 §3.3（ADR-0033 D2）。
 
 from __future__ import annotations
 
+import uuid
 from typing import Any, Literal
 
 from enterprise_agent.shared.enums import ErrorCategory
@@ -41,6 +42,7 @@ __all__ = [
     "SessionLockedError",
     "TaskIdempotencyConflictError",
     "TaskMessageContractMismatchError",
+    "TaskNotFoundError",
 ]
 
 #: 受状态机管辖的实体类型。
@@ -210,6 +212,47 @@ class TaskMessageContractMismatchError(EnterpriseAgentError):
             message
             if message is not None
             else "消息契约与本次调用上下文不一致",
+            details=merged_details,
+        )
+
+
+class TaskNotFoundError(EnterpriseAgentError):
+    """Task 不存在 —— 消息指向了一个**不存在的** Task。
+
+    **何时抛**（Phase 2.0b · 切片 B · EA-2B0-T07）：Worker 消费到一条
+    「Task 被创建了」的消息，但按 ``task_id`` **读不到**对应的 Task 行。
+
+    **为什么必须是异常而不是「记条日志就完事」** —— 这类消息是**毒消息**：
+    Task 不存在，再投一次也读不到。必须**明确失败**，让它进死信队列，
+    而不是无声消失（无声消失 = 队列里少了一条消息，却没人知道为什么）。
+
+    **分类是 ``RESOURCE_NOT_FOUND``** —— 语义上就是「要找的资源不存在」，
+    与「校验不过」「内部故障」都不同。
+
+    **诊断字段**：``task_id`` —— 进 ``details``。
+    """
+
+    code = "TASK_NOT_FOUND"
+    category = ErrorCategory.RESOURCE_NOT_FOUND
+
+    def __init__(
+        self,
+        *,
+        task_id: uuid.UUID,
+        message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造 Task 不存在异常。
+
+        :param task_id: 找不到的 Task 标识。
+        :param message: 覆盖默认的面向调用方安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        # 必填字段最后写入 —— 附加诊断信息不得覆盖它们。
+        merged_details.update({"task_id": str(task_id)})
+        super().__init__(
+            message if message is not None else "Task 不存在",
             details=merged_details,
         )
 

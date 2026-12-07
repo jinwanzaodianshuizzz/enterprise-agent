@@ -35,7 +35,7 @@
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
-| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | 🔶 第 1、2、3 轮已落地（T01 / T02 / T04 / T06 / T03 / T05 / **T11**，2026-12-06）；余 **4** 票待实施（T07 / T08 / T09 / T10） |
+| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | 🔶 第 1 ~ 4 轮已落地（T01 / T02 / T04 / T06 / T03 / T05 / **T11** / **T07**，2026-12-06）；余 **3** 票待实施（T08 / T09 / T10） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -192,6 +192,28 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 
 详见票据文档「一·五·四 · 第 3 轮实施记录」与票面 `EA-2B0-T11`。
 
+### Phase 2.0b · 切片 B · 第 4 轮（T07 · 消费与执行 · 2026-12-06）
+
+切片 B 的**第 4 轮**（T07）实施完毕 —— 消息第一次**真的被执行**：
+
+| 票 | 内容 | 落点 |
+|---|---|---|
+| `EA-2B0-T07` | Agent Worker **消费循环 + 进程入口**（消费 → 领 Task → 建 Run → 取执行权 → 执行 → 回写 → ACK），并**内嵌 Outbox 投递器**（裁决 D15 / J2） | `apps/agent_worker/`（`main` / `consumer` / `messaging` / `topology` / `executor` / `options` / `errors`）+ `apps/assembly.py` |
+
+**本轮的三处实现口径** —— `MessagePort` 的实现落在**组合层**（既不落
+基础设施层（反向依赖），也不落 Runtime 层）；执行入口抽成**可注入**的窄接口
+`TaskExecutor`；并发闸门落在**端口实现内部**（确认必须与「处理完成」绑定）。
+
+**三个坑** —— ①`aio_pika` 的**鲁棒通道必须显式 `initialize()`**，否则第一次
+`await` **永久挂死**（已补单元守护）；②`open_channel()` 因此变成协程；
+③集成用例不能拿「执行被调用」当完成信号（状态回写在执行**之后**）。
+
+**连带变更** —— `ExecutionContext` 不再丢弃 `session_id` / `task_id` / `run_id`
+（Worker 是它们的**第一个生产者**）；`RabbitMQResource` **进入** Worker 角色的
+资源集合（仍不含 Redis）。
+
+详见票据文档「一·五·五 · 第 4 轮实施记录」与票面 `EA-2B0-T07`。
+
 ### Phase 2.0 前置 · 三项待决项收口（已落地 2026-12-06）
 
 切片 A 遗留的三项待决项一次性收口 —— 规格
@@ -343,9 +365,14 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
     无消费端幂等设施（消息去重表）。
 - **测试栈无 RabbitMQ 实例**：`deploy/compose/compose.test.yaml` 只有
   postgres-test / redis-test，Phase 2 需新增（对照 `redis-test` 的既有做法）。
+  ⚠️ **已部分落地**（2026-12-06 第 4 轮）：`rabbitmq-test` 实例**已加**
+  （独立端口 15673、独立一次性口令、tmpfs、数据目录不落盘）；
+  T09 的其余纪律（失败留痕 + 脱敏清理命令、管理接口清理）待补。
 - **`apps/` 需建 5 个入口**：现有 `agent_worker` / `tool_worker` / `rag_worker` /
   `scheduler` 四个目录**只有 docstring**；第四类 Worker Pool 对应的
   `apps/maintenance_worker/` **目录尚不存在**（ADR-0012 定 Phase 2 创建）。
+  ⚠️ **已部分落地**（2026-12-06 第 4 轮）：`apps/agent_worker/` **已有进程入口**
+  （消费循环 + 内嵌 Outbox 投递器 + 心跳）；其余四个入口待建。
 - **新增依赖会触碰的断言**：`tests/unit/test_future_resource_contracts.py`
   逐项比对生产依赖清单与配置项数量（当前 44 项），加 `aio-pika` / `EA_RABBITMQ_*`
   须同步改。
@@ -376,7 +403,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
-| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，实施中**（2026-12-06；第 1、2、3 轮已落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，实施中**（2026-12-06；第 1 ~ 4 轮已落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |

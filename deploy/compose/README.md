@@ -213,6 +213,7 @@ MINIO_IMAGE=minio/minio:RELEASE.2024-12-18T13-15-44Z
 | 项目名 | `enterprise-agent-dev` | `enterprise-agent-test` |
 | PostgreSQL 端口 | 5432 | 15432 |
 | Redis 端口 | 6379 | 16379 |
+| RabbitMQ 端口（AMQP） | 5672 | 15673 |
 | 数据 | 命名卷，持久 | tmpfs，容器销毁即消失 |
 | 用途 | 本地开发 | 集成测试（每次跑新建临时库 / 逐用例 key 前缀） |
 
@@ -258,15 +259,17 @@ export EA_LOG_LEVEL=INFO
 export EA_CORS_ORIGINS='http://localhost:5173'
 ```
 
-### 测试栈样例（`compose.test.yaml`，端口 15432 / 16379）
+### 测试栈样例（`compose.test.yaml`，端口 15432 / 16379 / 15673）
 
 测试栈是**另一套完全独立的栈**（tmpfs、一次性口令、端口不同）。手工连测试栈时
-用这一套 —— 注意端口是 **15432 / 16379**，不是开发栈的 5432 / 6379：
+用这一套 —— 注意端口是 **15432 / 16379 / 15673**，不是开发栈的
+5432 / 6379 / 5672：
 
 ```bash
 export EA_ENVIRONMENT=testing
 export EA_DATABASE_URL='postgresql://ea_test:testpass@127.0.0.1:15432/postgres'
 export EA_REDIS_URL='redis://:redis-test-only-pw@127.0.0.1:16379/0'
+export EA_RABBITMQ_URL='amqp://ea_test:test-only-pw@127.0.0.1:15673/'
 ```
 
 > `testing` 环境的连接目标**默认只允许本机**（`127.0.0.1` / `localhost` / `::1`）——
@@ -287,6 +290,7 @@ export EA_REDIS_URL='redis://:redis-test-only-pw@127.0.0.1:16379/0'
 - `docker compose down`（不带 `-v`）后再 `up -d`，容器重建、数据卷保留。
 - 测试栈独立：项目名 `enterprise-agent-test`，PostgreSQL 监听 127.0.0.1:15432，与开发栈 5432 互不干扰；`backend/tests/integration/database` 测试集通过。
 - 测试栈 Redis 独立：`redis-test` 监听 127.0.0.1:16379（与开发栈 6379 互不干扰），数据在 tmpfs；`backend/tests/integration/redis` 测试集（14 项）对真实实例通过。
+- 测试栈 RabbitMQ 独立：`rabbitmq-test` 监听 127.0.0.1:15673（与开发栈 5672 互不干扰），数据目录在 tmpfs；`backend/tests/integration/rabbitmq` 测试集对真实 Broker 通过。
 - `deploy/compose/.env` 被 `.gitignore` 命中（`git check-ignore -v deploy/compose/.env`），仓库内不含真实口令。
 
 **未验证 / 需注意**：

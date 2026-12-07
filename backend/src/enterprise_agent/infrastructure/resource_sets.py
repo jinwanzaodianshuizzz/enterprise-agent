@@ -23,6 +23,7 @@ from enum import StrEnum
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.resource import DatabaseResource
 from enterprise_agent.infrastructure.lifecycle import ManagedResource, find_resource
+from enterprise_agent.infrastructure.rabbitmq.resource import RabbitMQResource
 from enterprise_agent.infrastructure.redis.resource import RedisResource
 
 
@@ -65,14 +66,22 @@ def build_api_resources(settings: Settings) -> list[ManagedResource]:
 
 
 def build_worker_resources(settings: Settings) -> list[ManagedResource]:
-    """构造 Worker 类角色的资源集合 —— **只含**数据库资源。
+    """构造 Worker 类角色的资源集合 —— **数据库 + RabbitMQ**。
 
     Worker 进程不需要 Redis：Tool Worker 的长耗时工具用不到缓存，
     Event Pub/Sub 的接入时机属 Phase 2（届时单独决策并另开 ADR）。
 
+    **RabbitMQ 进来了**（Phase 2.0b · 切片 B · 裁决 D15 / J2）——
+    Agent Worker 既**消费**消息，又**内嵌 Outbox 投递器**（规格 §13）：
+    没有 MQ，Worker 起来了也不干活；而把投递器放在 API 进程会让 MQ 对
+    API 变成**可选依赖**，忘配 MQ 时事件会**静默堆积**在表里。
+
+    **登记顺序固定为「先数据库、后 RabbitMQ」** —— 释放时自动逆序
+    （先关 MQ、再关数据库）：消息通道先关，数据库后关。
+
     :param settings: 进程配置。
     """
-    return [DatabaseResource(settings)]
+    return [DatabaseResource(settings), RabbitMQResource(settings)]
 
 
 #: **角色 → 资源集合**的唯一映射（规格 §5.2）。
@@ -130,6 +139,21 @@ def find_redis_resource(resources: Sequence[ManagedResource]) -> RedisResource:
     return resource
 
 
+def find_rabbitmq_resource(resources: Sequence[ManagedResource]) -> RabbitMQResource:
+    """从资源集合中取出 RabbitMQ 资源。
+
+    与 :func:`find_database_resource` 同构。
+
+    :param resources: 资源集合（通常来自 :func:`build_resources`）。
+    :return: RabbitMQ 资源。
+    :raises RuntimeError: 集合中没有 RabbitMQ 资源 —— 装配异常。
+    """
+    resource = find_resource(resources, RabbitMQResource)
+    if resource is None:
+        raise RuntimeError("资源集合中缺少 RabbitMQ 资源 —— build_resources 装配异常")
+    return resource
+
+
 __all__ = [
     "ROLE_RESOURCE_BUILDERS",
     "ProcessRole",
@@ -137,5 +161,6 @@ __all__ = [
     "build_resources",
     "build_worker_resources",
     "find_database_resource",
+    "find_rabbitmq_resource",
     "find_redis_resource",
 ]

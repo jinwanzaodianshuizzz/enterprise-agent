@@ -229,10 +229,17 @@ def test_未落地资源的SDK未出现在依赖声明中() -> None:
 
 
 def test_未新增测试栈实例() -> None:
-    """测试栈**不得**新增这三类服务的实例 —— 本阶段不引入依赖，无从测试。"""
+    """测试栈**只允许**已有依赖的实例 —— Milvus / MinIO 仍未落地，不得新增。
+
+    **RabbitMQ 已落地**（Phase 2.0b 切片 B · EA-2B0-T02 / T09）——
+    ``aio-pika`` 进了生产依赖，RabbitMQ 适配器已落地，因此测试栈
+    **可以**有 ``rabbitmq-test`` 实例。
+    """
     编排 = (
         后端根.parent / "deploy" / "compose" / "compose.test.yaml"
     ).read_text(encoding="utf-8")
 
-    for 服务名 in ("rabbitmq-test", "milvus-test", "minio-test"):
-        assert 服务名 not in 编排, f"测试栈新增了 {服务名} —— 本阶段不应新增"
+    for 服务名 in ("milvus-test", "minio-test"):
+        assert 服务名 not in 编排, f"测试栈新增了 {服务名} —— 该依赖尚未落地"
+
+    assert "rabbitmq-test" in 编排, "RabbitMQ 已落地，测试栈必须有 rabbitmq-test 实例"
