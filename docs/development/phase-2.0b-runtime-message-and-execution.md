@@ -720,5 +720,10 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
   [`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
   「一·五·七 · 第 6 轮实施记录」与
   [ADR-0038](../adr/0038-task-idempotency-key-source.md) 的「修订」段。
+  **✅ 已裁决（2026-12-07）** —— 该缺口由
+  [ADR-0041](../adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md)
+  D1 ~ D6 一次性收口：Task 创建端点归入 **Phase 2 新增的「E 接入层与配置发布」切片**；
+  默认配置快照由**种子路径**与租户同批发布；R3 的**适用范围收窄**为「只约束经 Task
+  执行的助手消息」、**生效时点 = 切片 E**；ADR-0038 D6 ~ D7 的契约本身不变。
 - **实施时需要重点看的三处** —— D3（publish 与标记同事务的取舍）、
   D6（状态写入的执行权校验不靠 Schema）、D13（登记前同样校验租约有效性）。

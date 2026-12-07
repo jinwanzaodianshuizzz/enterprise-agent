@@ -75,6 +75,18 @@ UNIQUE (session_id) WHERE released_at IS NULL
 > **就地指针（2026-12-07）** —— 切片 B 已落地，但上句「推迟到 Phase 2 切片 B
 > 生效」**未兑现**：该义务的生效时点随 **Task 创建端点**落地而定（见文末
 > 「修订」段）。本块的**决策本身不变**。
+>
+> **就地指针（2026-12-07 · [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D4）** ——
+> **R3 的适用范围已收窄、生效时点已定案**：
+> ① **适用范围** —— 「助手消息必须有 `task_id`」**只约束「经 Task 执行的
+> 助手消息」**；同步路径（`POST /sessions/{id}/messages`）产出的 assistant 消息，
+> 其 `task_id` / `run_id` **继续恒为 `NULL`**；
+> ② **生效时点** —— **随 Phase 2 切片 E 落地而生效**
+> （切片 E 承接 Task 创建端点、幂等键读取点、默认配置快照发布路径，
+> 并新增「Worker 执行后回写 assistant 消息并带上 `task_id` / `run_id`」的写入）。
+> 详见 [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D4
+> 与 [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D3
+> 的就地指针。**本块的两列可空性裁决不变**（`task_id` / `run_id` 仍为可空）。
 
 ### 七、`runtime.worker` 不携带 `tenant_id`
 
@@ -107,3 +119,13 @@ Worker 是平台级资源，非租户业务数据（ADR-0015 默认项 10）。
   创建路径属 Phase 6 配置中心）—— 实际生效时点随 **Task 创建端点**
   （[ADR-0038](0038-task-idempotency-key-source.md) D6 ~ D7）落地而定。
   详见 ADR-0039 的「修订」段；本 ADR 的其余决策不变。
+* **2026-12-07 · R3 的适用范围收窄与生效时点定案
+  （[ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D4）** ——
+  ① **适用范围收窄** —— 「助手消息必须有 `task_id`」**只约束「经 Task 执行的
+  助手消息」**；同步路径（`POST /sessions/{id}/messages`）产出的 assistant 消息，
+  其 `task_id` / `run_id` **继续恒为 `NULL`**；
+  ② **生效时点** —— **随 Phase 2 切片 E 落地而生效**
+  （切片 E 承接 Task 创建端点、幂等键读取点、默认配置快照发布路径，
+  并新增「Worker 执行后回写 assistant 消息并带上 `task_id` / `run_id`」的写入）。
+  **本 ADR 的其余决策不变** —— `agent_message.task_id` / `run_id`
+  **两列仍为可空**。

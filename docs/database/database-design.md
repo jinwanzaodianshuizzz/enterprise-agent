@@ -213,7 +213,7 @@ knowledge.document_access.document_id     → knowledge.document.id
 |---|---|---|
 | `iam.role_permission` 引用 `iam.permission.code`（文本）还是 `iam.permission.id`（uuid） | 引用 **`iam.permission.code`**（文本主键） | ADR-0015 一（IAM 主键例外）、ADR-0016 二 |
 | `runtime.agent_task_context` 与 `runtime.agent_task` 是 1:1 还是 1:N | **1:N** —— 同一 Task 可有多个不同 `context_type` 的上下文条目 | §2.2 R4 |
-| `runtime.agent_message` 与 `runtime.agent_run` 的关系（消息是否归属到具体 Run） | `task_id` / `run_id` **均可空**；助手消息必须有 `task_id`，由应用层保证 —— **该义务尚未生效**（ADR-0019 R3 修订，见 [ADR-0039](../adr/0039-phase-1.2-session-persistence-and-message-persistence.md) D3）。切片 B（2026-12-07 已落地）**不拥有**消息落库路径，且 `create_task` 需要 `config_snapshot_id`（外键指向 `app.config_snapshot`，而配置快照的创建路径属 Phase 6 配置中心）—— 义务待 **Task 创建端点**（ADR-0038 D6 ~ D7）落地后才生效 | §2.2 R3 |
+| `runtime.agent_message` 与 `runtime.agent_run` 的关系（消息是否归属到具体 Run） | `task_id` / `run_id` **均可空**；助手消息必须有 `task_id`，由应用层保证 —— **该义务尚未生效**（ADR-0019 R3 修订，见 [ADR-0039](../adr/0039-phase-1.2-session-persistence-and-message-persistence.md) D3）。切片 B（2026-12-07 已落地）**不拥有**消息落库路径 —— 义务待 **Task 创建端点**落地后才生效。**归属与生效时点已裁决（2026-12-07，[ADR-0041](../adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) D4）**：端点归入 Phase 2 新增的「E 接入层与配置发布」切片；R3 的**适用范围收窄为「只约束经 Task 执行的助手消息」**（同步路径继续恒为 `NULL`），**生效时点 = 切片 E**；配置快照由**种子路径**与租户同批发布（不再依赖 Phase 6 配置中心） | §2.2 R3 |
 
 ### 6. `init_db.sql` 与版本化脚本的职责划分 【已裁决 · ADR-0015 默认采用项 8】
 
@@ -742,7 +742,7 @@ checkpoint —— 一次执行的多个节点写入），必须有独立的载�
 |---|---|---|---|---|
 | R1 | `agent_message.role` 取值集合 | `agent_message` | `user` / `assistant` / `system` / `tool`；应用层映射 LangGraph 的 `human`/`ai`/`tool`/`system` | 已裁决 |
 | R2 | `agent_message.seq` 作用域 | `agent_message` | **Session 内**单调递增；唯一约束 `(session_id, seq)` | 已裁决 |
-| R3 | `agent_message.task_id` / `run_id` 可空性 | `agent_message` | 均可空；助手消息必须有 `task_id`，由应用层保证 —— **该义务尚未生效**（ADR-0019 R3 修订；见 ADR-0039 D3）：切片 B 已落地但**不拥有**消息落库路径，且 `create_task` 需要 `config_snapshot_id`（创建路径属 Phase 6 配置中心）；待 **Task 创建端点**（ADR-0038 D6 ~ D7）落地后生效 | 已裁决（Phase 1.2 修订；2026-12-07 补记切片 B 落地后的实际状态） |
+| R3 | `agent_message.task_id` / `run_id` 可空性 | `agent_message` | 均可空；助手消息必须有 `task_id`，由应用层保证 —— **该义务尚未生效**（ADR-0019 R3 修订；见 ADR-0039 D3）：切片 B 已落地但**不拥有**消息落库路径。**2026-12-07 已裁决**（[ADR-0041](../adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) D4）：**适用范围收窄为「只约束经 Task 执行的助手消息」**（同步路径继续恒为 `NULL`），**生效时点 = Phase 2 切片 E**（端点归属同批裁决；配置快照改由种子路径发布） | 已裁决（Phase 1.2 修订；2026-12-07 补记切片 B 落地后的实际状态；2026-12-07 ADR-0041 D4 收窄范围并定案生效时点） |
 | R4 | `agent_task_context` 与 `agent_task` 的关系 | `agent_task_context` | **1:N** —— 同一 Task 可有多个不同 `context_type` 条目 | 已裁决 |
 | R5 | `agent_task_context` 定位与 `context_type` | `agent_task_context` | 持久化任务级上下文；与基线 §四 Harness 内存态分离 | 已裁决 · ADR-0015 四 |
 | R6 | `agent_task` / `agent_run` 错误字段形态 | 2 张表 | `error_code` 取统一错误分类枚举（含 `INTERNAL_ERROR`）；`error_message` 面向用户 | 已裁决 |

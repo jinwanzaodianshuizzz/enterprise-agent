@@ -504,10 +504,13 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 | — | `CLAUDE.md` §7 职责边界 | [ADR-0030](docs/adr/0030-claude-md-section-7-boundary.md) |
 | — | ADR 粒度阶梯与存量回溯重构 | [ADR-0031](docs/adr/0031-adr-granularity-ladder-and-retrofit.md) |
 
-**Phase 2 已规划**（ADR-0029）：基线 Phase 2 的 14 项开发内容切成**四个可独立验收
-的切片** —— **A 编排内核**（Ports + Session/Task/Run Manager + `session_lock`
+**Phase 2 已规划**（ADR-0029；**2026-12-07 由 [ADR-0041](docs/adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) D1 增至五个**）：
+基线 Phase 2 的 14 项开发内容切成**可独立验收的切片** —— **A 编排内核**
+（Ports + Session/Task/Run Manager + `session_lock`
 + Checkpoint Coordinator，**无外部依赖**，可闭环基线 3 条验收）→
 **B 消息与执行**（RabbitMQ + Outbox Publisher + Agent Worker + Lease/Heartbeat/Fencing）
+→ **E 接入层与配置发布**（Task 创建端点 + 幂等键读取点 + 默认配置快照发布
++ Worker 回写 assistant 消息 + R3 生效）
 → **C 流式与可观测**（Event Manager + SSE Gateway + Checkpointer + 前端 SSE/中断）
 → **D 故障恢复**（Scheduler + Maintenance Worker）。
 两项技术选型已定：**Outbox 消息契约用 pydantic 模型定义**（现状是

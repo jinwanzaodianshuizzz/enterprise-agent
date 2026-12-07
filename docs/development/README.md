@@ -36,6 +36,7 @@
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ✅ 已落地（第 1 ~ 6 轮，T01 ~ T11 **全部**实施完毕，2026-12-06 ~ 12-07） |
+| **Phase 2** | **Phase 2.0e**（切片 E · 接入层与配置发布） | 实现 | ⬜ 待实施（2026-12-07 由 ADR-0041 D1 裁决新增） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -50,16 +51,21 @@
 **基线 Phase 1 完成 = 1.1 + 1.2 + 1.3 全部落地，且 Phase 2 落地后前端补齐
 SSE 流式与生成中断两项**（ADR-0027 D2）。
 
-### Phase 2 切片规划（2026-12-05 确认）
+### Phase 2 切片规划（2026-12-05 确认 · **2026-12-07 增至五个**）
 
 基线 Phase 2 含 14 项开发内容，一次做完周期长、中途难纠偏，
 且 RabbitMQ / Checkpointer / SSE 三块新技术的风险会叠加。
-故切成**四个可独立验收的切片**（依赖有序）：
+故切成**可独立验收的切片**（依赖有序）——
+初版切为**四个**（2026-12-05）；
+**2026-12-07 由 [ADR-0041](../adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) D1
+增为五个**，新增「E 接入层与配置发布」并**置于 C 之前**，
+依赖序 **A → B → E → C → D**：
 
 | 切片 | 内容 | 外部依赖 | 对应基线验收 |
 |---|---|---|---|
 | **A 编排内核** | `runtime/ports/` 协议 + Session/Task/Run Manager + `session_lock` ORM 与 Repository + Checkpoint Coordinator + `apps/` 装配骨架 | **无**（纯 PostgreSQL） | Session、Task、Run 状态正确；重复消息不重复创建 Run；同一 Session 不并行活动 Run |
 | **B 消息与执行** | RabbitMQ 客户端 + Outbox Publisher + Agent Worker 消费 + Lease / Heartbeat / Fencing Token | RabbitMQ | — |
+| **E 接入层与配置发布** | Task 创建端点 + 幂等键读取点 + 默认配置快照发布路径 + Worker 回写 assistant 消息 + R3 生效 | RabbitMQ | 用户提交 → Task 落库 → Outbox → MQ → Worker 执行 → assistant 消息带 `task_id` |
 | **C 流式与可观测** | Event Manager + SSE Gateway + Checkpointer 接入 + 前端 SSE 流式与生成中断 | RabbitMQ + Redis + Checkpointer | SSE 支持断线重连 |
 | **D 故障恢复** | Scheduler + Maintenance Worker + 故障恢复扫描 | RabbitMQ | Worker 重启后可以恢复任务 |
 
@@ -443,6 +449,17 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 
 ### Phase 2 关键技术事实（已核实）
 
+> ⚠ **本段为 2026-12-05 的快照，已过期** —— 记于切片 B 实施之前，
+> 下列多条已被切片 B 的落地推翻（Publisher 不存在 / 无消息 schema /
+> `event_type` 是自由 Text / 无 `SKIP LOCKED` / 无 RabbitMQ 测试实例 /
+> 配置项 44 项 —— 实为 57）。
+> **事实以各阶段记录为准**（切片 A / 前置 / B 的规格与票据文档），
+> 本段**保留原文**作为基线快照（既有决策的理由链引用了它），
+> **不逐条订正** —— 裁决见
+> [ADR-0041](../adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) D6。
+> 仍**成立**的两条：`apps/` 仍需建 5 个入口（只建了 `agent_worker`）；
+> 「新增依赖会触碰的断言」那条的**数字**已过期但**断言仍在**。
+
 - **`aio-pika` 是全新引入**：`uv.lock` 零命中（langgraph / langchain-core 不带入）。
   归属路径已由 `infrastructure/future_contracts.py` 钉死为
   `infrastructure/rabbitmq`（`owner_path=("infrastructure", "rabbitmq")`）；
@@ -475,8 +492,29 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
   ⚠️ **已部分落地**（2026-12-06 第 4 轮）：`apps/agent_worker/` **已有进程入口**
   （消费循环 + 内嵌 Outbox 投递器 + 心跳）；其余四个入口待建。
 - **新增依赖会触碰的断言**：`tests/unit/test_future_resource_contracts.py`
-  逐项比对生产依赖清单与配置项数量（当前 44 项），加 `aio-pika` / `EA_RABBITMQ_*`
+  逐项比对生产依赖清单与配置项数量（**当前 57 项**），加 `aio-pika` / `EA_RABBITMQ_*`
   须同步改。
+
+### 切片 B 收官后的待裁决事项（**2026-12-07 已全部裁决**）
+
+切片 B（Phase 2.0b）于 2026-12-07 收官时的文档回填，暴露了一处**跨文档缺口**：
+一项已裁决的义务既不属于任何一个已落地的切片，也没有指向任何一张已开的票。
+
+**已由 [ADR-0041](../adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md)
+D1 ~ D6 一次性收口**（2026-12-07 项目负责人裁决）：
+
+| # | 议题 | 裁决 |
+|---|---|---|
+| 1 | **Task 创建端点归入哪一轮** | **Phase 2 新增「E 接入层与配置发布」切片**（切片序列四 → 五，依赖序 A → B → E → C → D）。ADR-0038 D6 ~ D7 的契约本身不变 |
+| 2 | **配置快照在生产上无来源**（硬阻塞） | **由 `scripts/seed_data.py` 与租户同批发布** `agent_config` → `config_revision` → `config_snapshot` 三级链；**生产代码不写配置表** |
+| 3 | **R3「助手消息必须有 `task_id`」** | **适用范围收窄**为「只约束经 Task 执行的助手消息」；**生效时点 = 切片 E**（需新增「Worker 执行后回写 assistant 消息并带 `task_id` / `run_id`」的写入） |
+| 4 | **幂等键的读取点** | 随切片 E 落地；届时 ADR-0038 D7「只裁决不实现」的**前提失效** |
+| 5 | **文档一致性守护的「根 README 缺项」盲区** | **已复现坐实**（删根 README 整行 `Phase 2.0b` → 规则四/五均放行；现实中已存在 `Phase 0.2B` / `0.3` / `0.4A` / `0.5A` 四项）—— **单独立票**，本轮不改规则 |
+| 6 | **台账「Phase 2 关键技术事实（已核实）」段过期** | **保留原文 + 加过期抬头**，不逐条订正；唯一真正冲突的数字已订正（44 → 57） |
+
+**尚未开工的两张工单** ——
+① **守护扩展**（规则四/五覆盖「根 README 完全不提某子阶段」+ 修正切片 C / D / E 行的子阶段列使其可解析 + 处置四个存量子阶段）；
+② **切片 E 规格与票据**（`docs/development/phase-2.0e-*.md` + `EA-2E0-T01~Tn`）。
 
 ### Phase 2 前置的未决事项
 

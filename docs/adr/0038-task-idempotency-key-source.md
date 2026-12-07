@@ -120,6 +120,14 @@
 它直接调 Agent Engine、**不落 Task** —— 往它上面接幂等键是**空转**
 （没有 Task 可去重）。
 
+> **就地指针（2026-12-07 · [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D3）** ——
+> 上句「属 **Phase 2 切片 B**」的**归属已改判为「Phase 2 切片 E」** ——
+> 切片 B 已于 2026-12-07 收官且**未交付**该端点（切片 B 只落了 `create_task` 的
+> 生产者侧与消费侧，接入层端点属切片 B 规格 §7.2 / §14 D10 的排除项）；
+> 新增的「E 接入层与配置发布」切片承接该端点。
+> **本段的其余判断不变**（`create_task` 无生产调用方；
+> `POST /agent/execute` 不接幂等键）。
+
 **因此幂等键的读取点随 Task 创建端点一同落地** —— 那是 Phase 1.3
 （最小聊天前端的消息发送）与 Phase 2 切片 B 共用的入口。
 
@@ -192,3 +200,15 @@
   落地与缺口记录见
   [`docs/development/phase-2.0b-runtime-message-and-execution.md`](../development/phase-2.0b-runtime-message-and-execution.md)
   §18 与同目录票据文档「一·五·七 · 第 6 轮实施记录」。
+* **2026-12-07 · D6 的端点归属已裁决（归属改判为切片 E）** ——
+  上条「待决」已由 [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md)
+  D3 收口：Task 创建端点**归入 Phase 2 新增的「E 接入层与配置发布」切片**
+  （切片序列由四个增为五个，依赖序 A → B → E → C → D，见
+  [ADR-0029](0029-phase-2-slicing-and-key-choices.md) D1 的就地修订块）。
+  **D6 ~ D7 的决策本身不变** —— 幂等键载体（`Idempotency-Key` 请求头）、
+  格式（UUID）、非法值 400 / 缺失不去重、作用域 `(tenant_id, idempotency_key)`、
+  不进 `ExecutionContext` / `RequestContext`、走端点显式参数，
+  以及「`POST /agent/execute` 不接」**全部维持**；
+  **仅「落点属哪一轮」由「切片 B」改判为「切片 E」**。
+  **连带** —— 幂等键的**读取点**随切片 E 落地；届时 D7「只裁决、不实现
+  无人调用的解析件」的**前提失效**，解析件必须实现。

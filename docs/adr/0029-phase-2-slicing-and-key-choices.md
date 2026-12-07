@@ -45,10 +45,21 @@
 |---|---|---|---|
 | **A 编排内核** | `runtime/ports/` 协议 + Session/Task/Run Manager + `session_lock` ORM 与 Repository + Checkpoint Coordinator + `apps/` 装配骨架 | **无**（纯 PostgreSQL） | Session、Task、Run 状态正确；重复消息不重复创建 Run；同一 Session 不并行活动 Run |
 | **B 消息与执行** | RabbitMQ 客户端 + Outbox Publisher + Agent Worker 消费 + Lease / Heartbeat / Fencing Token | RabbitMQ | — |
+| **E 接入层与配置发布** | Task 创建端点 + 幂等键读取点 + 默认配置快照发布路径 + Worker 回写 assistant 消息 + R3 生效 | RabbitMQ | 用户提交 → Task 落库 → Outbox → MQ → Worker 执行 → assistant 消息带 `task_id` |
 | **C 流式与可观测** | Event Manager + SSE Gateway + Checkpointer 接入 + 前端 SSE 流式与生成中断 | RabbitMQ + Redis + Checkpointer | SSE 支持断线重连 |
 | **D 故障恢复** | Scheduler + Maintenance Worker + 故障恢复扫描 | RabbitMQ | Worker 重启后可以恢复任务 |
 
 **依赖有序**：A 无外部依赖 → B / C 依赖 RabbitMQ → D 依赖 B（恢复要处理在途 Run）。
+
+> **修订（2026-12-07 · [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D1）** ——
+> **切片序列由四个增为五个**，新增 **E 接入层与配置发布**，置于 **C 之前**：
+> 依赖序为 **A → B → E → C → D**。
+> **上文小节标题「切成四个可独立验收的切片」为初版口径** —— 现行切片序列为五个
+> （A / B / E / C / D）。
+> **E 必须在 C 之前的原因** —— C 的「前端 SSE 流式与生成中断」需要一个异步入口，
+> 而当前唯一的消息入口 `POST /sessions/{id}/messages` 是同步执行、不落 Task、
+> 不产出可流式的事件。
+> **切片 A / B / C / D 的内容、依赖与验收全部不变。**
 
 **为什么切片 A 排在最前**：它是唯一**无外部依赖**的切片，且 `runtime/` 已有
 **17 个数据层原子原语**（`claim_queued` / `heartbeat` / `renew` / `release` /
@@ -130,6 +141,14 @@
 - **连接池总数增加** —— D3 的代价已明示，Phase 7 压测需重新核算。
 - **不引入任何运行时代码、配置项、表结构、生产依赖** —— 本 ADR 是规划与选型，
   实际落地在四个切片规格中分别进行。
+
+> **就地修订（2026-12-07 · [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D1）** ——
+> 上文「**四步递进**」「**四个切片规格**」为初版口径 ——
+> Phase 2 的实施路径现为**五步递进**（A → B → **E** → C → D），
+> 实际落地在**五个**切片规格中分别进行。
+> 新增的「E 接入层与配置发布」承接 Task 创建端点、幂等键读取点、
+> 默认配置快照发布路径与 Worker 回写 assistant 消息。
+> **本 ADR 的 D1 ~ D4 决策本身不变**（D1 的切片表已就地增 E 一行）。
 - **`aio-pika` 的引入有明确前置条件**（切片 B）：
   ① SDK 归属表里 `aio_pika` 条目从「预留（已落地=False）」转为「已落地受限条目」，
   否则架构守卫规则五**不做越界判定**；
@@ -173,3 +192,11 @@
   实现契约落
   [`phase-2.0a-runtime-orchestration.md`](../development/phase-2.0a-runtime-orchestration.md)
   §14 实施决策清单 D1 ~ D19。**本 ADR 的四项决策（D1 ~ D4）均未因此改变。**
+- **2026-12-07 · 切片序列增为五个（新增「E 接入层与配置发布」）** ——
+  [ADR-0041](0041-task-creation-endpoint-and-config-snapshot-provenance.md) D1 裁决：
+  Phase 2 由四个切片增为五个，**新增切片 E**（Task 创建端点 + 幂等键读取点 +
+  默认配置快照发布路径 + Worker 回写 assistant 消息 + R3 生效），**置于 C 之前** ——
+  依赖序 **A → B → E → C → D**。
+  **本 ADR 的 D1 切片表已就地更新**（增 E 一行 + 就地修订块），
+  **D2 ~ D4 与 D1 的其余内容不变**；A / B / C / D 四个切片的
+  内容、依赖与验收**全部维持**。
