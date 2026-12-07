@@ -369,7 +369,7 @@ enterprise-agent/
 │   ├── src/enterprise_agent/
 │   │   ├── application/  api / services / dto
 │   │   ├── harness/      engine / graph / state / context / middleware / models / tools / knowledge / approval / skills / memory
-│   │   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event
+│   │   ├── runtime/      ports / session / task / run / worker / scheduler / lease / recovery / checkpoint / event / messaging / outbox
 │   │   ├── integration/  llm / embedding / rest / mcp / milvus / storage / credential
 │   │   ├── infrastructure/ config / database / redis / rabbitmq / logging / observability / redaction
 │   │   └── shared/       enums / exceptions / schemas / utils
@@ -497,6 +497,7 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 | Phase 1.1 | IAM 登录与令牌 | [`docs/development/phase-1.1-iam-login-and-tokens.md`](docs/development/phase-1.1-iam-login-and-tokens.md) · [ADR-0037](docs/adr/0037-local-authentication-and-token-contract.md) |
 | Phase 1.2 | Session 与消息持久化 | [`docs/development/phase-1.2-session-persistence.md`](docs/development/phase-1.2-session-persistence.md) · [ADR-0039](docs/adr/0039-phase-1.2-session-persistence-and-message-persistence.md) |
 | Phase 2.0a | Phase 2 切片 A（Runtime 编排内核） | [`docs/development/phase-2.0a-runtime-orchestration.md`](docs/development/phase-2.0a-runtime-orchestration.md) · [ADR-0032](docs/adr/0032-runtime-orchestration-state-and-concurrency-contract.md) · [ADR-0033](docs/adr/0033-runtime-ports-session-and-error-contract.md) |
+| Phase 2.0b | Phase 2 切片 B（消息与执行） | [`docs/development/phase-2.0b-runtime-message-and-execution.md`](docs/development/phase-2.0b-runtime-message-and-execution.md) · [ADR-0034](docs/adr/0034-runtime-messaging-contract-and-queue-topology.md) |
 | — | 阶段编号映射与 Phase 1 验收裁剪 | [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) |
 | — | CI 门禁与文档一致性守护 | [ADR-0028](docs/adr/0028-ci-gate-and-doc-consistency-guard.md) |
 | — | Phase 2 切片规划与技术选型 | [ADR-0029](docs/adr/0029-phase-2-slicing-and-key-choices.md) |

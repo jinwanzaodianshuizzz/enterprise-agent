@@ -177,3 +177,18 @@
 ## 修订
 
 * **2026-12-06** —— 初版裁决通过（§D1 ~ §D7）。
+* **2026-12-07 · 与切片 B 落地的出入（显式提出，不静默覆盖）** ——
+  **D6** 把 Task 创建路径（接入层建 Session + Task → 写 Outbox → MQ → Worker 建 Run）
+  划归 **Phase 2 切片 B**，但切片 B **已于 2026-12-07 实施完毕且未交付
+  Task 创建端点** —— 切片 B 只落了 `create_task` 的**生产者侧**（同事务登记
+  Outbox 事件）与消费侧（Worker 领 Task、建 Run、取执行权），
+  **接入层的 Task 创建端点仍在别处**（规格 §7.2 / §14 D10：
+  本切片**不引入** Task 创建端点）。
+  **后果** —— ADR-0039 D3 推迟的「助手消息必须有 `task_id`」义务
+  **既不属于切片 B，也尚未指向任何已落地的票**。
+  **D1 ~ D7 的决策本身不变**（幂等键的来源契约、请求头形态、
+  `POST /agent/execute` 不接幂等键的判断全部维持）；
+  **待决** —— Task 创建端点归入哪一轮，需由项目负责人裁决。
+  落地与缺口记录见
+  [`docs/development/phase-2.0b-runtime-message-and-execution.md`](../development/phase-2.0b-runtime-message-and-execution.md)
+  §18 与同目录票据文档「一·五·七 · 第 6 轮实施记录」。

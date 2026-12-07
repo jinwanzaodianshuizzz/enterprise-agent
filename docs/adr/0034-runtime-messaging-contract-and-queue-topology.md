@@ -236,3 +236,11 @@ RabbitMQ 从未接入（`aio-pika` 不在依赖里，`infrastructure/` 下没有
   **跨层窄接口**」——组合层（`apps/`）不得直接 import `aio_pika`
   （D3 的规则五约束），而 Harness 并不消费队列消息。
   **D1 ~ D6 的决策本身不变。**
+- **2026-12-07 · 落地状态** —— **D1 ~ D6 全部实施完毕**（切片 B 的
+  11 张票 `EA-2B0-T01 ~ T11` 全部落地，第 1 ~ 6 轮）。
+  **本 ADR 的决策正文一字未改** —— 实施记录、落地路径与验收用例
+  一律在
+  [`docs/development/phase-2.0b-runtime-message-and-execution.md`](../development/phase-2.0b-runtime-message-and-execution.md)
+  （§17 交付物清单）
+  与同目录票据文档（各轮实施记录），**此处只留指针**
+  （ADR-0031 D2）。

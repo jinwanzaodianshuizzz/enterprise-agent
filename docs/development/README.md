@@ -35,7 +35,7 @@
 | **Phase 1** | **Phase 1.3** | 实现（最小聊天前端 6 项） | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0 前置**（三项待决项收口） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
-| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | 🔶 第 1 ~ 5 轮已落地（T01 / T02 / T04 / T06 / T03 / T05 / **T11** / **T07** / **T08 / T09**，2026-12-06 ~ 12-07）；余 **1** 票待实施（**T10** 文档回填） |
+| **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ✅ 已落地（第 1 ~ 6 轮，T01 ~ T11 **全部**实施完毕，2026-12-06 ~ 12-07） |
 | **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
@@ -110,6 +110,24 @@ failed）。证据：两轮 code-review（Standards + Spec 双轴）+ 三处**�
 > 收口并实施**：引用行去 `run_id`，Run 关系移到 `runtime.execution_checkpoint_run_ref`，
 > **跨 Run 复用由「冲突」改为「允许」**（同一个 checkpoint 属于**另一个任务**时
 > 仍是冲突）。下文的「Phase 2.0 前置」小节即该裁决的落地记录。
+
+**切片 B 已落地（2026-12-07）** —— 票据 `EA-2B0-T01 ~ T11` **全部实施完毕**
+（第 1 ~ 6 轮）：RabbitMQ 基础设施适配器、消息契约（事件类型枚举 + 版本字段）、
+MQ 窄接口（Ports）、`V0003` Schema 变更（`outbox_event` 幂等键 / 枚举 / 版本列）、
+Outbox 抢占与 Publisher（`SKIP LOCKED` + 同事务标记）、Lease Manager
+（Lease / Heartbeat / Fencing）、生产者侧（`create_task` 同事务登记 Outbox 事件）、
+Agent Worker 消费循环与进程入口、13 项 `EA_RABBITMQ_*` / `EA_WORKER_*` 配置项、
+`rabbitmq-test` 测试栈实例。架构裁决见
+[ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)
+与 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)（**D4**
+执行权校验点的落位），实施契约见
+[`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)
+与同目录票据。
+
+**切片 B 的边界** —— **不接 Checkpointer**、**不做 SSE / Event Manager**（属切片 C）、
+**不做恢复扫描与投递退避重试**（属切片 D）；切片 B 让「消息能可靠地从库里
+投到队列、再被 Worker 领走执行」这条链路**首次闭合**，但**对外**还没有
+「Task 创建端点」与「流式输出」。
 
 ### Phase 2.0b · 切片 B · 第 1 轮（T01 / T02 / T04 / T06 · 2026-12-06）
 
@@ -252,6 +270,51 @@ RabbitMQ 集成测试补齐**失败留痕**纪律与**适配器级**用例：
 
 详见票据文档「一·五·六 · 第 5 轮实施记录」与票面 `EA-2B0-T08` / `EA-2B0-T09`。
 
+### Phase 2.0b · 切片 B · 第 6 轮（T10 文档回填 · 2026-12-07）
+
+切片 B 的**第 6 轮**实施完毕 —— **文档为主，另有一处守护修复**。切片 B 的
+**11 张票（T01 ~ T11）至此全部落地**，本轮把「四份文档对同一批事实的表述」拉齐：
+
+| 文件 | 改动 |
+|---|---|
+| 票据文档 | T10 票面状态与口径订正、轮次表、**第 6 轮实施记录**、**T01 ~ T09 / T11 共 30 处**验收项勾选 |
+| 规格文档 | 头部状态、§17 交付物清单**逐项回填** + 目标达成对照表、§18 裁决状态 |
+| 本台账 | 阶段表、阶段文档表、切片 B 落地说明段、票据状态句、**第 6 轮记录** |
+| 根 `README.md` | 阶段表 Phase 2.0b 行（原写「未开始（规格已就绪）」—— **已过期**） |
+| `CLAUDE.md` | §7.1 目录树补 `runtime/messaging` / `runtime/outbox`；§7.3 阶段索引表补 Phase 2.0b 行 |
+| `ADR-0034` | 「修订」段补**落地状态指针**（D1 ~ D6 已实施）—— **不新增 ADR 小节**（ADR-0031 D2） |
+| `ADR-0019` / `ADR-0039` | §六 / D3 补**就地指针** + 「修订」段补**生效时点订正** |
+| `ADR-0038` | 「修订」段**显式提出**与切片 B 落地的出入（D6 的前提已失效）—— **待裁决** |
+| `docs/database/database-design.md` | 两处 R3 表述订正（义务**尚未生效**） |
+| `backend/tests/unit/test_docs_consistency.py` | **守护修复**：子阶段正则吃掉字母后缀 + 新增一条自证用例 |
+
+**票面与现状的三处口径差** —— ①票面写的配置项基数「39 → 52」实际是「**44 → 57**」
+（Phase 1.1 的 5 项 `EA_AUTH_*` 已在基数里）；②`ADR-0034` **已存在**（第 2 轮写入），
+本轮只补指针、不覆盖正文；③根 README 的阶段表与台账**互相矛盾** ——
+这是 ADR-0028 规则四所治的**同类漂移**（当时因解析键位落到 `Phase 2.0` 上
+而**未被守护拦下**，但那不代表它合规）。
+
+**一处守护盲区被本轮发现并修掉** —— 子阶段正则只截到 `Phase 2.0`，
+`Phase 2.0a` / `Phase 2.0b` / `Phase 2.0 前置` **撞成同一个键**，
+而解析用 `setdefault` 只留首行 → 规则四与规则五**从未比较过**切片 A / 切片 B
+的状态（**静默放行**）。修法：正则吃掉字母后缀 + 新增一条自证用例。
+**变异检验**：把根 README 的 2.0b 行改回「未开始」→ 规则四与规则五**两条同时报错**
+（修复前它们对 2.0b 是放行的）。
+
+**核对方式不是抄文档，是对代码** —— 配置项 **57 项**与 `Settings.model_fields`
+**双向比对**；规格 §12 的 **13 项**新增配置项逐行核对；规格 §17 的 **13 项**
+交付物逐项确认**文件真实存在**；**30 处验收项**逐条回代码核对后勾选。
+
+**回填中发现一项**切片 B 落地后**仍未闭合**的跨文档缺口** —— 「助手消息必须有
+`task_id`」（ADR-0019 §2.2 R3）原被 ADR-0039 D3 推迟到「切片 B 起生效」，但切片 B
+**不引入** Task 创建端点（规格 §7.2 / §14 D10），且 `create_task` 需要
+`config_snapshot_id`（其创建路径属 Phase 6 配置中心）—— 该义务**实际**随
+**Task 创建端点**（ADR-0038 D6 ~ D7）落地才生效。本轮**只订正表述**（ADR-0019 /
+ADR-0039 的就地指针与「修订」段 + `docs/database/database-design.md` 两处 R3），
+**不改代码**；并按 T10 §5「不得静默覆盖既有 ADR」在 **ADR-0038** 显式提出该出入。
+
+详见票据文档「一·五·七 · 第 6 轮实施记录」与票面 `EA-2B0-T10`。
+
 ### Phase 2.0 前置 · 三项待决项收口（已落地 2026-12-06）
 
 切片 A 遗留的三项待决项一次性收口 —— 规格
@@ -351,7 +414,7 @@ Checkpoint）。理由见 [ADR-0036](../adr/0036-checkpoint-reference-run-decoup
 | 2 | Outbox 消息契约 | **用 pydantic 模型定义消息 schema** —— 事件类型枚举 + 版本字段；序列化进 `payload` jsonb。理由：现状 `append()` 收裸 `dict`，`event_type` 是自由 `Text`（无 CHECK、无枚举），**只有存储没有契约**；强类型可校验、可演进 |
 | 3 | Checkpointer 连接池 | **接受上游自带池** —— 装独立包 `langgraph-checkpoint-postgres`，用其自带的 `psycopg-pool`。理由：Checkpointer 的表由它自己管理（ADR-0015 横切约定 9），它内部用自己的池是合理的；自建适配层需重写连接管理、偏离上游、升级时易碎。代价：仓库多一套池（与自建池并存） |
 
-### 切片 B 规格已就绪（2026-12-06）
+### 切片 B 规格已就绪（2026-12-06 裁决 · 切片 B 已于 2026-12-07 实施完毕）
 
 ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓扑细节与死信策略、
 `EA_RABBITMQ_*` 配置项清单、测试栈 RabbitMQ 实例的端口与口令、Outbox 消息的
@@ -364,7 +427,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
   **D4**（执行权校验点的落位 —— 校验点落在 Runtime 侧编排层，Ports 签名不变宽）
 
 票据：[`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
-（`EA-2B0-T01 ~ T10`，全部未开始）。
+（`EA-2B0-T01 ~ T11`，**全部实施完毕**，第 1 ~ 6 轮，2026-12-06 ~ 12-07）。
 
 > **取舍与裁决来源** —— 2026-12-06 `/grill-me` 一轮 + 用户裁决：
 > ①切片 B 规格列为下一步；②「outbox 业务幂等约束」**并入切片 B**
@@ -441,7 +504,7 @@ ADR-0029 §D4 **明确不裁决**的五项（RabbitMQ 版本约束、队列拓�
 | `phase-1.0-agent-runtime-core.md` | 规格 | 已实施 | `phase-1.0-agent-runtime-core-tickets.md` | ADR-0026 |
 | `phase-1.0-agent-runtime-core-audit.md` | 验收审计 | PASS WITH ISSUES（20 项已修复） | — | — |
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
-| `phase-2.0b-runtime-message-and-execution.md` | 规格 | **已裁决，实施中**（2026-12-06；第 1 ~ 4 轮已落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
+| `phase-2.0b-runtime-message-and-execution.md` | 规格 | ✅ 已实施（2026-12-07；第 1 ~ 6 轮全部落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |

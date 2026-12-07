@@ -106,7 +106,7 @@ enterprise-agent/
 | **Phase 1** | Phase 1.3 | 最小聊天前端（6 项，同步请求-响应） | **已落地** |
 | **Phase 2** | **Phase 2.0 前置** | 三项待决项收口（Task 业务幂等键 / Checkpoint 引用与 Run 解耦 / `frontend/` 骨架） | **已落地** |
 | **Phase 2** | **Phase 2.0a** | 切片 A · Runtime 编排内核（Runtime Ports / Session·Task·Run Manager / `session_lock` / Checkpoint Coordinator） | **已落地** |
-| **Phase 2** | **Phase 2.0b** | 切片 B · 消息与执行（RabbitMQ 接入 / Outbox Publisher / Agent Worker / Lease·Heartbeat·Fencing） | 未开始（规格已就绪） |
+| **Phase 2** | **Phase 2.0b** | 切片 B · 消息与执行（RabbitMQ 接入 / Outbox Publisher / Agent Worker / Lease·Heartbeat·Fencing） | **已落地** |
 | Phase 2 – 7 | — | Runtime 异步执行 → Harness 完善 → 企业 Tool 系统 → 知识库与 RAG → 管理端与配置中心 → 生产化 | 进行中 |
 
 > **基线 Phase 1 的四个子阶段已全部落地**（1.0 / 1.1 / 1.2 / 1.3）。

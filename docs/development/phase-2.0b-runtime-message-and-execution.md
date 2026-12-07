@@ -2,9 +2,9 @@
 
 > **章节索引**：§1 背景与目标 · §2 工程现状核对 · §3 用户故事 · §4 术语澄清与分层落位 · §5 模块职责与边界 · §6 核心组件与关系 · §7 消息契约 · §8 Outbox Publisher · §9 Agent Worker 消费与执行 · §10 Lease / Heartbeat / Fencing · §11 RabbitMQ 接入契约与拓扑 · §12 配置项清单 · §13 装配与进程入口 · §14 实施决策清单 · §15 测试策略与验收标准 · §16 明确不在本阶段范围内的内容 · §17 交付物清单 · §18 Further Notes。
 
-> **状态**：**已裁决，实施中**（2026-12-06 裁决落定；第 1 ~ 4 轮
-> T01 / T02 / T04 / T06 / T03 / T05 / T11 / T07 已落地，实施记录见同目录
-> 票据文档「一·五 · 第 1 轮实施记录」及其后续三节）。
+> **状态**：**已裁决，已实施**（2026-12-06 裁决落定；第 1 ~ 6 轮
+> **T01 ~ T11 全部落地**，实施记录见同目录
+> 票据文档「一·五 · 第 1 轮实施记录」及其后续五节）。
 > **依据**：[ADR-0029](../adr/0029-phase-2-slicing-and-key-choices.md) D1 ~ D4（切片划分与三项技术选型）、
 > [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md) D1 ~ D6（状态与并发契约）、
 > [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D1 ~ D3（Ports 通道契约）、
@@ -654,21 +654,34 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 
 ## 17. 交付物清单
 
-1. `docs/development/phase-2.0b-runtime-message-and-execution.md` —— 本规格；
-2. `docs/development/phase-2.0b-runtime-message-and-execution-tickets.md` —— 票据拆分；
-3. `docs/adr/0034-runtime-messaging-contract-and-queue-topology.md` —— 消息契约、
-   队列拓扑与 `EA_RABBITMQ_*` 清单的**架构裁决**（ADR-0029 §D4 明确留给本切片）；
-4. `backend/src/enterprise_agent/infrastructure/rabbitmq/` —— 适配器；
-5. `backend/src/enterprise_agent/runtime/messaging/` —— 契约与投递器；
-6. `backend/src/enterprise_agent/runtime/ports/messaging_port.py` —— MQ 窄接口；
-7. `backend/src/enterprise_agent/runtime/worker/lease_manager.py` —— 执行权编排；
-8. `backend/apps/agent_worker/` —— 进程入口与消费循环；
-9. `scripts/sql/V0003__*.sql` —— `outbox_event` 的幂等键 / 枚举 / 版本列；
-10. `deploy/compose/compose.test.yaml` —— `rabbitmq-test` 实例；
-11. `backend/apps/assembly.py` —— Worker 组件装配；
-12. `backend/.env.example` + `infrastructure/config/settings.py` —— 配置项；
-13. `backend/src/enterprise_agent/runtime/task/manager.py` + `runtime/outbox/repository.py`
-    —— **生产者侧**：`create_task` 同事务登记 Outbox 事件（T11 · 裁决 D14）。
+> **回填（2026-12-07 · 第 6 轮 · T10）** —— 13 项**全部落地**；
+> 路径以**仓库实际**为准（脚本名、V0003 文件名取实际值）。
+
+| # | 交付物 | 状态 | 实际落点 / 票据 |
+|---|---|---|---|
+| 1 | `docs/development/phase-2.0b-runtime-message-and-execution.md` | ✅ | 本规格 |
+| 2 | `docs/development/phase-2.0b-runtime-message-and-execution-tickets.md` | ✅ | 票据拆分（11 票） |
+| 3 | `docs/adr/0034-runtime-messaging-contract-and-queue-topology.md` | ✅ | 架构裁决（**第 2 轮写入**，第 6 轮补落地指针） |
+| 4 | `backend/src/enterprise_agent/infrastructure/rabbitmq/` | ✅ | 适配器（`client` / `health` / `resource`）· T02 / T07 |
+| 5 | `backend/src/enterprise_agent/runtime/messaging/` | ✅ | `contracts.py` / `outbox_publisher.py` · T01 / T05 |
+| 6 | `backend/src/enterprise_agent/runtime/ports/messaging_port.py` | ✅ | MQ 窄接口 · T03 |
+| 7 | `backend/src/enterprise_agent/runtime/worker/lease_manager.py` | ✅ | 执行权编排 · T06 |
+| 8 | `backend/apps/agent_worker/` | ✅ | `main` / `consumer` / `messaging` / `topology` / `executor` / `options` / `errors` · T07 / T08 |
+| 9 | `scripts/sql/V0003__outbox_event_idempotency_and_contract.sql` | ✅ | `outbox_event` 的幂等键 / 枚举 / 版本列 · T04 |
+| 10 | `deploy/compose/compose.test.yaml` | ✅ | `rabbitmq-test` 实例（第 4 轮随 T07 提前落地）· T07 / T09 |
+| 11 | `backend/apps/assembly.py` | ✅ | Worker 组件装配 · T07 / T08 |
+| 12 | `backend/.env.example` + `infrastructure/config/settings.py` | ✅ | **13 项**配置项（`EA_RABBITMQ_*` 8 + `EA_WORKER_*` 5）· T02 / T08 |
+| 13 | `backend/src/enterprise_agent/runtime/task/manager.py` + `runtime/outbox/repository.py` | ✅ | **生产者侧**：`create_task` 同事务登记 Outbox 事件 · T11（裁决 D14） |
+
+**目标达成对照**（§1.2 的 G1 ~ G5）：
+
+| 目标 | 落点 | 验收用例 |
+|---|---|---|
+| **G1** 消息有契约 | `runtime/messaging/contracts.py`（枚举 + 版本 + `extra="forbid"`） | `tests/unit/test_messaging_contracts.py` |
+| **G2** Outbox 能投递 | `runtime/messaging/outbox_publisher.py`（`SKIP LOCKED` 抢占 + 同事务标记） | `tests/unit/test_outbox_publisher.py` · `tests/integration/database/test_outbox_publisher.py` |
+| **G3** Worker 能执行 | `apps/agent_worker/`（消费 → 领 Task → 建 Run → 取执行权 → 执行 → 回写 → ACK） | `tests/integration/rabbitmq/test_agent_worker.py` · `tests/unit/test_agent_worker_contract.py` |
+| **G4** 执行权有落点 | `runtime/worker/lease_manager.py`（Lease / Heartbeat / Fencing） | `tests/unit/test_lease_manager.py` · `tests/integration/database/test_worker_lease.py` |
+| **G5** 重复投递收敛 | 消费端幂等（`ensure_run` + Run 状态机闸门） | `tests/integration/rabbitmq/test_agent_worker.py`（重复消费只建一条 Run、只执行一次） |
 
 ---
 
@@ -686,19 +699,26 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
   ⚠️ **第一个留好位曾**无票覆盖**（第 2 轮实施后暴露）—— 已由
   **D14** 裁决为**新开一票 `EA-2B0-T11`**（生产者侧）；该票已于
   **第 3 轮实施完毕**（`create_task` 同事务登记 Outbox 事件）。
-- **裁决状态（2026-12-06）** —— 本规格的 D1 ~ D13 **已逐条裁决采纳**，
+- **裁决与实施状态（2026-12-07 终态）** —— 本规格的 D1 ~ D13 **已逐条裁决采纳**，
   架构裁决落在 [ADR-0034](../adr/0034-runtime-messaging-contract-and-queue-topology.md)
   （Accepted）与 [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md)
-  **D4**（执行权校验点的落位）。**票据 `EA-2B0-T01 ~ T10` 尚未开始**——
-  实施是下一步（按用户指示，本轮**只裁决、不开发**）。
-  ⚠️ **该状态句已过期** —— 第 1 轮（T01 / T02 / T04 / T06）、
-  第 2 轮（T03 / T05）、第 3 轮（**T11** · 生产者侧）与
-  第 4 轮（**T07** · 消费与执行）**均已实施**；
-  实施记录见同目录票据文档「一·五 · 第 1 轮实施记录」、
-  「一·五·二 · 第 2 轮实施记录」、「一·五·四 · 第 3 轮实施记录」与
-  「一·五·五 · 第 4 轮实施记录」。
+  **D4**（执行权校验点的落位）。**票据 `EA-2B0-T01 ~ T11` 全部实施完毕** ——
+  第 1 轮（T01 / T02 / T04 / T06）、第 2 轮（T03 / T05）、
+  第 3 轮（**T11** · 生产者侧）、第 4 轮（**T07** · 消费与执行）、
+  第 5 轮（T08 / T09 · 配置与测试栈）、第 6 轮（**T10** · 文档回填）；
+  实施记录见同目录票据文档「一·五 · 第 1 轮实施记录」及其后续五节。
   **D14 ~ D16** 为第 2 轮后追加的裁决，已随 **T11** 落地；
   **D17 / D18** 为第 4 轮的追加裁决，已随 **T07** 落地。
-  **余票：T08 / T09 / T10**。
+  **余票：无** —— 切片 B **收官**。
+- **一项随切片 B 收官而暴露的**跨文档缺口**（2026-12-07 第 6 轮回填时发现）——
+  ADR-0019 §2.2 R3「助手消息必须有 `task_id`」经 ADR-0039 D3 推迟到
+  「切片 B 起生效」，而切片 B **不引入** Task 创建端点（§7.2 / §14 D10），
+  `create_task` 所需的 `config_snapshot_id` 的创建路径又属 Phase 6 配置中心
+  —— 该义务**尚未生效**，实际生效时点随 **Task 创建端点**落地而定；
+  而 ADR-0038 D6 把该端点划归切片 B，其**前提已失效**（**待项目负责人裁决**）。
+  记录见
+  [`phase-2.0b-runtime-message-and-execution-tickets.md`](./phase-2.0b-runtime-message-and-execution-tickets.md)
+  「一·五·七 · 第 6 轮实施记录」与
+  [ADR-0038](../adr/0038-task-idempotency-key-source.md) 的「修订」段。
 - **实施时需要重点看的三处** —— D3（publish 与标记同事务的取舍）、
   D6（状态写入的执行权校验不靠 Schema）、D13（登记前同样校验租约有效性）。

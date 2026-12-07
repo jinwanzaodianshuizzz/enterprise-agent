@@ -71,6 +71,10 @@ UNIQUE (session_id) WHERE released_at IS NULL
 > 配置数据 —— 建不出 Task 行。**这是显式推迟，不是默默违反**。
 > 修订留痕见
 > [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D3。
+>
+> **就地指针（2026-12-07）** —— 切片 B 已落地，但上句「推迟到 Phase 2 切片 B
+> 生效」**未兑现**：该义务的生效时点随 **Task 创建端点**落地而定（见文末
+> 「修订」段）。本块的**决策本身不变**。
 
 ### 七、`runtime.worker` 不携带 `tenant_id`
 
@@ -98,3 +102,8 @@ Worker 是平台级资源，非租户业务数据（ADR-0015 默认项 10）。
 * **2026-12-06** —— §2.2 **R3** 中「助手消息必须有 `task_id`」的义务经
   [ADR-0039](0039-phase-1.2-session-persistence-and-message-persistence.md) D3
   推迟到 **Phase 2 切片 B** 生效；Phase 1.2 产出的消息两列恒为 `NULL`。
+* **2026-12-07** —— 上条推迟的**生效时点订正**：切片 B 已于 2026-12-07 落地，
+  但该义务**仍未生效**（切片 B 不拥有消息落库路径；`config_snapshot_id` 的
+  创建路径属 Phase 6 配置中心）—— 实际生效时点随 **Task 创建端点**
+  （[ADR-0038](0038-task-idempotency-key-source.md) D6 ~ D7）落地而定。
+  详见 ADR-0039 的「修订」段；本 ADR 的其余决策不变。
