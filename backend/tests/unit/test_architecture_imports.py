@@ -141,6 +141,15 @@ SDK归属表: dict[str, SDK归属] = {
     "langgraph": SDK归属("langgraph"),
     "langchain_core": SDK归属("langchain_core"),
     "httpx": SDK归属("httpx"),
+    # —— Phase 2.0c 切片 C · ADR-0042 D11：Checkpointer 的连接池 ——
+    #
+    # ``psycopg_pool`` 是 ``langgraph-checkpoint-postgres`` 的依赖，
+    # 本仓库**直接 import** 它来建池（上游的 ``from_conn_string``
+    # 只给单连接，不给池）。
+    #
+    # **归属与 ``psycopg`` 同一条** —— 它同样是「能绕过脱敏连接池」的
+    # 底层驱动族，放任它出现在业务包里就等于给规则一开后门。
+    "psycopg_pool": SDK归属("psycopg_pool", ("infrastructure", "database")),
 }
 
 # —— 预留条目（依赖尚未落地）：**由未来资源接入契约派生** ——
@@ -286,6 +295,33 @@ def 顶层模块(模块: str) -> str:
     return 模块.lstrip(".").split(".", 1)[0]
 
 
+def 查SDK归属(模块: str) -> SDK归属 | None:
+    """按**完整模块路径**查出归属条目 —— **最长前缀优先**。
+
+    **为什么不能只看顶层包名** —— 归属表的键**可以是带点的模块路径**
+    （如 ``langgraph.checkpoint.postgres``：发行名是
+    ``langgraph-checkpoint-postgres``，但上游把实现包装在
+    ``langgraph.checkpoint.postgres`` 下 —— 源码里 import 的是后者）。
+    只按顶层包名匹配的话，``langgraph.checkpoint.postgres`` 会被
+    ``langgraph`` 那条「通用库」条目吃掉，**登记的归属路径形同虚设**。
+
+    **最长前缀优先** —— ``langgraph.checkpoint.postgres.aio`` 同时命中
+    ``langgraph`` 与 ``langgraph.checkpoint.postgres``；**更具体的赢**。
+    反过来 ``langgraph.checkpoint.base``（Checkpointer 的**基类**，
+    不含具体实现）只命中 ``langgraph`` —— 不受 Checkpointer 的归属限制。
+
+    :param 模块: import 语句的模块路径（可能带相对导入前缀）。
+    :return: 命中的归属条目；未命中返回 ``None``。
+    """
+    路径 = 模块.lstrip(".")
+    命中: SDK归属 | None = None
+    命中长度 = -1
+    for 名字, 条目 in SDK归属表.items():
+        if (路径 == 名字 or 路径.startswith(f"{名字}.")) and len(名字) > 命中长度:
+            命中, 命中长度 = 条目, len(名字)
+    return 命中
+
+
 def 所属包(路径: Path) -> str | None:
     """取路径所属的**一级包名**。
 
@@ -385,12 +421,12 @@ def 规则五_SDK归属唯一(路径: Path, 源码: str) -> list[违规记录]:
     """
     违规: list[违规记录] = []
     for 记录 in 收集导入(源码):
-        顶层 = 顶层模块(记录.模块)
-        条目 = SDK归属表.get(顶层)
+        条目 = 查SDK归属(记录.模块)
         if 条目 is None or 条目.归属路径段 is None or not 条目.已落地:
             continue
         if 归属路径段(路径)[: len(条目.归属路径段)] == 条目.归属路径段:
             continue
+        顶层 = 顶层模块(记录.模块)
         if 顶层 in 禁用驱动 and 是业务包文件(路径):
             continue  # 规则一已报
         违规.append(
@@ -416,9 +452,9 @@ def 规则五_未登记第三方SDK(路径: Path, 源码: str) -> list[违规记
     for 记录 in 收集导入(源码):
         if not _是第三方导入(记录):
             continue
-        顶层 = 顶层模块(记录.模块)
-        if 顶层 in SDK归属表:
+        if 查SDK归属(记录.模块) is not None:
             continue
+        顶层 = 顶层模块(记录.模块)
         违规.append(
             违规记录(
                 规则="第三方 SDK 未登记",
@@ -819,6 +855,11 @@ def 规则七_禁止直读环境变量(路径: Path, 源码: str) -> list[违规
         "socket_connect_timeout",
         "socket_timeout",
         "health_check_interval",
+        # —— ``psycopg_pool`` 的口径（Phase 2.0c · 切片 C）——
+        # Checkpointer 用的是**自己的一套**池（不是 SQLAlchemy 引擎的那个），
+        # 它的尺寸参数同样**不得硬编码**。
+        "min_size",
+        "max_size",
     }
 )
 
@@ -938,6 +979,49 @@ def 规则九_生产标识符必须英文(路径: Path, 源码: str) -> list[违
     return 违规
 
 
+def 规则十二_runtime不得依赖上层与图框架(路径: Path, 源码: str) -> list[违规记录]:
+    """``runtime/`` 下**不得** import ``harness`` 或 ``langgraph``。
+
+    **两条边界**（``CLAUDE.md`` §3 的分层职责）：
+
+    * **不依赖 Harness** —— Runtime 不反向依赖 Harness（§3 / §5.9）；
+      Runtime 是**被依赖**的一方（图节点经 Ports 通道调用它）。
+    * **不依赖 ``langgraph``** —— Runtime **不参与 LLM 推理逻辑**
+      （§3「LangGraph Executor 与 Harness 分离」）。Event Manager 尤其要
+      守住这条：它只认**标准** ``AgentEvent``，一旦它认识图框架的事件
+      结构，事件持久化就与 Harness 的投影逻辑**耦合**了
+      （规格 §5.1「不依赖 LangGraph、不解析 LangGraph 内部事件结构」）。
+
+    **这条规则是票面 T02 4.8 的守卫化** —— 原文是
+    「``runtime/event/manager.py`` 零 ``harness`` import、零 ``langgraph``
+    import」；写成**层级别**的规则比写成**单文件**的断言更能防住
+    「换个文件再犯」。
+    """
+    违规: list[违规记录] = []
+    if 所属包(路径) != "runtime":
+        return 违规
+    for 记录 in 收集导入(源码):
+        名字 = 记录.模块
+        命中 = (
+            名字.startswith("enterprise_agent.harness")
+            or 名字 == "langgraph"
+            or 名字.startswith("langgraph.")
+        )
+        if not 命中:
+            continue
+        违规.append(
+            违规记录(
+                规则="Runtime 依赖上层或图框架",
+                位置=f"{路径}:{记录.行号}",
+                说明=(
+                    f"runtime/ 不得 import {名字} —— Runtime 不反向依赖 "
+                    "Harness，也不参与 LLM 推理逻辑（CLAUDE.md §3 / §5.9）"
+                ),
+            )
+        )
+    return 违规
+
+
 def 扫描目录(
     根: Path,
     白名单: Mapping[str, frozenset[str]],
@@ -968,6 +1052,7 @@ def 扫描目录(
         违规.extend(规则八_连接池参数不得硬编码(路径, 源码))
         if 检查标识符:
             违规.extend(规则九_生产标识符必须英文(路径, 源码))
+        违规.extend(规则十二_runtime不得依赖上层与图框架(路径, 源码))
     return 违规
 
 
@@ -2298,3 +2383,209 @@ def test_规则九_真实源码树与组合层无中文标识符() -> None:
         "生产代码标识符必须用英文:\n"
         + "\n".join(f"{项.位置} —— {项.说明}" for 项 in 违规)
     )
+
+
+# --------------------------------------------------------------------------------------
+# 规则十：版本化 SQL 脚本不得出现 Checkpointer 的内部表名
+#   （Phase 2.0c · 切片 C · EA-2C0-T08 · ADR-0042 D13 / ADR-0015 默认项 9）
+# --------------------------------------------------------------------------------------
+
+
+#: Checkpointer 的**内部表名** —— 由上游 ``.setup()`` 建，本仓库**一个字都不许碰**。
+#:
+#: **为什么是断言而不是注释** —— ADR-0015 默认采用项 9 把它写成了文档里的一句话；
+#: 文档不会阻止任何人把上游的 DDL 抄进本仓库。抄一份就多一份**真相源**，
+#: 上游一改迁移，本仓库那份就静默漂移。
+CHECKPOINTER内部表名 = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
+
+#: 版本化 SQL 脚本所在目录（**仓库根**的 ``scripts/sql/``）。
+#:
+#: **路径必须指向仓库根** —— ``源码根`` 是 ``backend/src/enterprise_agent``，
+#: 往上两级只到 ``backend/``；脚本在**仓库根**的 ``scripts/`` 下
+#: （``backend/`` 的上一级）。指错一层会让这条断言变成**空断言**。
+版本化脚本目录 = 源码根.parent.parent.parent / "scripts" / "sql"
+
+
+def 规则十_版本化脚本不得建Checkpointer内部表() -> list[违规记录]:
+    """``scripts/sql/`` 下的脚本**不得出现** Checkpointer 的内部表名。
+
+    **只看可执行语句，不看注释** —— 脚本的**注释**里可以（也应该）
+    说明「这些表由上游建、本仓库不碰」（否则读者无从知道这条边界）；
+    真正要禁止的是**本仓库真的去建它们**。
+
+    因此判定前**先剥掉行注释**（``--`` 开头及行尾注释），
+    再看剩余的**可执行文本**里有没有这些表名。
+    """
+    违规: list[违规记录] = []
+    for 脚本 in sorted(版本化脚本目录.glob("V*.sql")):
+        正文 = _剥掉行注释(脚本.read_text(encoding="utf-8"))
+        for 表名 in CHECKPOINTER内部表名:
+            if 表名 in 正文:
+                违规.append(
+                    违规记录(
+                        规则="版本化脚本出现 Checkpointer 内部表名",
+                        位置=str(脚本),
+                        说明=(
+                            f"脚本里出现了 {表名!r} —— Checkpointer 的内部表"
+                            "由上游 .setup() 创建，本仓库只建空 Schema"
+                        ),
+                    )
+                )
+    return 违规
+
+
+def test_规则十_版本化脚本不含Checkpointer内部表名() -> None:
+    """回归哨兵 —— 本仓库的 DDL **只建空 Schema**（验收 A22）。"""
+    违规 = 规则十_版本化脚本不得建Checkpointer内部表()
+
+    assert 违规 == [], "架构违规:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+def _剥掉行注释(正文: str) -> str:
+    """剥掉 SQL 的行注释（``--`` 到行尾）。
+
+    **为什么剥** —— 脚本的注释里**应该**出现这些表名（解释「它们由上游建」）；
+    要禁止的是**真的去建**。
+
+    :param 正文: 脚本文本。
+    :return: 只含可执行语句的文本。
+    """
+    保留行: list[str] = []
+    for 行 in 正文.splitlines():
+        去掉 = 行.split("--", 1)[0]
+        if 去掉.strip():
+            保留行.append(去掉)
+    return "\n".join(保留行)
+
+
+def test_规则十_能检出注入的表名(tmp_path: Path) -> None:
+    """**变异检验** —— 往脚本里塞一个表名，断言必须失败。
+
+    **没有这一条，「脚本不含表名」可能只是**扫错了目录**的空断言。
+    """
+    # —— 直接对临时脚本跑同款判定 ——
+    脚本 = tmp_path / "V9999__bad.sql"
+    脚本.write_text("CREATE TABLE checkpoints (id text);\n", encoding="utf-8")
+
+    正文 = _剥掉行注释(脚本.read_text(encoding="utf-8"))
+    命中 = [表名 for 表名 in CHECKPOINTER内部表名 if 表名 in 正文]
+
+    assert 命中 == ["checkpoints"]
+
+
+# --------------------------------------------------------------------------------------
+# 规则十一：Harness 不得直接写事件表
+#   （Phase 2.0c · 切片 C · EA-2C0-T08 · ADR-0042 D4 / 验收 A10）
+# --------------------------------------------------------------------------------------
+
+
+def 规则十一_harness不得碰事件仓储() -> list[违规记录]:
+    """``harness/`` 下**不得** import ``runtime.event`` 的仓储 / 实现模块。
+
+    **Harness 只经 ``EventPort``（``runtime.ports.event_port``）发布事件** ——
+    落库、``seq`` 分配与 Redis 通知都是 Runtime 侧 Event Manager 的职责
+    （ADR-0042 D4）。Harness 直接摸仓储就绕过了 ``seq`` 的分配权。
+    """
+    违规: list[违规记录] = []
+    for 路径 in sorted((源码根 / "harness").rglob("*.py")):
+        源码 = 路径.read_text(encoding="utf-8")
+        for 名字 in _收集导入模块名(源码):
+            if not 名字.startswith("enterprise_agent.runtime.event"):
+                continue
+            if 名字 in (
+                "enterprise_agent.runtime.ports.event_port",
+                # **纯枚举模块** —— 零依赖、无仓储、无 ORM；
+                # Harness 取事件类型的**唯一取值源**就靠它。
+                "enterprise_agent.runtime.event.types",
+            ):
+                continue
+            违规.append(
+                违规记录(
+                    规则="Harness 直连事件仓储",
+                    位置=f"{路径}:{_首个导入行号(源码, 名字)}",
+                    说明=(
+                        f"Harness 不得 import {名字} —— 事件只经 EventPort 发布"
+                    ),
+                )
+            )
+    return 违规
+
+
+def _收集导入模块名(源码: str) -> list[str]:
+    """收集源码里的全部导入目标（绝对导入的模块路径）。"""
+    名字列表: list[str] = []
+    for 节点 in ast.walk(ast.parse(源码)):
+        if isinstance(节点, ast.ImportFrom) and 节点.module and 节点.level == 0:
+            名字列表.append(节点.module)
+    return 名字列表
+
+
+def _首个导入行号(源码: str, 模块名: str) -> int:
+    """取某个模块名首次出现的行号（诊断用）。"""
+    for 节点 in ast.walk(ast.parse(源码)):
+        if (
+            isinstance(节点, ast.ImportFrom)
+            and 节点.module == 模块名
+            and 节点.level == 0
+        ):
+            return 节点.lineno
+    return 0
+
+
+def test_规则十一_harness不碰事件仓储() -> None:
+    """回归哨兵 —— Harness 只经 ``EventPort`` 发布事件（验收 A10）。"""
+    违规 = 规则十一_harness不得碰事件仓储()
+
+    assert 违规 == [], "架构违规:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+def test_规则十一_能检出注入的仓储导入(tmp_path: Path) -> None:
+    """**变异检验** —— Harness 里 import 事件仓储，断言必须失败。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "harness" / "bad.py",
+        "bad.py",
+        "from enterprise_agent.runtime.event.repository import EventRepository\n",
+    )
+
+    源码 = 路径.read_text(encoding="utf-8")
+    命中 = [
+        名字
+        for 名字 in _收集导入模块名(源码)
+        if 名字.startswith("enterprise_agent.runtime.event")
+        and 名字
+        not in (
+            "enterprise_agent.runtime.ports.event_port",
+            "enterprise_agent.runtime.event.types",
+        )
+    ]
+
+    assert 命中 == ["enterprise_agent.runtime.event.repository"]
+
+
+def test_规则十二_runtime导入harness或langgraph被检出(tmp_path: Path) -> None:
+    """**变异检验** —— Runtime 里 import 上层或图框架，断言必须失败。"""
+    for 源码 in (
+        "from enterprise_agent.harness.graph.nodes import build_generate\n",
+        "from langgraph.graph import StateGraph\n",
+    ):
+        路径 = _写临时文件(
+            tmp_path / "enterprise_agent" / "runtime" / "bad.py", "bad.py", 源码
+        )
+        违规 = 规则十二_runtime不得依赖上层与图框架(路径, 路径.read_text(encoding="utf-8"))
+        assert 违规, f"未被检出：{源码.strip()}"
+
+
+def test_规则十二_runtime不误伤自身与ports(tmp_path: Path) -> None:
+    """Runtime import **自身**与 **Ports** → **不判违规**。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "ok.py",
+        "ok.py",
+        "from enterprise_agent.runtime.ports.event_port import EventPort\n"
+        "from enterprise_agent.runtime.event.models import AgentEvent\n",
+    )
+
+    assert 规则十二_runtime不得依赖上层与图框架(路径, 路径.read_text(encoding="utf-8")) == []

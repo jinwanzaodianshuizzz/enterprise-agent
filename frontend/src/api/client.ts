@@ -17,7 +17,21 @@
  */
 
 /** 后端 API 前缀 —— 与后端 `EA_API_PREFIX` 的默认值一致。 */
-const API_PREFIX = '/api/v1'
+export const API_PREFIX = '/api/v1'
+
+/**
+ * 拼出带前缀的完整 URL。
+ *
+ * **为什么单独导出** —— SSE 端点不走 `request()`（它要的是**流式响应体**，
+ * 不是一次性 JSON），但**前缀约定必须与其它端点一致** —— 前缀只此一处定义，
+ * 避免两套 URL 规则漂移。
+ *
+ * @param path 相对路径 —— **不含** `/api/v1` 前缀。
+ * @returns 完整 URL。
+ */
+export function apiUrl(path: string): string {
+  return `${API_PREFIX}${path}`
+}
 
 /**
  * 后端返回的错误。
@@ -66,6 +80,8 @@ export interface RequestOptions {
   body?: unknown
   /** 访问令牌 —— 有值时注入 `Authorization: Bearer`。 */
   token?: string
+  /** 中断信号 —— 透传给 `fetch`，供取消与组件卸载使用。 */
+  signal?: AbortSignal
 }
 
 /**
@@ -110,7 +126,7 @@ export function parseErrorEnvelope(payload: unknown, status: number): ApiError {
  * @throws ApiError 非 2xx、网络故障或响应体不可解析。
  */
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, token } = options
+  const { method = 'GET', body, token, signal } = options
 
   const 头: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) {
@@ -122,12 +138,18 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   let 响应: Response
   try {
-    响应 = await fetch(`${API_PREFIX}${path}`, {
+    响应 = await fetch(apiUrl(path), {
       method,
       headers: 头,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     })
-  } catch {
+  } catch (错误) {
+    // **主动中断不是网络故障** —— 中止由调用方发起
+    // （取消按钮、组件卸载），不该被翻译成「连不上后端」。
+    if (是中断(错误)) {
+      throw 错误
+    }
     // **网络故障** —— 连不上后端。这不是「后端说不行」，
     // 是「压根没连上」，文案要能指导用户去查后端。
     throw new ApiError({
@@ -139,7 +161,22 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     })
   }
 
-  const 载荷 = await 读载荷(响应)
+  let 载荷: unknown
+  try {
+    载荷 = await 读载荷(响应)
+  } catch (错误) {
+    // **读体期间被中断** —— 同样原样抛出，不伪装成网络故障。
+    if (是中断(错误)) {
+      throw 错误
+    }
+    throw new ApiError({
+      code: 'NETWORK_ERROR',
+      category: 'UPSTREAM_ERROR',
+      message: '无法连接后端服务，请确认后端已启动。',
+      status: 0,
+      requestId: '',
+    })
+  }
 
   if (!响应.ok) {
     throw parseErrorEnvelope(载荷, 响应.status)
@@ -186,4 +223,24 @@ function 取信封(payload: unknown): Record<string, unknown> | null {
  */
 function 字符串(值: unknown, 兜底: string): string {
   return typeof 值 === 'string' && 值 !== '' ? 值 : 兜底
+}
+
+/**
+ * 判断是不是**主动中断**抛出的错误。
+ *
+ * **为什么要单独判** —— `AbortController.abort()` 触发的 `fetch` 拒绝
+ * 若被翻译成「无法连接后端」，用户点「停止」会看到一条莫名其妙的报错。
+ *
+ * @param 错误 捕获到的异常。
+ * @returns 是中断返回 `true`。
+ */
+function 是中断(错误: unknown): boolean {
+  if (typeof DOMException !== 'undefined' && 错误 instanceof DOMException) {
+    return 错误.name === 'AbortError'
+  }
+  return (
+    typeof 错误 === 'object' &&
+    错误 !== null &&
+    (错误 as { name?: unknown }).name === 'AbortError'
+  )
 }

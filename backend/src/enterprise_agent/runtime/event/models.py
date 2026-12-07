@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import uuid
-from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
@@ -37,34 +36,9 @@ from enterprise_agent.infrastructure.database.orm import (
     primary_key_name,
     unique_constraint_name,
 )
+from enterprise_agent.runtime.event.types import AgentEventType
 
 __all__ = ["AgentEvent", "AgentEventType"]
-
-
-class AgentEventType(StrEnum):
-    """事件类型（DDL：``agent_event_event_type_check``）。
-
-    取值覆盖任务生命周期（创建/开始/完成/失败/取消）、
-    模型调用、检索、工具调用、审批与消息流式增量。
-    """
-
-    TASK_CREATED = "TASK_CREATED"
-    TASK_STARTED = "TASK_STARTED"
-    TASK_COMPLETED = "TASK_COMPLETED"
-    TASK_FAILED = "TASK_FAILED"
-    TASK_CANCELLED = "TASK_CANCELLED"
-    EXECUTION_PROGRESS = "EXECUTION_PROGRESS"
-    LLM_STARTED = "LLM_STARTED"
-    LLM_COMPLETED = "LLM_COMPLETED"
-    RETRIEVAL_STARTED = "RETRIEVAL_STARTED"
-    RETRIEVAL_COMPLETED = "RETRIEVAL_COMPLETED"
-    TOOL_STARTED = "TOOL_STARTED"
-    TOOL_COMPLETED = "TOOL_COMPLETED"
-    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
-    APPROVAL_COMPLETED = "APPROVAL_COMPLETED"
-    MESSAGE_DELTA = "MESSAGE_DELTA"
-    MESSAGE_COMPLETED = "MESSAGE_COMPLETED"
-    ERROR = "ERROR"
 
 
 class AgentEvent(Base, CommonColumnsMixin, CreatedAtMixin):

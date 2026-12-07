@@ -252,12 +252,18 @@ def test_脱敏视图里的MQ口令是掩码() -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_Worker资源集合含RabbitMQ但不含Redis() -> None:
-    """Worker 既消费又投递 → **必须有 MQ**；Redis 属切片 C，现在不要。"""
+def test_Worker资源集合含RabbitMQ与Redis() -> None:
+    """Worker 既消费又投递 → **必须有 MQ**；Redis 属切片 C，**现在要**。
+
+    **Redis 于 Phase 2.0c 切片 C 进入**（ADR-0042 D7）—— Worker 要发布
+    执行事件通知、订阅取消请求。切片 B 的 D9 是**为本切片预留的临时排除**。
+
+    **Redis 仍可选** —— 未配置 URL 时资源保持「未启用」，不阻断启动。
+    """
     资源 = build_resources(ProcessRole.WORKER, _配置())
 
     assert find_rabbitmq_resource(资源) is not None
-    assert not any(isinstance(项, RedisResource) for 项 in 资源)
+    assert any(isinstance(项, RedisResource) for 项 in 资源)
     assert any(isinstance(项, RabbitMQResource) for 项 in 资源)
 
 

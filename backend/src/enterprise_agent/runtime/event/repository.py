@@ -101,6 +101,40 @@ class EventRepository(Repository[AgentEvent, EventRecord]):
         )
         return [_to_record(row) for row in result.scalars().all()]
 
+    async def list_by_task_after(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        after_seq: int,
+        limit: int = 500,
+    ) -> list[EventRecord]:
+        """取该 Task 中 ``seq > after_seq`` 的事件（按 ``seq`` 升序）。
+
+        **这是 SSE 补发用的查询**（Phase 2.0c · 切片 C · 规格 §8.4）——
+        ``list_by_task`` 取的是**全部**事件，而 SSE 连接可能长时间挂着，
+        每次都拉全量既费内存又费带宽。
+
+        **``limit`` 是单次拉取上限** —— 防止一次性把全量事件灌进内存；
+        SSE 侧**循环拉取**（拉满一批就接着拉下一批）。
+
+        **走 ``UNIQUE(task_id, seq)`` 的索引** —— 条件 ``task_id = ? AND
+        seq > ?`` 恰好命中该唯一约束的索引前缀。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task_id: 目标 Task。
+        :param after_seq: 游标 —— 只返回 ``seq`` **严格大于**它的事件。
+        :param limit: 单次拉取上限。
+        :return: 事件记录列表（按 ``seq`` 升序）。
+        """
+        result = await session.execute(
+            select(AgentEvent)
+            .where(AgentEvent.task_id == task_id, AgentEvent.seq > after_seq)
+            .order_by(AgentEvent.seq)
+            .limit(limit)
+        )
+        return [_to_record(row) for row in result.scalars().all()]
+
     async def list_by_session(
         self, session: AsyncSession, session_id: uuid.UUID
     ) -> list[EventRecord]:

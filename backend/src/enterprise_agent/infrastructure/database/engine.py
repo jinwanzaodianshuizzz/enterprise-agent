@@ -106,6 +106,25 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
+def psycopg_dsn(dsn: str) -> str:
+    """把连接串规范化为 **psycopg 直接可用**的形式。
+
+    **为什么需要它** —— SQLAlchemy 的方言名带后缀（``postgresql+psycopg``），
+    而 **psycopg 自己的连接串解析器不认这个后缀**（它只认
+    ``postgresql://`` / ``postgres://``）。Checkpointer 走的是 psycopg
+    原生连接（``psycopg_pool``），因此需要一份「去掉方言后缀」的串。
+
+    **口令原样保留** —— 连接串本身必须带口令；**不得**把它写进日志
+    （``CLAUDE.md`` §4 红线 11）。诊断请用 :func:`redact_connection_url`。
+
+    :param dsn: 原始连接串。
+    :return: psycopg 可直接使用的连接串。
+    :raises DatabaseConfigurationError: 连接串不是合法的 PostgreSQL 方言。
+    """
+    url = normalize_dsn(dsn).set(drivername="postgresql")
+    return url.render_as_string(hide_password=False)
+
+
 __all__ = [
     "ACCEPTED_DIALECTS",
     "PSYCOPG_DIALECT",
@@ -113,4 +132,5 @@ __all__ = [
     "create_engine",
     "create_session_factory",
     "normalize_dsn",
+    "psycopg_dsn",
 ]

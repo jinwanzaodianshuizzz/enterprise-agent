@@ -166,6 +166,23 @@ Checkpoint 登记的**语义**会从「登记一条引用」变成「登记一�
 Checkpointer 侧标识（`checkpoint_id` 已在签名里）；**若复核结论为「不需要」，
 本条即为终局**，不需要再动 Ports 契约。
 
+> **✅ 复核已完成（2026-12-07 · 切片 C 规格定案）** —— 结论为
+> **「不需要」**，**本条 D4 即为终局**，Ports 契约**不再变动**。
+> 裁决见 [ADR-0042](0042-phase-2-slice-c-streaming-and-observability.md) **D12**，
+> 实施契约见
+> [`phase-2.0c-streaming-and-observability.md`](../development/phase-2.0c-streaming-and-observability.md)
+> §10.4。要点：
+> ① 登记的 `checkpoint_id` 由 Worker 侧执行
+> `await checkpointer.aget_tuple(config)` **读回**（不是执行器自报）——
+> 这**本身就是**「与 Checkpointer 实际状态对照」，无需额外机制；
+> ② 登记的调用方是 **Worker（Runtime 编排层）**，
+> 它**自己就能直连 Checkpointer** —— 不需要经 Ports 传递 Checkpointer 侧标识；
+> ③ `CheckpointRefPort` 与 `EventPort` 的签名**均不变宽**，
+> `CheckpointCoordinator` **不感知 Checkpointer**（保持「租户由数据反查、
+> 不感知执行权」的纯粹性）；
+> ④ 执行权校验点**仍在编排层**（Worker 登记前先校验租约有效性）—— 本条 D4 的
+> **核心裁决不受影响**。
+
 ## 影响
 
 - **Ports 通道有了一条完整的边界契约** —— 会话怎么来、失败怎么表达，

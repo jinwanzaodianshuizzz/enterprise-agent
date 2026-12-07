@@ -34,6 +34,12 @@ def test_字段集恰为规格所列() -> None:
 
     多余字段 = 「将来也许用得上」的空位；缺失字段 = 与已确认的
     ``CLAUDE.md`` §5.9 字段集冲突。
+
+    **``thread_id`` 是 Phase 2.0c 切片 C 的显式扩展**（ADR-0042 D11）——
+    Checkpointer 接入后，图执行必须带 ``configurable.thread_id``；
+    它的来源是 ``agent_session.thread_id``。它与 ``session_id`` /
+    ``task_id`` / ``run_id`` 同属「**先有字段、后有生产者**」的一类
+    （见 :mod:`enterprise_agent.shared.execution_context` 的模块说明）。
     """
     assert [字段.name for 字段 in dataclasses.fields(ExecutionContext)] == [
         "tenant_id",
@@ -45,6 +51,7 @@ def test_字段集恰为规格所列() -> None:
         "session_id",
         "task_id",
         "run_id",
+        "thread_id",
     ]
 
 

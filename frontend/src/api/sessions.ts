@@ -1,8 +1,12 @@
 /**
- * 会话与消息接口 —— Phase 1.2 落地的四个端点。
+ * 会话与消息接口 —— Phase 1.2 落地的会话与消息端点。
  *
  * **形状窄化** —— 后端返回 snake_case，这里**在边界处转成 camelCase**，
  * 页面与组件只面对一套 camelCase 命名。
+ *
+ * **消息发送不在这里** —— Phase 2.0c 起前端改走**异步** Task 端点
+ * （`POST /sessions/{id}/tasks` + SSE 事件流，ADR-0042 D2），
+ * 绑定在 `api/tasks.ts`。
  */
 
 import { request } from './client'
@@ -10,7 +14,6 @@ import type {
   CreatedSession,
   MessageItem,
   MessageList,
-  SendMessageResult,
   SessionList,
   SessionSummary,
 } from './types'
@@ -98,42 +101,4 @@ export async function listMessages(token: string, sessionId: string): Promise<Me
   }))
 
   return { items: 项目, total: 载荷.total ?? 项目.length }
-}
-
-/**
- * 发送一条消息 —— 落库 + 同步执行。
- *
- * **耗时取决于模型调用** —— 后端有执行超时兜底，前端不另设超时。
- *
- * @param token 访问令牌。
- * @param sessionId 会话标识。
- * @param content 用户输入。
- * @returns 执行结果。
- */
-export async function sendMessage(
-  token: string,
-  sessionId: string,
-  content: string,
-): Promise<SendMessageResult> {
-  const 载荷 = await request<{
-    request_id: string
-    session_id: string
-    message_id: string
-    answer: string
-    model: string
-    usage?: Record<string, number>
-  }>(`/sessions/${sessionId}/messages`, {
-    method: 'POST',
-    token,
-    body: { content },
-  })
-
-  return {
-    requestId: 载荷.request_id,
-    sessionId: 载荷.session_id,
-    messageId: 载荷.message_id,
-    answer: 载荷.answer,
-    model: 载荷.model,
-    usage: 载荷.usage,
-  }
 }

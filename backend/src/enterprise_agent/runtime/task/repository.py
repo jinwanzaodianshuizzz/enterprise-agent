@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
 from enterprise_agent.runtime.task.models import AgentTask, TaskStatus
 
-__all__ = ["TaskRecord", "TaskRepository"]
+__all__ = ["TaskRecord", "TaskRepository", "task_belongs_to"]
 
 
 @dataclass(frozen=True)
@@ -228,3 +228,27 @@ class TaskRepository(Repository[AgentTask, TaskRecord]):
             .values(**values)
         )
         return affected_rows(result) == 1
+
+
+def task_belongs_to(
+    task: TaskRecord,
+    *,
+    session_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+) -> bool:
+    """Task 是否**属于**该会话且与其同租户。
+
+    **为什么要有这个共用判定** —— 「Task 归属会话」的校验在**两个**接入层
+    服务里各写了一份（SSE 订阅端点、任务取消端点）；两处一旦漂移，
+    就会出现「一个端点认这个 Task、另一个端点不认」的怪异行为。
+
+    **判定的是「归属」不是「可见性」** —— 可见性（会话对当前身份可见）
+    由各服务**各自**校验（会话的归属规则比 Task 的更复杂：
+    租户 + 创建者）。本函数只回答「这个 Task 是不是这个会话的」。
+
+    :param task: Task 领域值对象。
+    :param session_id: 会话标识。
+    :param tenant_id: 租户标识。
+    :return: 属于且同租户返回 ``True``。
+    """
+    return task.session_id == session_id and task.tenant_id == tenant_id

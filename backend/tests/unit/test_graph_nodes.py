@@ -246,3 +246,97 @@ async def test_format_answer输出恒非空() -> None:
         结果 = await 节点(_初始状态(final_answer=输入))
         assert isinstance(结果["final_answer"], str)
         assert 结果["final_answer"].strip() != ""
+
+
+# --------------------------------------------------------------------------------------
+# generate 的事件产生（Phase 2.0c · 切片 C · EA-2C0-T03）
+# --------------------------------------------------------------------------------------
+
+
+class _假事件出口:
+    """假的 ``EventPort`` —— 记录发布调用；可配置为「发布失败」。"""
+
+    def __init__(self, *, 失败: bool = False) -> None:
+        self.失败 = 失败
+        self.调用: list[dict[str, object]] = []
+
+    async def publish(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: dict[str, object] | None,
+        run_id: str | None = None,
+    ) -> None:
+        """记录一次发布；配置为失败时抛错。"""
+        self.调用.append(
+            {"task_id": task_id, "event_type": event_type, "payload": payload, "run_id": run_id}
+        )
+        if self.失败:
+            raise RuntimeError("事件表炸了")
+
+
+async def _跑一次图(*, 事件出口: object | None) -> None:
+    """跑一次固定图（**在图执行中** —— 节点才读得到 runtime context）。"""
+    from enterprise_agent.harness.graph.builder import build_state_graph
+    from enterprise_agent.harness.graph.executor import LangGraphExecutor
+    from enterprise_agent.shared.execution_context import ExecutionContext
+
+    假模型 = ScriptedChatModel(回复=["答复"])
+    图 = build_state_graph(
+        chat_model=假模型,
+        system_prompt="你是助手",
+        model_name="gpt-4o-mini",
+        timeout_seconds=5.0,
+        event_port=事件出口,  # type: ignore[arg-type]
+    )
+    执行器 = LangGraphExecutor(graph=图, max_iterations=10)
+    await 执行器.invoke(
+        _初始状态(messages=[]),
+        context=ExecutionContext(
+            tenant_id="t-1",
+            user_id="u-1",
+            session_id="s-1",
+            task_id="task-1",
+            run_id="run-1",
+        ),
+        config={"configurable": {}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate在模型调用前后各发一条事件() -> None:
+    """模型调用**前后**各发一条事件，顺序正确（验收 A12）。
+
+    **载荷只有元信息** —— 没有模型内部思维链（基线 §11.1）。
+    """
+    事件出口 = _假事件出口()
+
+    await _跑一次图(事件出口=事件出口)
+
+    assert [调用["event_type"] for 调用 in 事件出口.调用] == [
+        "LLM_STARTED",
+        "LLM_COMPLETED",
+    ]
+    开始 = 事件出口.调用[0]
+    assert 开始["task_id"] == "task-1"
+    assert 开始["run_id"] == "run-1"
+    assert 开始["payload"] == {"model": "gpt-4o-mini"}
+
+
+@pytest.mark.asyncio
+async def test_发布事件失败时节点仍正常返回() -> None:
+    """``publish`` 抛异常 → **节点仍正常返回**（验收 A3 / 规格 D1）。
+
+    **事件是观测数据** —— 它发布失败不该让整个执行失败。
+    """
+    事件出口 = _假事件出口(失败=True)
+
+    await _跑一次图(事件出口=事件出口)
+
+    assert len(事件出口.调用) == 2, "两条事件都应尝试过发布"
+
+
+@pytest.mark.asyncio
+async def test_没有事件出口时节点行为不变() -> None:
+    """``event_port=None`` → 节点行为与接入事件之前**完全一致**（验收 T03 4.3）。"""
+    await _跑一次图(事件出口=None)

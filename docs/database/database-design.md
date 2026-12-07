@@ -251,7 +251,21 @@ knowledge.document_access.document_id     → knowledge.document.id
 
 理由：§13.8 行 1546 明文禁止「直接修改 LangGraph Checkpointer 内部表」。Checkpointer 的表结构由 `langgraph-checkpoint-postgres` 版本决定 —— 由本仓库建表即等于修改其内部表结构，触碰红线。
 
-**待确认项 【待确认 · 非 DDL 阻塞】**：`enterprise-backend-testing` SKILL 第 335 行指出「测试间如何隔离 Checkpointer 数据」尚未定义。该项属 0.2B 测试基础设施范围，与本文档并行，**不阻塞 DDL 设计**。其前提是本节裁决 —— Checkpointer Schema 由 LangGraph 自行创建 —— 因此隔离方案**不得**依赖修改 Checkpointer 内部表结构。详见 §9.4。
+**待确认项 【✅ 已确认 · 2026-12-07 切片 C 定案】**：`enterprise-backend-testing` SKILL 第 335 行指出「测试间如何隔离 Checkpointer 数据」此前尚未定义。**该项已由 [ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md) D11 / D13 收口**：
+
+| 项 | 隔离方案 |
+|---|---|
+| 隔离机制 | **会话级独立临时库**（`backend/tests/settings.py` 既有机制）+ 逐用例事务回滚 |
+| `checkpointer` Schema | 由版本化 SQL 脚本（`V0004`）建**空 Schema**；三张内部表由上游 `.setup()` 在**临时库内**创建 |
+| 是否依赖修改 Checkpointer 内部表结构 | **否** —— 表由上游代码创建，本仓库 DDL 不碰 |
+| 新增可执行守卫 | 架构守卫断言：`scripts/sql/` 下的版本化脚本**不得出现** `checkpoints` / `checkpoint_blobs` / `checkpoint_writes` 三个表名 |
+
+实施契约见
+[`phase-2.0c-streaming-and-observability.md`](../development/phase-2.0c-streaming-and-observability.md)
+§15.3 与同目录票据 `EA-2C0-T01` / `EA-2C0-T08`。
+
+> **原文保留说明** —— 上文原为「待确认 · 非 DDL 阻塞」的挂账段落。
+> 保留原文以记录该问题的提出与收口过程（ADR-0031 的修订留痕纪律）。
 
 ### 8. 枚举取值清单 【基线】
 
@@ -328,9 +342,9 @@ psql -f scripts/init_db.sql
 | 目录类表 `status` 取值 | `app` 侧目录与配置类表的 `status` 取值集合 | `app.model_provider` / `model_config` / `prompt_template` / `tool_permission` / `knowledge_permission` / `knowledge_base` 的 `status` | ① `ACTIVE`/`DISABLED`（本设计按 §2.7 模式五 推导）；② 统一改用 `DRAFT`/`PUBLISHED`/`ARCHIVED`；③ 不加 `CHECK` 约束 | **否** | ADR-0015 ~ ADR-0019 未逐列规定；本设计按 ADR-0016 六 已裁决的 `iam` 侧同类状态位**推导**，属【推导】而非正式决策。DDL 的 `CHECK` 不改变其推导属性，若后续裁决另有取值，只需改 `CHECK` 约束 |
 | `app.skill_definition.status` 取值 | 该表用了第三套取值 `DRAFT`/`ACTIVE`/`DISABLED`，与 §2.7 模式五的两套均不同 | `app.skill_definition.status` | ① 保留第三套；② 归入 `DRAFT`/`PUBLISHED`/`ARCHIVED`；③ 归入 `ACTIVE`/`DISABLED` | **否** | 该表**不落** Phase 0.2B DDL（ADR-0017 六），取值可延后至 Phase 4 随 Skill 体系一并确认 |
 | `knowledge.knowledge_base` 切片参数默认值 | `chunk_size` / `chunk_overlap` 的默认值未定 | `app.knowledge_base.chunk_size` / `chunk_overlap` | ① 沿用 MinerU / 常用切分器默认值；② 由租户显式配置 | **否** | 基线 §10.4 只给检索参数；§2.6 A9 已定为**延后至 Phase 5**。两列可空，不影响建表 |
-| Checkpointer 测试隔离方式 | 测试之间如何隔离 LangGraph Checkpointer 的数据 | 不涉及本 41 张表（Checkpointer 表由 LangGraph 自行管理） | ① 每测试独立 `thread_id` 命名空间；② 每测试独立 Schema / 数据库 | **否** | `enterprise-backend-testing` SKILL 第 335 行遗留；属 0.2B 测试基础设施范围，且**不得**依赖修改 Checkpointer 内部表结构 |
+| Checkpointer 测试隔离方式 | 测试之间如何隔离 LangGraph Checkpointer 的数据 | 不涉及本 41 张表（Checkpointer 表由 LangGraph 自行管理） | ① 每测试独立 `thread_id` 命名空间；② 每测试独立 Schema / 数据库 | **否** | ✅ **已确认（2026-12-07 · 切片 C 定案）** —— 取**方案 ② 的变体**：**会话级独立临时库**（既有测试机制）+ `checkpointer` 空 Schema 由版本化脚本建、表由上游 `.setup()` 在临时库内建；**不依赖修改 Checkpointer 内部表结构**。裁决见 [ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md) D11 / D13 与 §7 |
 
-上表四项**均不构成 DDL 阻塞**：前两项只影响 `CHECK` 约束的字面取值（可事后改约束），后两项不涉及建表。
+上表**前三项**均不构成 DDL 阻塞：前两项只影响 `CHECK` 约束的字面取值（可事后改约束），第三项不涉及建表；**第四项已收口**（见 §7）。
 
 ---
 

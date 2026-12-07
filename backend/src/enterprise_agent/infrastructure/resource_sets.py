@@ -66,22 +66,33 @@ def build_api_resources(settings: Settings) -> list[ManagedResource]:
 
 
 def build_worker_resources(settings: Settings) -> list[ManagedResource]:
-    """构造 Worker 类角色的资源集合 —— **数据库 + RabbitMQ**。
-
-    Worker 进程不需要 Redis：Tool Worker 的长耗时工具用不到缓存，
-    Event Pub/Sub 的接入时机属 Phase 2（届时单独决策并另开 ADR）。
+    """构造 Worker 类角色的资源集合 —— **数据库 + RabbitMQ + Redis**。
 
     **RabbitMQ 进来了**（Phase 2.0b · 切片 B · 裁决 D15 / J2）——
     Agent Worker 既**消费**消息，又**内嵌 Outbox 投递器**（规格 §13）：
     没有 MQ，Worker 起来了也不干活；而把投递器放在 API 进程会让 MQ 对
     API 变成**可选依赖**，忘配 MQ 时事件会**静默堆积**在表里。
 
-    **登记顺序固定为「先数据库、后 RabbitMQ」** —— 释放时自动逆序
-    （先关 MQ、再关数据库）：消息通道先关，数据库后关。
+    **Redis 也进来了**（Phase 2.0c · 切片 C · ADR-0042 D7）——
+    切片 B 的 D9 把 Redis 排除在 Worker 之外，理由原文是
+    「Redis 的用武之地是切片 C 的事件流」，即**为本切片预留的临时排除**。
+    切片 C 落地后 Worker 需要 Redis 做两件事：发布**执行事件**通知
+    （SSE Gateway 靠它实时推送）与订阅**取消请求**通知。
+
+    **Redis 仍是可选依赖**（ADR-0042 D8）—— 未配置 ``EA_REDIS_URL`` 时
+    该资源保持「未启用」，不建客户端、不报错、不阻断启动；
+    **事件仍落 PG**，SSE 仍可经 ``Last-Event-ID`` 补发（只是失去实时性）。
+
+    **登记顺序固定为「先数据库、后 RabbitMQ、再 Redis」** —— 释放时自动逆序
+    （先关 Redis、再关 MQ、最后关数据库）：通知通道先关，数据库后关。
 
     :param settings: 进程配置。
     """
-    return [DatabaseResource(settings), RabbitMQResource(settings)]
+    return [
+        DatabaseResource(settings),
+        RabbitMQResource(settings),
+        RedisResource(settings),
+    ]
 
 
 #: **角色 → 资源集合**的唯一映射（规格 §5.2）。

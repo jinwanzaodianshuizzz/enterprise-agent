@@ -12,13 +12,15 @@
 * **前提**：节点不得持有请求级可变状态（规格 §7.2）——
   这条纪律是「可复用」成立的前提，由节点单测与代码审查共同守住。
 
-**不接 Checkpointer**（规格 §7.5）—— 编译时不传 ``checkpointer``。
-本阶段若私自接，会在没有引用表维护、没有 Session 归属的情况下产生
-**无法回收、无法追溯**的状态 —— 比不接更糟。接 Checkpointer 时，
-这是 :meth:`LangGraphExecutor.compile` 内部的**单点改动**。
+**Checkpointer 的接入是可选的**（Phase 2.0c · 切片 C · ADR-0042 D11）——
+编译时**可以**传 ``checkpointer``；不传则图**不落任何持久状态**。
+接入的前置条件由**组合层**保证：Worker 进程装配 Checkpointer，
+API 进程不装配（API 不跑图）。**本执行器不感知 Checkpointer 的具体实现**
+—— 它只接受一个 ``BaseCheckpointSaver``（``langgraph`` 自带的基类），
+**不 import 任何 Checkpointer 的实现包**（架构守卫规则五）。
 
-**编译产物不持有外部连接** → 本阶段**无释放语义**（将来接 Checkpointer 时
-归 Runtime 侧的资源生命周期）。
+**编译产物不持有外部连接** → Checkpointer 的连接池由**基础设施层**的
+资源持有并释放，本执行器只持有那个对象引用。
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import StateGraph
 
@@ -46,6 +49,7 @@ class LangGraphExecutor:
         *,
         graph: StateGraph[EnterpriseAgentState, None, EnterpriseAgentState, EnterpriseAgentState],
         max_iterations: int,
+        checkpointer: BaseCheckpointSaver[Any] | None = None,
     ) -> None:
         """构造执行器。
 
@@ -53,9 +57,12 @@ class LangGraphExecutor:
         :param max_iterations: 默认迭代上限 —— 装配层从进程配置注入。
             调用方在 ``config`` 里显式给出 ``recursion_limit`` 时以调用方为准
             （本执行器**不是**安全边界，只是默认值）。
+        :param checkpointer: Checkpointer；``None`` 表示**不落持久状态**
+            （API 进程走的是这条路）。
         """
         self._graph = graph
         self._max_iterations = max_iterations
+        self._checkpointer = checkpointer
         self._compiled: CompiledGraph | None = None
 
     @property
@@ -77,7 +84,7 @@ class LangGraphExecutor:
             应当在启动期暴露，而不是让第一个用户请求吃一发 500。
         """
         if self._compiled is None:
-            self._compiled = self._graph.compile()
+            self._compiled = self._graph.compile(checkpointer=self._checkpointer)
         return self._compiled
 
     async def invoke(

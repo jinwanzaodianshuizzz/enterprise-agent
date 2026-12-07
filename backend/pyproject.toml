@@ -29,6 +29,7 @@ dependencies = [
     "httpx>=0.29",
     "langchain-core>=1.2,<2.0",
     "langgraph>=1.2,<2.0",
+    "langgraph-checkpoint-postgres==3.2.1",
     "psycopg[binary]>=3.2",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.5,<3",

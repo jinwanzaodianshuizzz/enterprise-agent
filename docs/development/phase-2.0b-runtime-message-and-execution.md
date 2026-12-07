@@ -545,6 +545,9 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 - `apps/agent_worker/main.py` **进程入口**（与 `apps/api/main.py` 同一形状）；
 - **Worker 角色的资源集合不含 Redis**（现状如此，保持 —— Redis 的用武之地是切片 C 的
   Event Pub/Sub）；
+  > **⚠ 已于切片 C 修订（2026-12-07）** —— Worker 切片 C 起**引入 `RedisResource`**。
+  > 见本文件 §13 的 D9 就地指针与
+  > [ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md) D7 / D8。
 - **`RabbitMQResource` 进入 Worker 角色的资源集合**（裁决 **D15**）——
   投递器与消费循环都要 MQ。
 
@@ -571,6 +574,16 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D7** | 新增 **13 项** `EA_*` 配置项（44 → 57）；`EA_RABBITMQ_URL` 未配置时 **Worker 拒绝启动**；心跳间隔 **必须 < 租约时长 / 2** | ADR-0029 §D4；§12 |
 | **D8** | **`aio-pika` 引入**并同步三处守卫（SDK 归属表 / 规则五覆盖 `apps/` / 依赖与配置项数量断言） | ADR-0029 §影响② |
 | **D9** | **Redis 不进 Worker 资源集合**；`EventPort` 协议本切片**不动**（实现属切片 C） | 现状 + 切片 C 边界 |
+
+> **⚠ D9 已于切片 C 被修订（2026-12-07）** —— 「Redis 不进 Worker 资源集合」
+> **失效**：切片 C 落地时 Worker **引入 `RedisResource`**（按 Task 一个
+> Pub/Sub channel 做事件通知），`EventPort` 的实现亦在该切片落地。
+> 裁决见 [ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md)
+> **D7 / D8**，实施契约见
+> [`phase-2.0c-streaming-and-observability.md`](./phase-2.0c-streaming-and-observability.md)
+> §14.3。**D9 当时的理由原文是「Redis 的用武之地是切片 C 的 Event Pub/Sub」**
+> —— 即它是**为本切片预留的临时排除**，不是终局结论。
+> 本行保留原文作为决策过程记录（ADR-0031 的修订留痕纪律）。
 | **D10** | **不改 Task 级业务幂等键的既有设计** —— 服务端侧已由 ADR-0035 实施、来源契约已由 ADR-0038 裁决；本切片**不引入** Task 创建端点，故**不触碰**读取点 | 规格 §7.2 |
 | **D11** | **Worker 角色不含 Scheduler / Maintenance Worker**；失联 Worker 的**批量回收**属切片 D，本切片只做进程内判定 | 切片划分 |
 | **D12** | **Checkpointer 不接入**；Worker 执行不写 `execution_checkpoint_ref` | 切片 C 边界 |

@@ -77,6 +77,9 @@ COMMENT ON SCHEMA knowledge  IS '知识域：文档 / 版本 / 切片 / 索引�
 \ir sql/V0001__initial_schema.sql
 \ir sql/V0002__runtime_data_layer.sql
 \ir sql/V0003__outbox_event_idempotency_and_contract.sql
+-- Phase 2.0c 切片 C：Checkpointer 的**独立 Schema**（只建空 Schema，
+-- 内部表由上游 `.setup()` 建 —— ADR-0042 D11）。
+\ir sql/V0004__checkpointer_schema.sql
 
 -- =====================================================================
 -- 说明：

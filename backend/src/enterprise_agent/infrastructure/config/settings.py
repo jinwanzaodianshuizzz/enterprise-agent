@@ -473,6 +473,30 @@ def _rule_production_requires_token_secret(view: _FieldView) -> str | None:
     return None
 
 
+def _rule_checkpointer_pool_max_not_below_min(view: _FieldView) -> str | None:
+    """Checkpointer 连接池的**最大连接数不得小于最小连接数**。
+
+    **为什么是拒绝启动而不是运行期告警** —— 上限小于下限的池建不起来
+    （``psycopg_pool`` 直接抛错），而那个抛错发生在**Worker 启动期**，
+    报错现场离「配置写反了」很远。构造期就拦下，排障成本最低。
+
+    :param view: 字段视图。
+    :return: 违规消息；合规时返回 ``None``。
+    """
+    if view.has_error("checkpointer_pool_min_size") or view.has_error(
+        "checkpointer_pool_max_size"
+    ):
+        return None
+    min_size = view.get("checkpointer_pool_min_size")
+    max_size = view.get("checkpointer_pool_max_size")
+    if isinstance(min_size, int) and isinstance(max_size, int) and max_size < min_size:
+        return (
+            f"EA_CHECKPOINTER_POOL_MAX_SIZE（{max_size}）不得小于 "
+            f"EA_CHECKPOINTER_POOL_MIN_SIZE（{min_size}）"
+        )
+    return None
+
+
 #: 全部模型级规则 —— **一处**求值，顺序即报告顺序。
 MODEL_LEVEL_RULES: tuple[Callable[[_FieldView], str | None], ...] = (
     _rule_production_requires_database,
@@ -481,6 +505,7 @@ MODEL_LEVEL_RULES: tuple[Callable[[_FieldView], str | None], ...] = (
     _rule_testing_local_only,
     _rule_production_forbids_dev_identity,
     _rule_production_requires_token_secret,
+    _rule_checkpointer_pool_max_not_below_min,
 )
 
 
@@ -833,6 +858,32 @@ class Settings(BaseSettings):
     agent_execution_timeout_seconds: float = Field(default=120.0, gt=0)
     #: 用户输入 ``query`` 的长度上限。
     agent_max_query_length: int = Field(default=4000, ge=1)
+
+    # —— Checkpointer 连接池（Phase 2.0c · 切片 C · ADR-0042 D11）——
+    #
+    #: **为什么进配置项** —— ``CLAUDE.md`` §6.1 架构守卫规则八：
+    #: 「连接池大小、溢出上限、等待超时等**不得硬编码**」。
+    #: Checkpointer 用的是**自己的一套** ``psycopg_pool``（与 SQLAlchemy
+    #: 引擎的池**不是同一个**），因此它的池参数同样只能来自进程配置。
+    #:
+    #: **最小 1** —— 池空着也不影响正确性（首次用时惰性建连）。
+    #: **最大 10** —— Checkpointer 的写入极短（每 Task 数十条），
+    #: 不需要很大的池；上限存在的意义是「别把连接数放大成资源泄漏」。
+    checkpointer_pool_min_size: int = Field(default=1, ge=1)
+    #: 见 :attr:`checkpointer_pool_min_size`。
+    checkpointer_pool_max_size: int = Field(default=10, ge=1)
+
+    # —— SSE 流式（Phase 2.0c · 切片 C · ADR-0042 D14）——
+    #
+    #: SSE 连接的**保活间隔**（秒）—— 空闲超过该间隔即发一条注释帧
+    #: ``:keepalive``，防止中间代理掐断长连接。
+    #:
+    #: **为什么是配置项而不是常量** —— 保活间隔与部署形态（反向代理的
+    #: 空闲超时）相关，不同部署的代理超时不同。
+    #:
+    #: **下限是 1 秒** —— 间隔过短会把连接变成「只发注释帧的流量」；
+    #: ``0``（禁用保活）在长连接场景下会被代理静默掐断。
+    sse_keepalive_seconds: int = Field(default=15, ge=1)
 
     # —— 认证与令牌（Phase 1.1 · ADR-0037 D5）——
     #

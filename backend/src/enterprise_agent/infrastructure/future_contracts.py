@@ -10,13 +10,14 @@
 
 **当前落地状态**：
 
-============  ==============  ==========================
-资源          SDK              状态
-============  ==============  ==========================
-``rabbitmq``  ``aio_pika``     **已落地**（``sdk_landed=True``）
-``milvus``    ``pymilvus``     预留
-``minio``     ``minio``        预留
-============  ==============  ==========================
+====================  ==============================  ==========================
+资源                  SDK                             状态
+====================  ==============================  ==========================
+``rabbitmq``          ``aio_pika``                    **已落地**（``sdk_landed=True``）
+``checkpointer``      ``langgraph.checkpoint.postgres`` **已落地**（``sdk_landed=True``）
+``milvus``            ``pymilvus``                    预留
+``minio``             ``minio``                       预留
+====================  ==============================  ==========================
 
 **已落地的资源仍留在本表** —— 契约不是「待办清单」，而是**形状定义**：
 它描述「这类资源必须长什么样」，与该资源是否已经落地无关。
@@ -53,8 +54,13 @@ class ResourceContract:
     任何客户端实现，这些字段只被评审与断言使用。
 
     * ``name`` —— 资源标识（如 ``rabbitmq``）。
-    * ``sdk`` —— 将要使用的第三方 SDK 顶层包名。**契约里写名字不等于
-      引入依赖** —— 依赖在其模块真正落地时才加入。
+    * ``sdk`` —— 将要使用的第三方 SDK **import 名**（可带点）。
+      **契约里写名字不等于引入依赖** —— 依赖在其模块真正落地时才加入。
+    * ``distribution`` —— 该 SDK 的**发行名**（PyPI 包名）——
+      **默认与 ``sdk`` 相同**。两者不同的情形真实存在：
+      ``langgraph-checkpoint-postgres``（发行名）的实现被上游包装在
+      ``langgraph.checkpoint.postgres``（import 名）下。
+      依赖声明与「装不装得上」的比对**用发行名**，归属判定**用 import 名**。
     * ``owner_path`` —— 该 SDK 未来**唯一合法**的实现归属路径
       （基础设施层之下）。与架构守卫的 SDK 归属表一一对应。
     * ``connection_scope`` / ``channel_scope`` / ``client_scope`` ——
@@ -80,6 +86,8 @@ class ResourceContract:
     sdk: str
     owner_path: tuple[str, ...]
     rules: tuple[str, ...]
+    #: **发行名**（PyPI 包名）—— 默认与 ``sdk`` 相同。
+    distribution: str | None = None
     connection_scope: str | None = None
     channel_scope: str | None = None
     client_scope: str | None = None
@@ -136,6 +144,42 @@ FUTURE_RESOURCE_CONTRACTS: dict[str, ResourceContract] = {
             "exchange / queue 做一次 passive 声明；**不新建连接**",
             *HEALTH_CHECK_COMMON_CLAUSES,
         ),
+    ),
+    "checkpointer": ResourceContract(
+        name="checkpointer",
+        # **发行名与 import 名不同** —— 发行包是 ``langgraph-checkpoint-postgres``
+        # （3.2.1），但上游把实现包装在 ``langgraph.checkpoint.postgres`` 下，
+        # 因此**源码里 import 的是后者**。归属表登记的是 **import 名**
+        # （守卫判定的是 import 语句的模块路径）。
+        sdk="langgraph.checkpoint.postgres",
+        distribution="langgraph-checkpoint-postgres",
+        owner_path=("infrastructure", "database"),
+        client_scope="process",
+        release_order=("pool",),
+        # **启动期必须连通** —— `.setup()` 要在 Worker 启动时建表；
+        # 连不上就是「起不来」，不是「起来再退化」。
+        lazy_connect=False,
+        lazy_connect_exception=True,
+        rules=(
+            "**只在 Worker 进程装配** —— API 进程不跑图，不装 Checkpointer"
+            "（ADR-0042 D11）",
+            "**内部表由上游 `.setup()` 创建** —— 本仓库的版本化 SQL 脚本"
+            "**只建空 Schema**（`checkpointer`），一个字都不碰上游的表"
+            "（ADR-0015 默认采用项 9）",
+            "上游硬约束：`autocommit=True` + `row_factory=dict_row` —— "
+            "否则建表不落库、行访问抛 `TypeError`",
+            "连接串经 `search_path` 指向 `checkpointer` Schema —— 上游的建表与"
+            "查询语句**不带 Schema 前缀**，靠 `search_path` 定位",
+            "释放顺序：**先关连接池**（池由 Checkpointer 独占）",
+            "健康检查复用**池中已有连接**判断可用性，**不新建连接**",
+            *HEALTH_CHECK_COMMON_CLAUSES,
+        ),
+        # **已落地**（Phase 2.0c 切片 C · EA-2C0-T01）——
+        # ``langgraph-checkpoint-postgres`` 进入生产依赖，
+        # 适配器落在 ``infrastructure/database/checkpointer.py``。
+        # SDK 归属表据此把该条目转为「已落地受限条目」，
+        # 规则五开始对它做越界判定（ADR-0042 D13）。
+        sdk_landed=True,
     ),
     "milvus": ResourceContract(
         name="milvus",

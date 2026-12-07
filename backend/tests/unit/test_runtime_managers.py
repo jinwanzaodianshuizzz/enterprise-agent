@@ -72,6 +72,11 @@ pytestmark = pytest.mark.unit
         "list_by_session",
         "claim_task",
         "transition_task",
+        # —— Phase 2.0c 切片 C 增补：请求取消（EA-2C0-T06）——
+        # 「Task 状态推进是 Runtime 的职责」（基线 §2.5）——
+        # 接入层只表达「请求取消」，不自己拼状态机。
+        # 票面 T06 2.3 指定该逻辑落 ``runtime/task/manager.py``。
+        "request_cancel",
     },
     RunManager: {
         "ensure_run",

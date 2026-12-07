@@ -15,6 +15,7 @@ PostgreSQL**；两层都不引入 mock 框架（测试规范 §5.2）。
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -25,12 +26,16 @@ from enterprise_agent.runtime.task.models import TaskStatus
 from enterprise_agent.runtime.worker.lease_manager import LeaseGrant
 
 __all__ = [
+    "FakeCheckpointCoordinator",
+    "FakeCheckpointReader",
+    "FakeEventPort",
     "FakeExecutor",
     "FakeLeaseManager",
     "FakeMessageManager",
     "FakeRunManager",
     "FakeScope",
     "FakeSession",
+    "FakeSessionRepository",
     "FakeTaskManager",
     "FakeTaskRepository",
     "make_lease_grant",
@@ -110,6 +115,117 @@ class FakeTaskRepository:
     async def find_by_id(self, session: object, task_id: uuid.UUID) -> Any:
         """返回预设的 Task 行；不存在返回 ``None``。"""
         return self.tasks.get(task_id)
+
+
+class FakeSessionRepository:
+    """假的会话仓储 —— 返回预设的会话行（带 ``thread_id``）。
+
+    **为什么需要它** —— Worker 执行时反查 ``agent_session.thread_id``
+    （Checkpointer 的线程）；单元层不连数据库，用同形替身即可。
+    """
+
+    def __init__(self, *, thread_id: uuid.UUID | None = None) -> None:
+        self.thread_id = thread_id or uuid.uuid4()
+        self.查找次数 = 0
+
+    async def find_by_id(self, session: object, session_id: uuid.UUID) -> Any:
+        """返回一条带 ``thread_id`` 的假会话记录。"""
+        self.查找次数 += 1
+
+        from enterprise_agent.runtime.session.repository import SessionRecord
+
+        return SessionRecord(
+            id=session_id,
+            tenant_id=uuid.uuid4(),
+            thread_id=self.thread_id,
+            title=None,
+            created_by=None,
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+
+
+class _假检查点元组:
+    """假的 checkpoint 元组 —— 只带 ``config``（``RunnableConfig`` 形状）。"""
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
+
+
+class FakeCheckpointReader:
+    """假的 Checkpointer 读取口 —— 返回一个**可配的** checkpoint 元组。
+
+    **为什么要有它** —— Worker 登记引用时读的是「**Checkpointer 里实际
+    存在的**」checkpoint id（规格 §10.4）；替身要能返回**指定的** id，
+    才能断言「登记的是读回来的那个」。
+    """
+
+    def __init__(self, *, checkpoint_id: str = "cp-1", namespace: str = "") -> None:
+        self.checkpoint_id = checkpoint_id
+        self.namespace = namespace
+        self.读取次数 = 0
+        self.读取的配置: list[Any] = []
+
+    async def aget_tuple(self, config: Any) -> Any:
+        """返回构造时指定的 checkpoint 元组。"""
+        self.读取次数 += 1
+        self.读取的配置.append(config)
+        return _假检查点元组(
+            {
+                "configurable": {
+                    "thread_id": "thread-1",
+                    "checkpoint_ns": self.namespace,
+                    "checkpoint_id": self.checkpoint_id,
+                }
+            }
+        )
+
+
+@dataclass
+class FakeCheckpointCoordinator:
+    """假的 Checkpoint 引用协调器 —— 记录登记调用。"""
+
+    register_calls: list[dict[str, Any]] = field(default_factory=list)
+    error: Exception | None = None
+
+    async def register_reference(self, **kwargs: Any) -> Any:
+        """记录一次登记；``error`` 非空时抛出它。"""
+        self.register_calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return None
+
+
+@dataclass
+class FakeEventPort:
+    """假的 ``EventPort`` —— 记录发布调用；可配置为「发布失败」。
+
+    **事件是观测数据** —— 发布失败**不该**让执行失败；这个替身让
+    「发布失败」那条路径可测。
+    """
+
+    error: Exception | None = None
+    publish_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    async def publish(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: dict[str, Any] | None,
+        run_id: str | None = None,
+    ) -> Any:
+        """记录一次发布；``error`` 非空时抛出它。"""
+        self.publish_calls.append(
+            {
+                "task_id": task_id,
+                "event_type": event_type,
+                "payload": payload,
+                "run_id": run_id,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return None
 
 
 @dataclass
@@ -192,15 +308,23 @@ class FakeLeaseManager:
 
 @dataclass
 class FakeExecutor:
-    """假的执行入口 —— 记录调用，可指定抛错。"""
+    """假的执行入口 —— 记录调用，可指定抛错与**耗时**。
+
+    **``delay_seconds`` 的用途** —— 验证「执行中取消」那条路径：
+    执行必须**慢到**取消感知来得及生效，否则执行会先完成、
+    取消就永远轮不到（单元层不跑真模型，这是唯一的可控手段）。
+    """
 
     answer: str = "测试答复"
     error: Exception | None = None
+    delay_seconds: float = 0.0
     calls: list[tuple[Any, str]] = field(default_factory=list)
 
     async def execute(self, context: Any, query: str) -> str:
-        """记录一次执行；``error`` 非空时抛出它。"""
+        """记录一次执行；``error`` 非空时抛出它；``delay_seconds`` 让它变慢。"""
         self.calls.append((context, query))
+        if self.delay_seconds:
+            await asyncio.sleep(self.delay_seconds)
         if self.error is not None:
             raise self.error
         return self.answer
@@ -222,7 +346,15 @@ class FakeMessageManager:
         self.append_calls.append(kwargs)
         if self.error is not None:
             raise self.error
-        return kwargs
+        return _假消息记录(id=uuid.uuid4(), kwargs=kwargs)
+
+
+class _假消息记录:
+    """假的消息记录 —— 只带标识符（Worker 只用它填事件载荷）。"""
+
+    def __init__(self, *, id: uuid.UUID, kwargs: dict[str, Any]) -> None:
+        self.id = id
+        self.kwargs = kwargs
 
 
 def make_lease_grant(

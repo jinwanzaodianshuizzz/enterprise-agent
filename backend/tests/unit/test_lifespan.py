@@ -689,22 +689,25 @@ async def test_启动失败不留半初始化状态(
 # --------------------------------------------------------------------------------------
 
 
-def test_WORKER角色资源集合含数据库与RabbitMQ但不含Redis() -> None:
-    """Worker 类角色的资源集合 = **数据库 + RabbitMQ** —— **不含** Redis。
+def test_WORKER角色资源集合含数据库与RabbitMQ与Redis() -> None:
+    """Worker 类角色的资源集合 = **数据库 + RabbitMQ + Redis**。
 
-    此前组合层的会话提供者复用了 API 的整串资源，
-    于是 Worker 进程会顺带建立一个自己根本不用的 Redis 客户端（规格 §2.5 P2）。
+    **Redis 于 Phase 2.0c 切片 C 进入**（ADR-0042 D7）—— 切片 B 的 D9
+    把 Redis 排除在 Worker 之外，理由原文是「Redis 的用武之地是切片 C
+    的事件流」，即**为本切片预留的临时排除**。切片 C 落地后 Worker 需要
+    Redis 发布执行事件通知与订阅取消请求。
 
-    **RabbitMQ 于 Phase 2.0b 切片 B 进入**（裁决 D15 / J2）：Agent Worker
-    既消费消息，又内嵌 Outbox 投递器 —— 没有 MQ，Worker 起来了也不干活。
+    **但 Redis 仍是可选依赖** —— 未配置 ``EA_REDIS_URL`` 时该资源保持
+    「未启用」，不建客户端、不报错、不阻断启动（ADR-0042 D8）。
     """
     资源集合 = build_resources(ProcessRole.WORKER, settings.build_app_settings())
 
     assert [type(资源).__name__ for 资源 in 资源集合] == [
         "DatabaseResource",
         "RabbitMQResource",
+        "RedisResource",
     ]
-    assert not any(isinstance(资源, RedisResource) for 资源 in 资源集合)
+    assert any(isinstance(资源, RedisResource) for 资源 in 资源集合)
 
 
 def test_未登记的角色被拒绝() -> None:

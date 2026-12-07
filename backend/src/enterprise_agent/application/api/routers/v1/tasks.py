@@ -1,6 +1,8 @@
-"""Task 创建端点（Phase 2.0e · EA-2E0-T04 · 规格 §7）。
+"""Task 创建与取消端点（Phase 2.0e · EA-2E0-T04 · 规格 §7；
+Phase 2.0c · 切片 C · EA-2C0-T06 · 规格 §12）。
 
-**一个端点** —— ``POST /sessions/{session_id}/tasks``：
+**两个端点** —— ``POST /sessions/{session_id}/tasks``（创建）与
+``POST /sessions/{session_id}/tasks/{task_id}/cancel``（取消）：
 
 * 校验请求体与 ``Idempotency-Key`` 请求头；
 * 鉴权（身份由服务端从 Bearer 令牌解析）；
@@ -29,10 +31,12 @@ from enterprise_agent.application.api.deps import (
     get_bearer_token,
     get_request_id,
     get_settings,
+    get_task_cancel_service,
     get_task_service,
 )
 from enterprise_agent.application.api.exceptions import ValidationError
 from enterprise_agent.application.api.idempotency import parse_idempotency_key
+from enterprise_agent.application.services.task_cancel_service import TaskCancelService
 from enterprise_agent.application.services.task_service import TaskService
 from enterprise_agent.infrastructure.config.settings import Settings
 
@@ -103,6 +107,47 @@ async def create_task(
         query=body.query,
         metadata=body.metadata,
         idempotency_key=idempotency_key,
+    )
+
+    return {
+        "request_id": request_id,
+        "task_id": str(result.task_id),
+        "session_id": str(result.session_id),
+        "status": result.status,
+    }
+
+
+@router.post(
+    "/sessions/{session_id}/tasks/{task_id}/cancel",
+    summary="取消任务",
+    status_code=202,
+    response_description="已受理的取消请求",
+)
+async def cancel_task(
+    session_id: uuid.UUID,
+    task_id: uuid.UUID,
+    request: Request,
+    request_id: str = Depends(get_request_id),
+    # **B008 豁免**：``Depends(...)`` 是 FastAPI 的标准依赖注入写法。
+    bearer_token: str | None = Depends(get_bearer_token),
+    service: TaskCancelService = Depends(get_task_cancel_service),  # noqa: B008
+) -> dict[str, Any]:
+    """请求取消一个正在执行（或排队）的任务。
+
+    **成功（202）**：``{request_id, task_id, session_id, status}``。
+
+    **202 而非 200** —— 取消是**请求**，实际生效由 Worker 异步完成
+    （ADR-0042 D10）。
+
+    **幂等** —— 已取消再取消返回 **202 + 当前状态**，**不报错**。
+
+    **失败**：统一错误信封 —— ``404`` ``RESOURCE_NOT_FOUND``
+    （会话或 Task 对当前身份不可见）。
+    """
+    result = await service.cancel_task(
+        bearer_token=bearer_token,
+        session_id=session_id,
+        task_id=task_id,
     )
 
     return {

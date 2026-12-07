@@ -41,7 +41,9 @@ from enterprise_agent.harness.graph.builder import MIN_RECURSION_LIMIT, build_st
 from enterprise_agent.harness.graph.executor import LangGraphExecutor
 from enterprise_agent.harness.prompts import DEFAULT_SYSTEM_PROMPT
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.database.checkpointer import CheckpointerHandle
 from enterprise_agent.integration.llm.openai_compatible import OpenAICompatibleChatModel
+from enterprise_agent.runtime.ports.event_port import EventPort
 
 __all__ = [
     "AgentRuntime",
@@ -88,6 +90,9 @@ def build_chat_model(settings: Settings) -> OpenAICompatibleChatModel:
 
 async def assemble_agent_engine(
     settings: Settings,
+    *,
+    checkpointer: CheckpointerHandle | None = None,
+    event_port: EventPort | None = None,
 ) -> tuple[AgentEngine, OpenAICompatibleChatModel]:
     """**启动期**构图、编译并装配 Agent **执行引擎**。
 
@@ -109,6 +114,13 @@ async def assemble_agent_engine(
     「所有请求都 400」的运行时炸点跑起来。
 
     :param settings: 进程配置。
+    :param checkpointer: Checkpointer 句柄；``None`` 表示**不落持久状态**
+        —— **API 进程走的是这条路**（API 不跑图，装 Checkpointer 只是
+        白占连接；ADR-0042 D11）。**Worker 进程必须传**。
+    :param event_port: 事件发布出口 —— **透传给图节点**，由 ``generate``
+        节点发出 ``LLM_STARTED`` / ``LLM_COMPLETED``
+        （Phase 2.0c · 切片 C · ADR-0042 D4）。**Worker 进程必须传** ——
+        不传则生产链路上**永远不会**产生模型调用事件。
     :return: ``(引擎, 模型实现)``。
     :raises Exception: 构图 / 编译失败**原样抛出** —— 由 lifespan 转成启动失败。
     :raises ValueError: 迭代上限低于本图所需的最小值。
@@ -126,8 +138,16 @@ async def assemble_agent_engine(
         system_prompt=DEFAULT_SYSTEM_PROMPT,
         model_name=settings.model_name,
         timeout_seconds=settings.model_timeout_seconds,
+        # **事件出口** —— 图节点据此发出模型调用事件。
+        event_port=event_port,
     )
-    executor = LangGraphExecutor(graph=graph, max_iterations=settings.agent_max_iterations)
+    executor = LangGraphExecutor(
+        graph=graph,
+        max_iterations=settings.agent_max_iterations,
+        # **Checkpointer 只在 Worker 侧装配** —— API 进程传 ``None``，
+        # 图不落任何持久状态。
+        checkpointer=None if checkpointer is None else checkpointer.saver,
+    )
     # **编译在启动期** —— 失败即启动失败。
     await executor.compile()
 
@@ -148,6 +168,8 @@ async def assemble_agent_runtime(
     settings: Settings,
     *,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    checkpointer: CheckpointerHandle | None = None,
+    event_port: EventPort | None = None,
 ) -> AgentRuntime:
     """装配 Agent 运行时（**引擎 + 身份 + 登录服务**）—— API 进程用。
 
@@ -157,11 +179,18 @@ async def assemble_agent_runtime(
     :param settings: 进程配置。
     :param session_factory: 数据库会话工厂；``None`` 表示数据库未启用
         —— 此时**令牌身份无法装配**（校验令牌要回查用户）。
+    :param checkpointer: Checkpointer 句柄；``None`` 表示**不装配**
+        —— **API 进程走的是这条路**；Worker 进程必须传（ADR-0042 D11）。
+    :param event_port: 事件发布出口；``None`` 表示**不发模型调用事件**
+        —— **API 进程走的是这条路**（同步路径的事件属另一条链路）；
+        Worker 进程必须传（ADR-0042 D4）。
     :return: 装配好的组件。
     :raises Exception: 构图 / 编译失败**原样抛出** —— 由 lifespan 转成启动失败。
     :raises ValueError: 迭代上限低于本图所需的最小值。
     """
-    engine, chat_model = await assemble_agent_engine(settings)
+    engine, chat_model = await assemble_agent_engine(
+        settings, checkpointer=checkpointer, event_port=event_port
+    )
 
     # —— 身份提供方（Phase 1.1 · ADR-0037 D6）——
     #

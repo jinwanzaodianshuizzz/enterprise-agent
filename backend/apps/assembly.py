@@ -60,12 +60,15 @@ from enterprise_agent.application.runtime_components import (
     assemble_runtime_components,
 )
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.database.checkpointer import CheckpointerHandle
 from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.infrastructure.lifecycle import ManagedResource, ResourceManager
 from enterprise_agent.infrastructure.rabbitmq.resource import (
     RabbitMQChannel,
     RabbitMQResource,
 )
+from enterprise_agent.infrastructure.redis.pubsub import RedisEventBus
+from enterprise_agent.infrastructure.redis.resource import RedisResource
 from enterprise_agent.infrastructure.resource_sets import (
     ProcessRole,
     build_resources,
@@ -73,7 +76,9 @@ from enterprise_agent.infrastructure.resource_sets import (
 )
 from enterprise_agent.runtime.message.manager import MessageManager
 from enterprise_agent.runtime.messaging.outbox_publisher import OutboxPublisher
+from enterprise_agent.runtime.ports.event_port import EventPort
 from enterprise_agent.runtime.ports.messaging_port import MessagePort
+from enterprise_agent.runtime.session.repository import SessionRepository
 from enterprise_agent.runtime.task.repository import TaskRepository
 from enterprise_agent.runtime.worker.lease_manager import LeaseManager, WorkerIdentity
 
@@ -105,8 +110,12 @@ class DatabaseSessionProvider:
     def __init__(self, settings: Settings) -> None:
         """构造提供者（**不建立连接** —— 引擎是惰性的）。
 
-        **只请求数据库一个资源**（Worker 类角色，规格 §5.2）——
-        Worker 进程不顺带建立自己用不到的 Redis 客户端。
+        **只请求 Worker 角色登记的资源**（规格 §5.2）——
+        数据库 + RabbitMQ + Redis（Phase 2.0c 切片 C 起，Worker 需要 Redis
+        做执行事件通知与取消请求订阅；ADR-0042 D7）。
+
+        **Redis 仍是可选依赖** —— 未配置 ``EA_REDIS_URL`` 时该资源保持
+        「未启用」，不建客户端、不报错、不阻断启动（ADR-0042 D8）。
 
         :param settings: 进程配置。
         """
@@ -200,6 +209,9 @@ async def assemble_worker_components(
     rabbitmq: RabbitMQResource,
     executor: TaskExecutor,
     options: WorkerOptions,
+    redis: RedisResource | None = None,
+    checkpointer: CheckpointerHandle | None = None,
+    events: EventPort | None = None,
 ) -> WorkerComponents:
     """装配 Agent Worker 的全部组件（组合层入口）。
 
@@ -215,6 +227,14 @@ async def assemble_worker_components(
     :param rabbitmq: RabbitMQ 资源（**必须已启动**）。
     :param executor: 执行入口（Harness 的 Agent Engine 或其替身）。
     :param options: Worker 运行参数。
+    :param redis: Redis 资源；**未启用时传 ``None``** —— 此时事件通知
+        与取消订阅**整体跳过**（事件仍落 PG，取消靠周期性查 PG 兜底；
+        ADR-0042 D8）。
+    :param checkpointer: Checkpointer 句柄；``None`` 表示**不装配** ——
+        图不落持久状态，也不登记 Checkpoint 引用。
+    :param events: 事件发布出口（``EventPort`` 的实现）—— **引擎与 Worker
+        共用同一个实例**（图节点发 ``LLM_*``、Worker 发生命周期事件，
+        都进同一条事件流水）。``None`` 时**不发任何事件**。
     :return: Worker 组件的装配产物。
     :raises WorkerConfigurationError: 未配置 ``EA_RABBITMQ_URL``。
     """
@@ -256,6 +276,13 @@ async def assemble_worker_components(
         """读会话作用域 —— 每次调用产出一个**只读**会话。"""
         return read_session(session_factory)
 
+    # —— **Redis 事件总线**（Phase 2.0c · 切片 C · ADR-0042 D7）——
+    # 未启用 Redis 时**整个总线不存在**：事件照落 PG（事实来源不受影响），
+    # 取消感知退化为「只靠周期性查 PG 兜底」。
+    event_bus: RedisEventBus | None = None
+    if redis is not None and redis.configured:
+        event_bus = RedisEventBus(redis.client)
+
     publisher = OutboxPublisher(port=publish_port, write_scope=write_scope)
     handler = TaskDispatchHandler(
         tasks=TaskRepository(),
@@ -270,6 +297,20 @@ async def assemble_worker_components(
         # **消息编排器** —— Worker 执行成功后回写 assistant 消息
         # （Phase 2.0e · EA-2E0-T05：R3 的落点）。
         messages=MessageManager(),
+        # **事件发布出口** —— 生命周期事件经 ``EventPort`` 发布
+        # （Phase 2.0c · 切片 C · ADR-0042 D4）。
+        # **与图节点共用同一个实例** —— 同一 Task 的模型调用事件与
+        # 生命周期事件进的是**同一条事件流水**（同一个 ``seq`` 序列）。
+        events=events,
+        # **会话仓储** —— 反查 ``thread_id``（Checkpoint 的线程）。
+        sessions=SessionRepository(),
+        # **Checkpoint** —— 读取最新 checkpoint 并登记引用
+        # （ADR-0042 D12：登记的是「对照过的」引用）。
+        checkpointer=None if checkpointer is None else checkpointer.saver,
+        checkpoints=runtime.checkpoint_coordinator,
+        # **取消通知订阅** —— Redis 未启用时为 ``None``，
+        # Worker 退化为「只靠周期性查 PG 兜底」。
+        cancel_bus=event_bus,
     )
     consumer = WorkerConsumer(
         port=consume_port,

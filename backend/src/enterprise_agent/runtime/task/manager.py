@@ -398,6 +398,93 @@ class TaskManager:
             },
         )
 
+    async def request_cancel(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        task_id: uuid.UUID,
+        completed_at: Any | None = None,
+    ) -> TaskRecord:
+        """**请求取消**一个 Task —— **幂等**（基线 §14.3）。
+
+        **三条路径**（规格 §12.2）：
+
+        * **尚未执行**（``QUEUED``）→ **直接取消** ⇒ ``CANCELLED``；
+        * **正在执行**（``RUNNING`` 等）→ ``CANCEL_REQUESTED``，
+          由 Worker 收敛到 ``CANCELLED``；
+        * **已终态** → **不动**（幂等）：再点一次「停止」不报错。
+
+        **为什么 ``QUEUED`` 要两跳** —— 状态机的合法迁移表里**没有**
+        ``QUEUED → CANCELLED`` 这条边（只有 ``QUEUED → CANCEL_REQUESTED``）；
+        因此走 ``CANCEL_REQUESTED → CANCELLED``，两次推进在**同一个
+        事务**里，效果上就是「直接取消」。
+
+        **状态推进是 Runtime 的职责**（基线 §2.5）—— 调用方（接入层）
+        只表达「请求取消」，不自己拼状态机。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 租户标识。
+        :param task_id: 目标 Task。
+        :param completed_at: 完成时间（取消终态时写入）；可空。
+        :return: 取消后的 Task 领域值对象。
+        :raises InvalidStateTransitionError: Task 不存在；或租户不匹配；
+            或状态被并发改变（条件更新受影响行数为 0）。
+        """
+        current = await self._tasks.find_by_id(session, task_id)
+        if current is None:
+            raise InvalidStateTransitionError(
+                from_status="UNKNOWN",
+                to_status=TaskStatus.CANCEL_REQUESTED.value,
+                entity_type="task",
+                details={"task_id": str(task_id), "reason": "TASK_NOT_FOUND"},
+            )
+        if current.tenant_id != tenant_id:
+            raise InvalidStateTransitionError(
+                from_status=current.status,
+                to_status=TaskStatus.CANCEL_REQUESTED.value,
+                entity_type="task",
+                details={
+                    "task_id": str(task_id),
+                    "reason": "TENANT_MISMATCH",
+                    "actual_tenant_id": str(current.tenant_id),
+                },
+            )
+
+        status = TaskStatus(current.status)
+        if status in (
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+            TaskStatus.CANCEL_REQUESTED,
+        ):
+            # **幂等** —— 终态不可回；已请求过也不重复推进。
+            return current
+
+        if status == TaskStatus.QUEUED:
+            # **尚未执行：直接取消**（基线 §14.3）—— 两跳，同一事务。
+            await self.transition_task(
+                session,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                to_status=TaskStatus.CANCEL_REQUESTED,
+            )
+            return await self.transition_task(
+                session,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                to_status=TaskStatus.CANCELLED,
+                completed_at=completed_at,
+            )
+
+        # **正在执行** → 请求取消，由 Worker 收敛。
+        return await self.transition_task(
+            session,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            to_status=TaskStatus.CANCEL_REQUESTED,
+        )
+
     async def list_by_session(
         self, session: AsyncSession, session_id: uuid.UUID
     ) -> list[TaskRecord]:

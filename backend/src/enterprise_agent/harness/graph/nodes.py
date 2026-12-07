@@ -20,6 +20,16 @@
   只允许把异常翻译成更具体的异常，**不允许静默继续**（规格 §18.3 #6）；
 * **节点内不读环境变量 / 不读数据库 / 不读 Redis**。
 
+**唯一的例外：发布执行事件**（Phase 2.0c · 切片 C · ADR-0042 D4）——
+``generate`` 节点经**构造期注入**的 ``EventPort`` 发出
+``LLM_STARTED`` / ``LLM_COMPLETED``。事件是**观测数据**，
+它发布失败**不该让整个执行失败**，故节点内捕获该异常并记 warning
+（规格 D1 / 裁决 J1）—— **这是节点纪律里唯一允许的 try/except**，
+理由写在 :func:`_publish_event` 的 docstring 里。
+
+**Harness 不直接写事件表** —— 事件经 ``EventPort``（Runtime 定义的窄接口）
+发布，落库由 Runtime 侧的 Event Manager 承担。
+
 **模型消息不含身份标识**：``load_context`` 装配出的消息只有 system 与 user
 两条，**不含** ``tenant_id`` / ``user_id`` / ``roles`` —— 除非未来明确需要，
 模型不应看到身份标识（规格 §9.4、用户故事 40）。
@@ -53,6 +63,8 @@ from enterprise_agent.harness.graph.contracts import SYSTEM_PROMPT_CONFIG_KEY
 from enterprise_agent.harness.prompts import DEFAULT_FALLBACK_ANSWER
 from enterprise_agent.harness.state.agent_state import EnterpriseAgentState
 from enterprise_agent.integration.llm.contracts import ChatModel
+from enterprise_agent.runtime.event.types import AgentEventType
+from enterprise_agent.runtime.ports.event_port import EventPort
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +170,7 @@ def build_generate(
     chat_model: ChatModel,
     model_name: str,
     timeout_seconds: float,
+    event_port: EventPort | None = None,
 ) -> NodeCallable:
     """构造 ``generate`` 节点。
 
@@ -169,6 +182,9 @@ def build_generate(
     :param chat_model: 模型调用实现（构造期注入）。
     :param model_name: 模型标识（构造期注入）。
     :param timeout_seconds: 单次调用超时（构造期注入）。
+    :param event_port: 事件发布出口（构造期注入）—— **可空**：
+        为空时节点行为与接入事件之前**完全一致**（单元测试与
+        「本次执行不产事件」的场景可不提供）。
     :return: 节点函数。
     """
 
@@ -177,6 +193,16 @@ def build_generate(
         runtime = _read_runtime_context()
         context = getattr(runtime, "context", None)
         request_id = getattr(context, "request_id", "")
+        task_id = getattr(context, "task_id", None)
+        run_id = getattr(context, "run_id", None)
+
+        await _publish_event(
+            event_port,
+            task_id=task_id,
+            run_id=run_id,
+            event_type=AgentEventType.LLM_STARTED.value,
+            payload={"model": model_name},
+        )
 
         started_at = time.perf_counter()
         response = await chat_model.generate(
@@ -195,6 +221,14 @@ def build_generate(
             None if response.usage is None else response.usage.total_tokens,
         )
 
+        await _publish_event(
+            event_port,
+            task_id=task_id,
+            run_id=run_id,
+            event_type=AgentEventType.LLM_COMPLETED.value,
+            payload=_build_llm_completed_payload(response),
+        )
+
         return {
             "messages": [
                 AIMessage(
@@ -206,6 +240,68 @@ def build_generate(
         }
 
     return generate
+
+
+async def _publish_event(
+    event_port: EventPort | None,
+    *,
+    task_id: str | None,
+    run_id: str | None,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    """发布一条执行事件 —— **失败只记 warning，继续执行**。
+
+    **这是节点纪律里唯一允许的 try/except**（规格 D1 / 裁决 J1）：
+
+    * 节点纪律是「异常原样抛出」，那条纪律针对的是**执行失败** ——
+      吞掉它会让 LangGraph 把失败当成正常完成，返回一个缺字段的 state；
+    * 这里捕获的是「**发布失败**」这一**辅助路径的失败** —— 事件是
+      **观测数据**，它写不进去**不该让整个执行失败**（一次数据库抖动
+      让整个任务失败是本末倒置）；
+    * 因此必须**写明理由**（本 docstring 即是理由）。
+
+    **没有 ``task_id`` 时不发** —— 事件挂在 Task 上；节点被**独立调用**
+    （单元测试）时不在图执行中，拿不到执行上下文。
+
+    :param event_port: 事件发布出口；``None`` 时整体跳过。
+    :param task_id: 任务标识；可空。
+    :param run_id: 执行尝试标识；可空。
+    :param event_type: 事件类型。
+    :param payload: 事件载荷 —— **只有元信息**，不含模型内部思维链。
+    """
+    if event_port is None or task_id is None:
+        return
+    try:
+        await event_port.publish(task_id, event_type, payload, run_id)
+    except Exception:
+        logger.warning(
+            "发布执行事件失败（已忽略，事件是观测数据）：event_type=%s task_id=%s",
+            event_type,
+            task_id,
+            exc_info=True,
+        )
+
+
+def _build_llm_completed_payload(response: Any) -> dict[str, Any]:
+    """构造 ``LLM_COMPLETED`` 的载荷 —— **只有元信息**。
+
+    **不含模型内部思维链**（基线 §11.1 / ``CLAUDE.md`` §4 红线 14）：
+    只有模型名、token 用量与停止原因。
+
+    :param response: 模型响应。
+    :return: 事件载荷。
+    """
+    payload: dict[str, Any] = {"model": response.model}
+    if response.usage is not None:
+        payload["usage"] = {
+            "input_tokens": response.usage.input_tokens,
+            "output_tokens": response.usage.output_tokens,
+            "total_tokens": response.usage.total_tokens,
+        }
+    if response.finish_reason is not None:
+        payload["finish_reason"] = response.finish_reason
+    return payload
 
 
 def _build_metadata(response: Any) -> dict[str, Any]:

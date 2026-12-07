@@ -47,9 +47,19 @@ pytestmark = [pytest.mark.unit, pytest.mark.contract]
 # --------------------------------------------------------------------------------------
 
 
-def test_三类未来资源都有契约() -> None:
-    """RabbitMQ / Milvus / MinIO 三类**逐一**登记 —— 抽样验证等于放任遗漏。"""
-    assert set(FUTURE_RESOURCE_CONTRACTS) == {"rabbitmq", "milvus", "minio"}
+def test_四类未来资源都有契约() -> None:
+    """RabbitMQ / Checkpointer / Milvus / MinIO 四类**逐一**登记 —— 抽样验证等于放任遗漏。
+
+    **Checkpointer 于 Phase 2.0c 切片 C 落地**（ADR-0042 D11）——
+    它的发行名（``langgraph-checkpoint-postgres``）与 import 名
+    （``langgraph.checkpoint.postgres``）不同，故契约表同时登记两者。
+    """
+    assert set(FUTURE_RESOURCE_CONTRACTS) == {
+        "rabbitmq",
+        "checkpointer",
+        "milvus",
+        "minio",
+    }
 
 
 def test_契约条目结构完整() -> None:
@@ -183,6 +193,7 @@ def test_未新增生产依赖() -> None:
         "httpx>=0.29",
         "langchain-core>=1.2,<2.0",
         "langgraph>=1.2,<2.0",
+        "langgraph-checkpoint-postgres==3.2.1",
         "psycopg[binary]>=3.2",
         "pydantic>=2.9,<3",
         "pydantic-settings>=2.5,<3",
@@ -194,16 +205,18 @@ def test_未新增生产依赖() -> None:
 
 
 def test_配置项数量断言() -> None:
-    """配置项数量断言 —— Phase 2.0b 切片 B 新增 13 项配置后为 **57** 项。
+    """配置项数量断言 —— Phase 2.0c 切片 C 新增 3 项配置后为 **60** 项。
 
     数量断言的作用是「**多一项少一项都要有人看见**」——
     配置面是进程级的唯一入口 silently 增减字段会让部署文档失真。
 
     **切片 B 全量新增 13 项**（规格 §12）—— T02 落地 **8 项**
     ``EA_RABBITMQ_*``（44 → 52），T08 落地 **5 项** ``EA_WORKER_*``
-    （52 → 57）。
+    （52 → 57）；**切片 C 新增 3 项** —— ``EA_CHECKPOINTER_POOL_MIN_SIZE`` /
+    ``EA_CHECKPOINTER_POOL_MAX_SIZE``（连接池参数不得硬编码，守卫规则八）
+    与 ``EA_SSE_KEEPALIVE_SECONDS``（57 → 60，ADR-0042 D14）。
     """
-    assert len(Settings.model_fields) == 57
+    assert len(Settings.model_fields) == 60
 
 
 def test_未落地资源的SDK未出现在依赖声明中() -> None:
@@ -218,13 +231,16 @@ def test_未落地资源的SDK未出现在依赖声明中() -> None:
     声明 = " ".join(_生产依赖清单()).lower().replace("-", "_")
 
     for 契约 in FUTURE_RESOURCE_CONTRACTS.values():
+        # **发行名**才是依赖声明里的那个名字 —— import 名与发行名可以不同
+        # （``langgraph-checkpoint-postgres`` ↔ ``langgraph.checkpoint.postgres``）。
+        名字 = (契约.distribution or 契约.sdk).lower().replace("-", "_")
         if 契约.sdk_landed:
-            assert 契约.sdk.lower() in 声明, (
-                f"{契约.sdk} 已落地但不在依赖声明中 —— 装不上去"
+            assert 名字 in 声明, (
+                f"{名字} 已落地但不在依赖声明中 —— 装不上去"
             )
         else:
-            assert 契约.sdk.lower() not in 声明, (
-                f"{契约.sdk} 出现在依赖声明中 —— 依赖尚未落地，不应引入"
+            assert 名字 not in 声明, (
+                f"{名字} 出现在依赖声明中 —— 依赖尚未落地，不应引入"
             )
 
 

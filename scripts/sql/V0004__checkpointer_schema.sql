@@ -1,0 +1,36 @@
+-- =====================================================================
+-- V0004__checkpointer_schema.sql
+--   LangGraph Checkpointer 的**独立 Schema**（只建空 Schema）
+--
+-- 依据：docs/adr/0042-phase-2-slice-c-streaming-and-observability.md D11
+--       docs/development/phase-2.0c-streaming-and-observability.md §10.2
+--       docs/adr/0015-database-cross-cutting-conventions.md 默认采用项 9
+--       CLAUDE.md §5.3（Checkpoint 职责边界）、§6.2（版本化 SQL 脚本）
+--
+-- 本脚本**只建一个空 Schema** —— 一个字都不建 Checkpointer 的内部表。
+--
+-- ⚠ 为什么本仓库不建 Checkpointer 的内部表
+--   —— 那是**上游代码的形状**：表由 `langgraph-checkpoint-postgres`
+--   的 `.setup()` 在运行时创建（上游自带版本化迁移）。
+--   本仓库若抄一份 DDL，就等于把上游的表结构**复制成第二份真相源**：
+--   上游一改迁移，本仓库那份就静默漂移。
+--   ADR-0015 默认采用项 9 明确「Checkpointer 内部表由上游建」。
+--
+-- ⚠ 守卫断言
+--   —— `backend/tests/unit/test_architecture_imports.py` 断言
+--   `scripts/sql/` 下**不得出现** `checkpoints` / `checkpoint_blobs` /
+--   `checkpoint_writes` 三个表名（ADR-0042 D13）。
+--   本脚本因此只允许出现 `checkpointer` 这个 **Schema 名**。
+--
+-- 执行方式：psql -f scripts/init_db.sql（入口脚本用 \ir 引入本文件）。
+--       不得作为普通 SQL 交给 SQLAlchemy 执行（\ir 是 psql 元命令）。
+--
+-- 幂等性：CREATE SCHEMA IF NOT EXISTS —— 可重复执行。
+--
+-- 版本号占用：本脚本占用 V0004 —— V0001 ~ V0003 已被占用
+--           （初始 Schema / Runtime 数据层 / Outbox 契约）。
+--           版本号连续、不复用、不跳号。
+
+-- —— Checkpointer 的独立 Schema ——
+-- 表由上游 `.setup()` 创建；本脚本只保证 Schema 存在。
+CREATE SCHEMA IF NOT EXISTS checkpointer;

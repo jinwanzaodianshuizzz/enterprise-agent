@@ -22,6 +22,13 @@ Run 的持久化来源在 Phase 2 落地，Worker 执行时**按行反查**后�
 「没有来源」被丢弃并记 warning；那条纪律**随生产者的出现而失效** ——
 继续丢弃会让 Worker 明明知道标识符却传不过去。
 
+**``thread_id`` 同理**（Phase 2.0c · 切片 C · EA-2C0-T04）—— Checkpointer
+接入后，图执行必须带上 ``configurable.thread_id``（LangGraph 的硬要求），
+而它的来源是 ``runtime.agent_session.thread_id``（会话级、``UNIQUE NOT NULL``）。
+它是**第四个运行时 ID**：同样「先有字段、后有生产者」——
+字段集因此比 Phase 1.0 的规格 §9.1 **多一个**，属**显式提出的扩展**
+（与上面三个字段同源同理由）。
+
 **不可变**：``frozen=True`` 的数据类。身份一旦组装就不该在执行途中被改写 ——
 可变上下文等于「谁在什么时候改的」无从追溯（``CLAUDE.md`` §4 红线 6）。
 
@@ -64,6 +71,7 @@ class ExecutionContext:
     :param session_id: 会话标识；无来源时为 ``None``。
     :param task_id: 任务标识；无来源时为 ``None``。
     :param run_id: 执行尝试标识；无来源时为 ``None``。
+    :param thread_id: **Checkpointer 的线程标识**（会话级）；无来源时为 ``None``。
     """
 
     tenant_id: str
@@ -75,6 +83,7 @@ class ExecutionContext:
     session_id: str | None = None
     task_id: str | None = None
     run_id: str | None = None
+    thread_id: str | None = None
 
     def __post_init__(self) -> None:
         """规整「不变式」—— 让契约**不依赖调用方的自觉**。

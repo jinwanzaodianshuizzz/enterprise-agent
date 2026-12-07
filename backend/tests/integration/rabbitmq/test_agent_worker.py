@@ -267,3 +267,135 @@ async def test_重复投递只建一条Run且只执行一次(
 
     assert run数 == 1
     assert task行.status == TaskStatus.SUCCEEDED.value
+
+
+@pytest.mark.asyncio
+async def test_执行中取消收敛到CANCELLED且不发完成事件(
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+    rabbitmq_resource: RabbitMQResource,
+    worker_settings: Any,
+    任务上下文: dict[str, uuid.UUID],
+    清理拓扑: None,
+    拓扑: Any,
+) -> None:
+    """执行中取消 → Task / Run 转 ``CANCELLED``，**不发** ``MESSAGE_COMPLETED``。
+
+    **验收 A18 / A20** —— 取消路径**不落** assistant 消息、
+    **不发** ``MESSAGE_COMPLETED``（半截答案不得被当作完成）。
+
+    **真链路** —— 走的是「消息 → Worker → 执行 → 取消感知 → 收敛」，
+    取消感知走的是 **Worker 的周期性查 PG 兜底**（Redis 未装配）。
+    """
+    from enterprise_agent.runtime.event.manager import EventManager
+    from enterprise_agent.runtime.event.models import AgentEvent
+    from enterprise_agent.runtime.message.models import AgentMessage
+
+    # **慢执行** —— 制造「执行中」这个窗口（取消必须发生在执行**期间**）。
+    executor = FakeExecutor(delay_seconds=30.0)
+    options = WorkerOptions(instance_id="test-worker", max_concurrency=2)
+    事件出口 = EventManager(session_factory=standalone_session_factory)
+    components = await assemble_worker_components(
+        settings=worker_settings,
+        session_factory=standalone_session_factory,
+        rabbitmq=rabbitmq_resource,
+        executor=executor,
+        options=options,
+        events=事件出口,
+    )
+    await declare_topology(components.consume_channel, worker_settings)
+
+    async with standalone_session_factory() as session:
+        task = await components.runtime.task_manager.create_task(
+            session,
+            tenant_id=任务上下文["tenant_id"],
+            session_id=任务上下文["session_id"],
+            user_id=任务上下文["user_id"],
+            input_payload={"query": "查询付款记录"},
+            config_snapshot_id=任务上下文["config_snapshot_id"],
+        )
+        await session.commit()
+        task_id = task.id
+
+    stop = asyncio.Event()
+    消费 = asyncio.create_task(components.consumer.run(stop=stop))
+    try:
+        结果 = await components.publisher.publish_batch()
+        assert 结果.published == 1
+
+        # —— 等执行真的开始（Task 进入 RUNNING）——
+        await _等待状态(
+            standalone_session_factory, task_id, TaskStatus.RUNNING.value
+        )
+
+        # —— 请求取消（PG 状态为准）——
+        async with standalone_session_factory() as session:
+            await components.runtime.task_manager.request_cancel(
+                session,
+                tenant_id=任务上下文["tenant_id"],
+                task_id=task_id,
+            )
+            await session.commit()
+
+        # —— 等收敛到 CANCELLED ——
+        await _等待状态(
+            standalone_session_factory, task_id, TaskStatus.CANCELLED.value
+        )
+    finally:
+        stop.set()
+        await asyncio.gather(消费, return_exceptions=True)
+
+    run状态, task状态 = await _读终态(standalone_session_factory, task_id)
+    assert task状态 == TaskStatus.CANCELLED.value
+    assert run状态 == "CANCELLED"
+
+    # —— **不落 assistant 消息** ——
+    async with standalone_session_factory() as session:
+        助手消息数 = (
+            await session.execute(
+                select(func.count())
+                .select_from(AgentMessage)
+                .where(AgentMessage.task_id == task_id)
+            )
+        ).scalar_one()
+    assert 助手消息数 == 0, "取消后不得落 assistant 消息"
+
+    # —— **事件序列**：有 ``TASK_CANCELLED``，**没有** ``MESSAGE_COMPLETED`` ——
+    async with standalone_session_factory() as session:
+        事件行 = (
+            await session.execute(
+                select(AgentEvent).where(AgentEvent.task_id == task_id).order_by(AgentEvent.seq)
+            )
+        ).scalars().all()
+    事件类型 = [行.event_type for 行 in 事件行]
+
+    assert "TASK_STARTED" in 事件类型
+    assert "TASK_CANCELLED" in 事件类型
+    assert "MESSAGE_COMPLETED" not in 事件类型
+    assert "TASK_COMPLETED" not in 事件类型
+
+
+async def _等待状态(
+    session_factory: async_sessionmaker[AsyncSession],
+    task_id: uuid.UUID,
+    期望: str,
+    *,
+    超时: float = 20.0,
+) -> None:
+    """轮询等待 Task 到达**期望状态** —— 超时即失败。
+
+    **与** :func:`_等待` **不同** —— 后者的条件是**同步**的（读一个已取好的
+    值）；这里要**每轮读一次数据库**，因此单独一个助手。
+
+    :param session_factory: 会话工厂。
+    :param task_id: Task 标识。
+    :param 期望: 期望的状态值。
+    :param 超时: 超时秒数。
+    :raises AssertionError: 超时仍未到达期望状态。
+    """
+    截止 = asyncio.get_running_loop().time() + 超时
+    while asyncio.get_running_loop().time() < 截止:
+        _run, task状态 = await _读终态(session_factory, task_id)
+        if task状态 == 期望:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"等待 Task 状态 {期望} 超时")

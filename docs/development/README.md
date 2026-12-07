@@ -37,7 +37,7 @@
 | **Phase 2** Runtime 与异步执行 | **Phase 2.0a**（切片 A · 编排内核） | 实现 | ✅ 已落地（2026-12-06） |
 | **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ✅ 已落地（第 1 ~ 6 轮，T01 ~ T11 **全部**实施完毕，2026-12-06 ~ 12-07） |
 | **Phase 2** | **Phase 2.0e**（切片 E · 接入层与配置发布） | 实现 | ✅ 已落地（第 1 轮，票据 `EA-2E0-T01 ~ T07` **全部**实施完毕，2026-12-07；规格见 [`phase-2.0e-access-and-config-publication.md`](./phase-2.0e-access-and-config-publication.md)） |
-| **Phase 2** | 切片 C（流式与可观测） | 实现 | ⬜ 待实施 |
+| **Phase 2** | **Phase 2.0c**（切片 C · 流式与可观测） | 实现 | ✅ 已落地（2026-12-07；票据 `EA-2C0-T01 ~ T08` **全部**实施完毕；规格见 [`phase-2.0c-streaming-and-observability.md`](./phase-2.0c-streaming-and-observability.md)；架构裁决见 [ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md) D1 ~ D14） |
 | **Phase 2** | 切片 D（故障恢复） | 实现 | ⬜ 待实施 |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
 | **Phase 4** 企业 Tool 系统 | — | 未启动 | ⬜ 待实施 |
@@ -134,6 +134,55 @@ Agent Worker 消费循环与进程入口、13 项 `EA_RABBITMQ_*` / `EA_WORKER_*
 **不做恢复扫描与投递退避重试**（属切片 D）；切片 B 让「消息能可靠地从库里
 投到队列、再被 Worker 领走执行」这条链路**首次闭合**，但**对外**还没有
 「Task 创建端点」与「流式输出」。
+
+**切片 C 已落地（2026-12-07）** —— 票据 `EA-2C0-T01 ~ T08` **全部实施完毕**：
+Event Manager（`EventPort` 的 Runtime 实现 + `seq` 分配 + Redis 通知）、
+Harness 侧图节点发 `LLM_STARTED` / `LLM_COMPLETED`、
+Worker 侧生命周期事件 + Checkpointer 接入与引用登记、
+SSE Gateway（任务级订阅 + `Last-Event-ID` 补发 + 保活）、
+取消端点（PG 状态为准 + Redis 通知加速）、
+前端改走异步 Task 端点 + 手写 SSE 客户端 + 取消按钮。
+
+架构裁决见
+[ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md)
+（**D1 ~ D14**），实施契约见
+[`phase-2.0c-streaming-and-observability.md`](./phase-2.0c-streaming-and-observability.md)
+与同目录票据。
+
+**切片 C 推翻切片 B 的 D9** —— 「Worker 资源集合不含 Redis」失效。
+D9 当时的理由原文是「Redis 的用武之地是切片 C 的事件流」，
+即它是**为本切片预留的临时排除**；切片 C 落地时按 ADR-0031 的
+**就地修订指针**纪律在切片 B 的规格与票据中回填（**不静默覆盖既有正文**）。
+
+**切片 C 的落地内容** —— Event Manager（`runtime/event/manager.py`：
+`EventPort` 的 Runtime 实现 + `seq` 分配 + Redis 通知 + 补发查询）、
+Harness 侧图节点发 `LLM_STARTED` / `LLM_COMPLETED`
+（`harness/graph/nodes.py`，经**注入**的 `EventPort`）、
+Worker 侧生命周期事件 + Checkpointer 接入与引用登记
+（`apps/agent_worker/consumer.py` + `infrastructure/database/checkpointer.py`）、
+SSE Gateway（`application/api/routers/v1/events.py` +
+`application/services/event_stream_service.py`：任务级订阅 +
+`Last-Event-ID` 补发 + 保活帧）、
+取消端点（`application/api/routers/v1/tasks.py` +
+`application/services/task_cancel_service.py`：PG 状态为准 + Redis 通知加速）、
+前端改走异步 Task 端点 + 手写 SSE 客户端 + 取消按钮
+（`frontend/src/api/sse.ts` 等）。
+
+**切片 C 的三条连锁口径变化**（务必与代码同步看）：
+
+1. **Worker 资源集合加入 Redis** —— 登记顺序「数据库 → RabbitMQ → Redis」，
+   释放逆序。**Redis 仍是可选依赖** —— 未配置 `EA_REDIS_URL` 时资源保持
+   DISABLED、不报错、不阻断启动；事件**仍落 PG**，SSE 仍可经
+   `Last-Event-ID` 补发（**只是失去实时性**；ADR-0042 D8）；
+2. **配置项总数 57 → 60** —— 新增 `EA_SSE_KEEPALIVE_SECONDS`（默认 15 秒）
+   与 `EA_CHECKPOINTER_POOL_MIN_SIZE` / `EA_CHECKPOINTER_POOL_MAX_SIZE`
+   （连接池参数不得硬编码 —— `CLAUDE.md` §6.1 守卫规则八）；
+3. **对外端点 7 → 9** —— 新增 SSE 订阅端点与取消端点。
+
+**切片 C 收口了切片 B §10.3 的复核** —— 「登记的是否要与 Checkpointer 实际
+状态对照、该对照是否要求 Ports 携带 Checkpointer 侧标识」的结论是
+**「不需要，Ports 签名不变宽，且此结论为终局」**（ADR-0042 D12；
+ADR-0033 的就地指针已就位）。
 
 ### Phase 2.0b · 切片 B · 第 1 轮（T01 / T02 / T04 / T06 · 2026-12-06）
 
@@ -513,11 +562,16 @@ D1 ~ D6 一次性收口**（2026-12-07 项目负责人裁决）：
 | 6 | **台账「Phase 2 关键技术事实（已核实）」段过期** | **保留原文 + 加过期抬头**，不逐条订正；唯一真正冲突的数字已订正（44 → 57） |
 
 **尚未开工的工单** ——
-① **守护扩展**（规则四/五覆盖「根 README 完全不提某子阶段」+ 修正切片 C / D / E 行的子阶段列使其可解析 + 处置四个存量子阶段）；
+① **守护扩展**（规则四/五覆盖「根 README 完全不提某子阶段」+ 修正切片 D 行的子阶段列使其可解析 + 处置四个存量子阶段）；
 ② ~~**切片 E 规格与票据**~~ —— ✅ **已完成**（2026-12-07）：
 [`phase-2.0e-access-and-config-publication.md`](./phase-2.0e-access-and-config-publication.md)
 + [`phase-2.0e-access-and-config-publication-tickets.md`](./phase-2.0e-access-and-config-publication-tickets.md)
-（票据 `EA-2E0-T01 ~ T07` **已全部实施完毕**）。
+（票据 `EA-2E0-T01 ~ T07` **已全部实施完毕**）；
+③ ~~**切片 C 规格与票据**~~ —— ✅ **已完成**（2026-12-07）：
+[`phase-2.0c-streaming-and-observability.md`](./phase-2.0c-streaming-and-observability.md)
++ [`phase-2.0c-streaming-and-observability-tickets.md`](./phase-2.0c-streaming-and-observability-tickets.md)
+（票据 `EA-2C0-T01 ~ T08` **已全部实施完毕**；架构裁决见
+[ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md) D1 ~ D14）。
 
 ### Phase 2 前置的未决事项
 
@@ -547,6 +601,7 @@ D1 ~ D6 一次性收口**（2026-12-07 项目负责人裁决）：
 | `phase-2.0a-runtime-orchestration.md` | 规格 | 已实施（2026-12-06） | `phase-2.0a-runtime-orchestration-tickets.md` | ADR-0032 / ADR-0033 |
 | `phase-2.0b-runtime-message-and-execution.md` | 规格 | ✅ 已实施（2026-12-07；第 1 ~ 6 轮全部落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 | `phase-2.0e-access-and-config-publication.md` | 规格 | ✅ 已实施（2026-12-07；第 1 轮全部落地） | `phase-2.0e-access-and-config-publication-tickets.md` | ADR-0041 / ADR-0038 / ADR-0035 |
+| `phase-2.0c-streaming-and-observability.md` | 规格 | ✅ **已实施**（2026-12-07；票据 `EA-2C0-T01 ~ T08` 全部落地） | `phase-2.0c-streaming-and-observability-tickets.md` | ADR-0042 / ADR-0033 D12 |
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |

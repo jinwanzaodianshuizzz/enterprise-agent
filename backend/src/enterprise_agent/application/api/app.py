@@ -45,7 +45,9 @@ from enterprise_agent.application.api.routers import v1 as v1_routers
 from enterprise_agent.application.config.repository import ConfigSnapshotRepository
 from enterprise_agent.application.runtime_components import assemble_runtime_components
 from enterprise_agent.application.services.agent_service import AgentService
+from enterprise_agent.application.services.event_stream_service import EventStreamService
 from enterprise_agent.application.services.session_service import SessionService
+from enterprise_agent.application.services.task_cancel_service import TaskCancelService
 from enterprise_agent.application.services.task_service import TaskService
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.health import DatabaseProbe
@@ -58,13 +60,16 @@ from enterprise_agent.infrastructure.lifecycle import (
 )
 from enterprise_agent.infrastructure.logging.setup import configure_logging
 from enterprise_agent.infrastructure.redis.health import RedisProbe
+from enterprise_agent.infrastructure.redis.pubsub import RedisEventBus
 from enterprise_agent.infrastructure.resource_sets import (
     ProcessRole,
     build_resources,
     find_database_resource,
     find_redis_resource,
 )
+from enterprise_agent.runtime.event.repository import EventRepository
 from enterprise_agent.runtime.message.manager import MessageManager
+from enterprise_agent.runtime.task.repository import TaskRepository
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +237,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # ⇒ Runtime 组件与 Task 服务**不装配**（依赖注入返回 503）。
         app.state.runtime_components = None
         app.state.task_service = None
+        app.state.event_stream_service = None
+        app.state.task_cancel_service = None
         if session_factory is not None:
             runtime_components = assemble_runtime_components(session_factory)
             app.state.runtime_components = runtime_components
@@ -245,6 +252,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     messages=MessageManager(),
                     sessions=runtime_components.session_manager,
                     configs=ConfigSnapshotRepository(),
+                )
+
+                # —— **SSE 事件流服务**（Phase 2.0c · 切片 C · ADR-0042 D9）——
+                #
+                # **Redis 是可选的** —— 未配置 ``EA_REDIS_URL`` 时
+                # 事件总线不存在，事件流退化为「按保活间隔轮询 PG」：
+                # **失去实时性，但不失正确性**（ADR-0042 D8）。
+                redis_resource = find_redis_resource(resources)
+                event_bus = (
+                    RedisEventBus(redis_resource.client)
+                    if redis_resource.state is ResourceState.ACTIVE
+                    else None
+                )
+                app.state.event_stream_service = EventStreamService(
+                    session_factory=session_factory,
+                    identity_provider=agent_runtime.identity_provider,
+                    sessions=runtime_components.session_manager,
+                    tasks=TaskRepository(),
+                    events=EventRepository(),
+                    bus=event_bus,
+                    keepalive_seconds=float(resolved.sse_keepalive_seconds),
+                )
+                # —— **Task 取消服务**（Phase 2.0c · 切片 C · ADR-0042 D10）——
+                app.state.task_cancel_service = TaskCancelService(
+                    session_factory=session_factory,
+                    identity_provider=agent_runtime.identity_provider,
+                    sessions=runtime_components.session_manager,
+                    tasks=runtime_components.task_manager,
+                    task_repository=TaskRepository(),
+                    notifier=event_bus,
                 )
 
         phase_tracker.advance(ProcessPhase.SERVING)
@@ -281,6 +318,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.session_service = None
             app.state.runtime_components = None
             app.state.task_service = None
+            app.state.event_stream_service = None
+            app.state.task_cancel_service = None
             phase_tracker.advance(ProcessPhase.STOPPED)
 
     docs_enabled = resolved.openapi_docs_enabled

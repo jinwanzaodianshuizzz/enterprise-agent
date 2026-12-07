@@ -28,6 +28,7 @@ from enterprise_agent.harness.graph.nodes import (
 )
 from enterprise_agent.harness.state.agent_state import EnterpriseAgentState
 from enterprise_agent.integration.llm.contracts import ChatModel
+from enterprise_agent.runtime.ports.event_port import EventPort
 
 #: 图的**节点名** —— 恰为三个，顺序即执行顺序。
 NODE_NAMES: tuple[str, str, str] = ("load_context", "generate", "format_answer")
@@ -49,6 +50,7 @@ def build_state_graph(
     system_prompt: str,
     model_name: str,
     timeout_seconds: float,
+    event_port: EventPort | None = None,
 ) -> StateGraph[EnterpriseAgentState, None, EnterpriseAgentState, EnterpriseAgentState]:
     """构造**未编译**的固定图。
 
@@ -58,6 +60,10 @@ def build_state_graph(
         （见 :data:`~enterprise_agent.harness.graph.contracts.SYSTEM_PROMPT_CONFIG_KEY`）。
     :param model_name: 模型标识（构造期注入节点）。
     :param timeout_seconds: 单次模型调用超时（构造期注入节点）。
+    :param event_port: 事件发布出口 —— **透传给 ``generate`` 节点**，
+        由节点在模型调用前后发出 ``LLM_STARTED`` / ``LLM_COMPLETED``
+        （Phase 2.0c · 切片 C · ADR-0042 D4）。**可空**：为空时节点
+        行为与接入事件之前完全一致。
     :return: 未编译的图 —— 编译在 :mod:`.executor`。
     """
     graph: StateGraph[
@@ -71,6 +77,7 @@ def build_state_graph(
             chat_model=chat_model,
             model_name=model_name,
             timeout_seconds=timeout_seconds,
+            event_port=event_port,
         ),
     )
     graph.add_node("format_answer", build_format_answer())

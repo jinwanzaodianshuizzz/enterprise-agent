@@ -153,7 +153,7 @@ class AgentEngine:
                 result = await self._graph_runner.invoke(
                     initial_state,
                     context=execution_context,
-                    config=self._build_config(),
+                    config=self._build_config(execution_context),
                 )
         except TimeoutError as exc:
             # **只翻译「总超时」**：``超时上下文.expired()`` 为真才说明
@@ -172,22 +172,33 @@ class AgentEngine:
 
         return self._to_result(result)
 
-    def _build_config(self) -> dict[str, Any]:
+    def _build_config(self, execution_context: ExecutionContext) -> dict[str, Any]:
         """构造本次执行的图配置。
 
-        **两件事**：
+        **三件事**：
 
         * ``recursion_limit`` —— 迭代上限（由 ``ExecutionLimits`` 注入）；
         * ``configurable`` 里的 system prompt —— **运行期覆盖**构图期的
-          默认提示词（规格 §13.8 D8#1 补充）。
+          默认提示词（规格 §13.8 D8#1 补充）；
+        * ``configurable`` 里的 ``thread_id`` —— **Checkpointer 的线程标识**
+          （Phase 2.0c · 切片 C）。接了 Checkpointer 的图**必须**带它
+          （LangGraph 的硬要求），否则执行直接报错。
 
         **为什么 prompt 走 ``configurable``**：它是 LangGraph 的
         「用户自定义配置」通道，图执行期间**原样送达节点**，且不与框架
-        自身的 checkpoint 配置键冲突。
+        自身的 checkpoint 配置键冲突。``thread_id`` 走的是同一个通道 ——
+        它**就是**框架自己的 checkpoint 配置键。
+
+        **没有 ``thread_id`` 就不放这个键** —— 未装配 Checkpointer 的
+        进程（API 进程）走的是**无 checkpointer** 的图；放一个空值反而
+        会让框架以为「有线程但没给 id」。
         """
+        configurable: dict[str, Any] = {SYSTEM_PROMPT_CONFIG_KEY: self._prompt}
+        if execution_context.thread_id is not None:
+            configurable["thread_id"] = execution_context.thread_id
         return {
             "recursion_limit": self._limits.max_iterations,
-            "configurable": {SYSTEM_PROMPT_CONFIG_KEY: self._prompt},
+            "configurable": configurable,
         }
 
     def _build_initial_state(

@@ -2,7 +2,7 @@
  * 对话契约类型 —— 前端消费的四个端点 + 登录。
  *
  * **形状来自后端**（`backend/src/enterprise_agent/application/api/routers/v1/`）：
- * 会话摘要、消息项、发消息结果、登录结果。
+ * 会话摘要、消息项、Task 受理结果、任务事件、登录结果。
  *
  * **与后端的关系** —— 前端**只声明它用到的字段**，
  * 不复制整份响应；后端多返回字段时前端**不受影响**。
@@ -80,18 +80,40 @@ export interface MessageList {
   total: number
 }
 
-/** 发消息结果 —— `POST /api/v1/sessions/{id}/messages`。 */
-export interface SendMessageResult {
+/**
+ * Task 受理结果 —— `POST /sessions/{id}/tasks` 与 `…/cancel` 共用。
+ *
+ * **两者响应形状相同** —— 取消也是「返回一个受理结果」，
+ * `status` 分别是 `QUEUED` 之类与 `CANCEL_REQUESTED`。
+ */
+export interface TaskAccepted {
   /** 请求追踪 ID —— 与后端日志同源。 */
   requestId: string
+  /** 任务标识 —— 订阅事件流与取消都用它。 */
+  taskId: string
   /** 会话标识。 */
   sessionId: string
-  /** **助手**消息的标识（不是用户消息的）。 */
-  messageId: string
-  /** 助手回复正文。 */
-  answer: string
-  /** 使用的模型名。 */
-  model: string
-  /** token 用量 —— 后端在无用量时**省略**该字段。 */
-  usage?: Record<string, number>
+  /** 受理后的任务状态。 */
+  status: string
+}
+
+/**
+ * 任务事件 —— 一条 SSE 帧解析后的领域对象。
+ *
+ * **字段对应后端的 `data:` JSON**（规格 §7.3）：
+ * `{task_id, run_id, seq, event_type, payload, created_at}`。
+ */
+export interface TaskEvent {
+  /** 所属任务标识。 */
+  taskId: string
+  /** 所属执行尝试标识 —— 未开始时为空串。 */
+  runId: string
+  /** Task 内序号 —— 单调递增，也是重连时的 `Last-Event-ID` 锚点。 */
+  seq: number
+  /** 事件类型 —— 如 `TASK_STARTED` / `MESSAGE_COMPLETED`。 */
+  eventType: string
+  /** 事件负载 —— 形状随 `eventType` 而变。 */
+  payload: Record<string, unknown>
+  /** 事件创建时刻（ISO 8601）。 */
+  createdAt: string
 }

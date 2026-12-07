@@ -35,7 +35,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.application.api.exceptions import DependencyUnavailableError
 from enterprise_agent.application.iam.auth_service import AuthService
 from enterprise_agent.application.iam.identity import IdentityProvider
+from enterprise_agent.application.services.event_stream_service import EventStreamService
 from enterprise_agent.application.services.session_service import SessionService
+from enterprise_agent.application.services.task_cancel_service import TaskCancelService
 from enterprise_agent.application.services.task_service import TaskService
 from enterprise_agent.harness.engine.agent_engine import AgentEngine
 from enterprise_agent.infrastructure.config.settings import Settings
@@ -362,12 +364,52 @@ def get_task_service(request: Request) -> TaskService:
     return service
 
 
+def get_event_stream_service(request: Request) -> EventStreamService:
+    """取出当前应用实例的 SSE 事件流服务。
+
+    **取不到 → 503** —— 事件流服务依赖数据库（会话工厂）与身份提供方，
+    两者任一不可用都会让它无法工作（部署形态，不是代码缺陷）。
+
+    :param request: 当前请求。
+    :raises DependencyUnavailableError: 事件流服务未装配（503）。
+    """
+    service: EventStreamService | None = getattr(
+        request.app.state, "event_stream_service", None
+    )
+    if service is None:
+        raise DependencyUnavailableError(
+            "事件流服务未装配，相关能力当前不可用",
+            details={"reason": "event_stream_service_not_assembled"},
+        )
+    return service
+
+
+def get_task_cancel_service(request: Request) -> TaskCancelService:
+    """取出当前应用实例的 Task 取消服务。
+
+    **取不到 → 503** —— 与 :func:`get_task_service` 同一形态。
+
+    :param request: 当前请求。
+    :raises DependencyUnavailableError: 取消服务未装配（503）。
+    """
+    service: TaskCancelService | None = getattr(
+        request.app.state, "task_cancel_service", None
+    )
+    if service is None:
+        raise DependencyUnavailableError(
+            "Task 取消服务未装配，相关能力当前不可用",
+            details={"reason": "task_cancel_service_not_assembled"},
+        )
+    return service
+
+
 __all__ = [
     "get_agent_engine",
     "get_auth_service",
     "get_bearer_token",
     "get_current_phase",
     "get_database_resource",
+    "get_event_stream_service",
     "get_health_service",
     "get_identity_provider",
     "get_phase_tracker",
@@ -377,5 +419,6 @@ __all__ = [
     "get_session_factory",
     "get_session_service",
     "get_settings",
+    "get_task_cancel_service",
     "get_task_service",
 ]

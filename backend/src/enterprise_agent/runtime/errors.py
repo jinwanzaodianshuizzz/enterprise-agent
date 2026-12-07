@@ -38,6 +38,8 @@ from enterprise_agent.shared.enums import ErrorCategory
 from enterprise_agent.shared.exceptions import EnterpriseAgentError
 
 __all__ = [
+    "EventIdentifierError",
+    "EventTypeError",
     "InvalidStateTransitionError",
     "SessionLockedError",
     "TaskIdempotencyConflictError",
@@ -295,5 +297,83 @@ class SessionLockedError(EnterpriseAgentError):
         )
         super().__init__(
             message if message is not None else "会话已被占用，存在未释放的运行锁",
+            details=merged_details,
+        )
+
+
+class EventTypeError(EnterpriseAgentError):
+    """事件类型不在合法取值域内 —— **挡在写库之前**。
+
+    **何时抛**（Phase 2.0c · 切片 C · EA-2C0-T02）：``EventPort`` 的
+    ``event_type`` 是 ``str``（取值域由别处保证，见 ports 层 docstring），
+    实现方必须在**写库之前**用 ``AgentEventType`` 校验入参。
+
+    **为什么不等数据库 CHECK 约束来挡** —— CHECK 约束会在**写库时**才报错，
+    那时事务已经被判失败；「表里不留痕」是本切片的验收项（A2）。
+
+    **分类是 ``VALIDATION_ERROR``** —— 调用方给了非法入参。
+
+    **诊断字段**：``event_type`` —— 进 ``details``。
+    """
+
+    code = "INVALID_EVENT_TYPE"
+    category = ErrorCategory.VALIDATION_ERROR
+
+    def __init__(
+        self,
+        *,
+        event_type: str,
+        field: str = "event_type",
+        message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造事件类型非法异常。
+
+        :param event_type: 收到的非法取值。
+        :param field: 出错的字段名 —— ``event_type`` 或标识符字段。
+        :param message: 覆盖默认的面向调用方安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        merged_details.update({"field": field, "value": str(event_type)})
+        super().__init__(
+            message if message is not None else "事件类型不在合法取值域内",
+            details=merged_details,
+        )
+
+
+class EventIdentifierError(EnterpriseAgentError):
+    """事件关联的标识符不是合法 UUID。
+
+    **何时抛**（Phase 2.0c · 切片 C · EA-2C0-T02）：``publish`` 收到的
+    ``task_id`` / ``run_id`` 不是合法 UUID —— 调用方 bug。
+
+    **分类是 ``VALIDATION_ERROR``**。
+
+    **诊断字段**：``field`` / ``value`` —— 进 ``details``。
+    """
+
+    code = "INVALID_EVENT_IDENTIFIER"
+    category = ErrorCategory.VALIDATION_ERROR
+
+    def __init__(
+        self,
+        *,
+        field: str,
+        value: str,
+        message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """构造标识符非法异常。
+
+        :param field: 出错的字段名。
+        :param value: 收到的非法取值。
+        :param message: 覆盖默认的面向调用方安全描述。
+        :param details: 附加内部诊断信息 —— **只写日志，不返回给调用方**。
+        """
+        merged_details: dict[str, Any] = dict(details or {})
+        merged_details.update({"field": field, "value": str(value)})
+        super().__init__(
+            message if message is not None else "事件关联的标识符不是合法标识符",
             details=merged_details,
         )

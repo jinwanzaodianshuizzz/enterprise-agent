@@ -255,7 +255,13 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 
 | 对象 | 含义 | 第一阶段字段 |
 |---|---|---|
-| `ExecutionContext` | 可信业务执行上下文 | `tenant_id`、`user_id`、`session_id`、`task_id`、`run_id`、`roles`、`permissions`、`request_id`、`conversation_metadata` |
+| `ExecutionContext` | 可信业务执行上下文 | `tenant_id`、`user_id`、`session_id`、`task_id`、`run_id`、`thread_id`、`roles`、`permissions`、`request_id`、`conversation_metadata` |
+
+> **`thread_id` 是 Phase 2.0c 切片 C 的显式扩展** —— Checkpointer 接入后，
+> 图执行**必须**带 `configurable.thread_id`；它的来源是
+> `runtime.agent_session.thread_id`（会话级）。它与 `session_id` / `task_id` /
+> `run_id` **同源同理由**（先有字段、后有生产者），属 ADR-0031 纪律下的
+> **就地修订**，不是「将来也许用得上」的空位。
 | `ConfigSnapshot` | 本次执行使用的不可变配置快照 | 本次执行所需的模型、Prompt、Tool 等配置引用及配置内容 |
 | `RuntimeExecutionContext` | 运行时标识 | `task_id`、`run_id`、`attempt`、`fencing_token` |
 
@@ -300,12 +306,16 @@ Phase 1 **不开发完整管理后台**；完整管理后台仍属 Phase 6。
 - 禁止在业务代码中硬编码模型厂商 SDK、向量库客户端或 HTTP 客户端，统一走 Integration Layer Adapter。
 - 代码注释默认中文，跟随所在模块既有风格。
 - 所有新增模块必须提供明确接口、异常处理和测试。
-- **架构守卫九条规则**（`backend/tests/unit/test_architecture_imports.py`，基于 `ast` 静态判定，
+- **架构守卫十二条规则**（`backend/tests/unit/test_architecture_imports.py`，基于 `ast` 静态判定，
   **新增模块必须同时满足**）：① 业务包不得直连驱动 · ② 基础设施不得反向依赖业务层 ·
   ③ 禁止 `create_all` / `drop_all` · ④ 动态导入必须显式登记 · ⑤ SDK 归属唯一
   （SDK 归属表为单一来源，新增 SDK **必须先登记**）· ⑥ `shared/` 不得越层依赖 ·
   ⑦ 禁止直读环境变量（配置入口唯一）· ⑧ 连接池参数不得硬编码 ·
-  ⑨ 生产代码标识符一律英文。
+  ⑨ 生产代码标识符一律英文 · ⑩ 版本化 SQL 脚本**不得出现** Checkpointer
+  内部表名（`checkpoints` / `checkpoint_blobs` / `checkpoint_writes`）·
+  ⑪ `harness/` 下**不得** import 事件仓储（事件只经 `EventPort` 发布）·
+  ⑫ `runtime/` 下**不得** import `harness` 或 `langgraph`
+  （Runtime 不反向依赖 Harness，也不参与 LLM 推理逻辑）。
 
 ### 6.2 数据库
 
@@ -394,11 +404,12 @@ enterprise-agent/
 
 以下四组是**当前值**，会随阶段推进更新 —— 是快照，不是长期规范。
 
-**配置项清单**（**当前 57 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
+**配置项清单**（**当前 60 项** —— Phase 0.5F-01 落地 27 项，Phase 0.7-01 新增
 `EA_HEALTH_PROBE_TIMEOUT_SECONDS` 与 `EA_HEALTH_PROBE_CACHE_TTL_SECONDS`，
 Phase 1.0 新增 10 项 `EA_MODEL_*` / `EA_AGENT_*` / `EA_DEV_IDENTITY_*`，
 Phase 1.1 新增 5 项 `EA_AUTH_*`，
-Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 项））：
+Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 项），
+Phase 2.0c 切片 C 新增 3 项 `EA_CHECKPOINTER_POOL_*`（2 项）/ `EA_SSE_KEEPALIVE_SECONDS`）：
 `EA_ENVIRONMENT`、`EA_ALLOW_REMOTE_HOSTS`、
 `EA_APP_NAME`、`EA_APP_VERSION`、`EA_HOST`、`EA_PORT`、`EA_API_PREFIX`、
 `EA_HEALTH_PREFIX`、`EA_LOG_LEVEL`、`EA_LOG_JSON`、`EA_CORS_ORIGINS`、
@@ -420,7 +431,8 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 `EA_AGENT_MAX_QUERY_LENGTH`、`EA_DEV_IDENTITY_TENANT_ID`、`EA_DEV_IDENTITY_USER_ID`、
 `EA_DEV_IDENTITY_ROLES`、`EA_AUTH_TOKEN_SECRET`、`EA_AUTH_TOKEN_TTL_SECONDS`、
 `EA_AUTH_TOKEN_ISSUER`、`EA_AUTH_PASSWORD_HASH_ITERATIONS`、
-`EA_AUTH_PASSWORD_MIN_LENGTH`。
+`EA_AUTH_PASSWORD_MIN_LENGTH`、`EA_CHECKPOINTER_POOL_MIN_SIZE`、
+`EA_CHECKPOINTER_POOL_MAX_SIZE`、`EA_SSE_KEEPALIVE_SECONDS`。
 
 **环境矩阵摘要**（三环境 = dev / testing / production）：
 `testing` **默认只允许连本机地址**（`127.0.0.1` / `localhost` / `::1`），
@@ -451,7 +463,7 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 `httpx`（版本约束 `>=0.29`）。
 **尚未引入**：`langfuse` / `pymilvus` / `minio` —— 随各自模块接入逐个落地。
 
-**当前对外端点**（七个）：
+**当前对外端点**（九个）：
 
 * `POST {EA_API_PREFIX}/agent/execute` —— 同步执行一次 Agent 交互，
   请求体只有 `query`（必填）与 `metadata`（可选），**不含任何身份字段**；
@@ -466,7 +478,14 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 * `POST {EA_API_PREFIX}/sessions/{session_id}/tasks` —— **创建任务**
   （Phase 2.0e：返回 **202** + `{request_id, task_id, session_id, status}`；
   同事务落「user 消息 + Task + Outbox 事件」；执行在 Worker 侧，
-  assistant 消息**带** `task_id` / `run_id`）。
+  assistant 消息**带** `task_id` / `run_id`）；
+* `GET {EA_API_PREFIX}/sessions/{session_id}/tasks/{task_id}/events` ——
+  **订阅任务事件流**（Phase 2.0c 切片 C：`text/event-stream`；
+  `id:` = `seq`、`event:` = 事件类型；支持 `Last-Event-ID` 断线重连补发；
+  不可见 → **404**）；
+* `POST {EA_API_PREFIX}/sessions/{session_id}/tasks/{task_id}/cancel` ——
+  **取消任务**（Phase 2.0c 切片 C：返回 **202** + `{request_id, task_id,
+  session_id, status}`；**幂等**；不可见 → **404**）。
 
 **会话相关端点一律不含身份字段** —— 租户与创建者由**服务端解析的身份**注入
 （与 `POST /agent/execute` 同一纪律）。
@@ -475,6 +494,9 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 消息 `task_id` / `run_id` **恒为 `NULL`**；`POST /sessions/{id}/tasks`
 （**异步**，经 Worker 执行）的 assistant 消息**必带** `task_id` / `run_id`
 （R3 生效；ADR-0041 D4）。
+
+**切片 C 的两个新端点只认 Bearer 头** —— **不用** `?token=` 传令牌
+（令牌进 URL → 进 Nginx access log → 泄漏；ADR-0042 D14）。
 
 错误契约见 [`docs/api/http-error-envelope.md`](docs/api/http-error-envelope.md)。
 
@@ -507,6 +529,8 @@ Phase 2.0b 切片 B 新增 13 项 `EA_RABBITMQ_*`（8 项）/ `EA_WORKER_*`（5 
 | Phase 1.2 | Session 与消息持久化 | [`docs/development/phase-1.2-session-persistence.md`](docs/development/phase-1.2-session-persistence.md) · [ADR-0039](docs/adr/0039-phase-1.2-session-persistence-and-message-persistence.md) |
 | Phase 2.0a | Phase 2 切片 A（Runtime 编排内核） | [`docs/development/phase-2.0a-runtime-orchestration.md`](docs/development/phase-2.0a-runtime-orchestration.md) · [ADR-0032](docs/adr/0032-runtime-orchestration-state-and-concurrency-contract.md) · [ADR-0033](docs/adr/0033-runtime-ports-session-and-error-contract.md) |
 | Phase 2.0b | Phase 2 切片 B（消息与执行） | [`docs/development/phase-2.0b-runtime-message-and-execution.md`](docs/development/phase-2.0b-runtime-message-and-execution.md) · [ADR-0034](docs/adr/0034-runtime-messaging-contract-and-queue-topology.md) |
+| Phase 2.0e | Phase 2 切片 E（接入层与配置发布） | [`docs/development/phase-2.0e-access-and-config-publication.md`](docs/development/phase-2.0e-access-and-config-publication.md) · [ADR-0041](docs/adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) |
+| Phase 2.0c | Phase 2 切片 C（流式与可观测）—— **✅ 已落地**（2026-12-07） | [`docs/development/phase-2.0c-streaming-and-observability.md`](docs/development/phase-2.0c-streaming-and-observability.md) · [ADR-0042](docs/adr/0042-phase-2-slice-c-streaming-and-observability.md) |
 | — | 阶段编号映射与 Phase 1 验收裁剪 | [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) |
 | — | CI 门禁与文档一致性守护 | [ADR-0028](docs/adr/0028-ci-gate-and-doc-consistency-guard.md) |
 | — | Phase 2 切片规划与技术选型 | [ADR-0029](docs/adr/0029-phase-2-slicing-and-key-choices.md) |

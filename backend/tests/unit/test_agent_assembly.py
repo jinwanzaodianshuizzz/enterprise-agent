@@ -14,6 +14,7 @@ from asgi_lifespan import LifespanManager
 from enterprise_agent.application import agent_runtime as 运行时模块
 from enterprise_agent.application.agent_runtime import (
     AgentRuntime,
+    assemble_agent_engine,
     assemble_agent_runtime,
 )
 from enterprise_agent.application.api.app import create_app
@@ -273,3 +274,72 @@ async def test_迭代上限等于最小值时可正常装配() -> None:
     组件 = await assemble_agent_runtime(_配置(agent_max_iterations=MIN_RECURSION_LIMIT))
 
     assert isinstance(组件.engine, AgentEngine)
+
+
+# --------------------------------------------------------------------------------------
+# 事件出口的装配（Phase 2.0c · 切片 C · EA-2C0-T03 / T04）
+# --------------------------------------------------------------------------------------
+
+
+class _记录事件出口:
+    """记录发布调用的假 ``EventPort``。"""
+
+    def __init__(self) -> None:
+        self.调用: list[tuple[str, str]] = []
+
+    async def publish(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: dict[str, object] | None,
+        run_id: str | None = None,
+    ) -> None:
+        """记录一次发布。"""
+        self.调用.append((event_type, str(payload)))
+
+
+@pytest.mark.asyncio
+async def test_装配时注入事件出口则图节点发模型调用事件(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """**装配层把 ``EventPort`` 传进图** —— 生产链路才真的产生 ``LLM_*`` 事件。
+
+    **回归守卫** —— 曾经出现过「构图参数加了、装配层没传」的空转：
+    参数形同虚设，只有单测注入才看得见事件，生产链路**永远不发**。
+    """
+    from enterprise_agent.harness.graph.executor import LangGraphExecutor
+    from enterprise_agent.shared.execution_context import ExecutionContext
+
+    from .._support.fakes import ScriptedChatModel
+
+    # **模型替身** —— 单元层不连真实模型（也不该发真实请求）。
+    monkeypatch.setattr(
+        运行时模块, "build_chat_model", lambda settings: ScriptedChatModel(回复=["答复"])
+    )
+
+    出口 = _记录事件出口()
+    引擎, _模型 = await assemble_agent_engine(_配置(), event_port=cast(Any, 出口))
+
+    运行器 = 引擎.graph_runner
+    assert isinstance(运行器, LangGraphExecutor)
+
+    await 运行器.invoke(
+        {
+            "tenant_id": "t-1",
+            "user_id": "u-1",
+            "roles": [],
+            "query": "问题",
+            "messages": [],
+            "final_answer": "",
+        },
+        context=ExecutionContext(
+            tenant_id="t-1",
+            user_id="u-1",
+            session_id="s-1",
+            task_id="task-1",
+            run_id="run-1",
+        ),
+        config={"configurable": {}},
+    )
+
+    assert [事件 for 事件, _ in 出口.调用] == ["LLM_STARTED", "LLM_COMPLETED"]

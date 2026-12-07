@@ -38,15 +38,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from enterprise_agent.application.agent_runtime import AgentRuntime, assemble_agent_runtime
 from enterprise_agent.infrastructure.config.settings import Settings
+from enterprise_agent.infrastructure.database.checkpointer import (
+    CheckpointerHandle,
+    create_checkpointer,
+)
+from enterprise_agent.infrastructure.database.engine import psycopg_dsn
 from enterprise_agent.infrastructure.database.session import transaction
 from enterprise_agent.infrastructure.lifecycle import ResourceManager
 from enterprise_agent.infrastructure.logging.setup import configure_logging
+from enterprise_agent.infrastructure.redis.pubsub import RedisEventBus
 from enterprise_agent.infrastructure.resource_sets import (
     ProcessRole,
     build_resources,
     find_database_resource,
     find_rabbitmq_resource,
+    find_redis_resource,
 )
+from enterprise_agent.runtime.event.manager import EventManager
 from enterprise_agent.runtime.worker.models import WorkerStatus
 from enterprise_agent.runtime.worker.repository import WorkerRepository
 
@@ -154,16 +162,50 @@ async def run_worker(settings: Settings) -> None:
 
     #: Agent 运行时 —— 装配失败时为 ``None``（释放路径要判空）。
     agent_runtime: AgentRuntime | None = None
+    #: Checkpointer 句柄 —— 装配失败时为 ``None``（释放路径要判空）。
+    checkpointer: CheckpointerHandle | None = None
 
     await manager.start_all()
     try:
         database = find_database_resource(resources)
         rabbitmq = find_rabbitmq_resource(resources)
+        redis = find_redis_resource(resources)
+
+        # —— **事件总线与事件出口**（Phase 2.0c · 切片 C · ADR-0042 D4/D7）——
+        #
+        # **Redis 未启用时总线不存在** —— 事件**照落 PG**（事实来源不受影响），
+        # 只是失去实时性；取消感知退化为「只靠周期性查 PG 兜底」。
+        event_bus = (
+            RedisEventBus(redis.client) if redis.configured else None
+        )
+        # **同一个 EventManager 实例**供引擎与 Worker 共用 ——
+        # 图节点的 ``LLM_*`` 与 Worker 的生命周期事件进的是**同一条
+        # 事件流水**（同一个 Task 内的同一个 ``seq`` 序列）。
+        event_port = EventManager(
+            session_factory=database.session_factory,
+            notifier=event_bus,
+        )
+
+        # —— **Checkpointer**（Phase 2.0c · 切片 C · ADR-0042 D11）——
+        #
+        # **只在 Worker 进程装配** —— API 进程不跑图，装了只是白占连接。
+        # 数据库未配置时**不装配**（没有连接串就无从建池）。
+        if settings.database_url is not None:
+            checkpointer = await create_checkpointer(
+                psycopg_dsn(settings.database_url.get_secret_value()),
+                min_size=settings.checkpointer_pool_min_size,
+                max_size=settings.checkpointer_pool_max_size,
+            )
 
         # **复用 API 侧的 Agent 运行时装配** —— 构图与编译只有**一份**实现
         # （两处各写一份 = 两处会漂移的副本）。
         agent_runtime = await assemble_agent_runtime(
-            settings, session_factory=database.session_factory
+            settings,
+            session_factory=database.session_factory,
+            checkpointer=checkpointer,
+            # **图节点的事件出口** —— 不传则生产链路上**永远不会**
+            # 产生模型调用事件（ADR-0042 D4）。
+            event_port=event_port,
         )
 
         components = await assemble_worker_components(
@@ -172,6 +214,9 @@ async def run_worker(settings: Settings) -> None:
             rabbitmq=rabbitmq,
             executor=AgentEngineExecutor(agent_runtime.engine),
             options=options,
+            redis=redis,
+            checkpointer=checkpointer,
+            events=event_port,
         )
 
         await declare_topology(components.consume_channel, settings)
@@ -224,6 +269,10 @@ async def run_worker(settings: Settings) -> None:
         # **释放模型客户端** —— 它的 HTTP 连接池挂在进程上。
         if agent_runtime is not None:
             await agent_runtime.chat_model.aclose()
+        # **释放 Checkpointer 的连接池** —— 它是**独立**的池
+        # （不归数据库资源管），不关就会泄漏连接。
+        if checkpointer is not None:
+            await checkpointer.close()
         await manager.stop_all()
 
 

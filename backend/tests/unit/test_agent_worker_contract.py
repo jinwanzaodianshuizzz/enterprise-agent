@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -36,15 +37,20 @@ from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.run.models import RunStatus
 from enterprise_agent.runtime.scopes import SessionScope
 from enterprise_agent.runtime.task.manager import TaskManager
+from enterprise_agent.runtime.task.models import TaskStatus
 from enterprise_agent.runtime.task.repository import TaskRepository
 from enterprise_agent.runtime.worker.lease_manager import LeaseManager
 
 from .._support.worker_fakes import (
+    FakeCheckpointCoordinator,
+    FakeCheckpointReader,
+    FakeEventPort,
     FakeExecutor,
     FakeLeaseManager,
     FakeMessageManager,
     FakeRunManager,
     FakeScope,
+    FakeSessionRepository,
     FakeTaskManager,
     FakeTaskRepository,
     make_lease_grant,
@@ -105,17 +111,24 @@ def _导入的模块名(模块: ast.Module) -> list[str]:
     return 名字列表
 
 
-def test_组合层零Checkpointer实现导入() -> None:
-    """``apps/`` 下**零** Checkpointer **实现**的 import（切片 B 不接 Checkpointer）。
+#: **允许**在组合层 import 的 Checkpointer **实现**模块。
+#:
+#: **切片 C 起放宽**（ADR-0042 D13）—— 接 Checkpointer 是本切片的
+#: 交付物之一，守卫的价值是「**约束接的方式**」，不是「禁止接」。
+#: 唯一合法的实现归属是 ``infrastructure/database/checkpointer.py``
+#: （SDK 归属表规则五同步收窄）。
+_允许的Checkpointer实现 = ("enterprise_agent.infrastructure.database.checkpointer",)
 
-    Checkpointer 属**切片 C**；这一票若偷偷接上，验收项 A9
-    「Worker 不接 Checkpointer、不写 ``execution_checkpoint_ref``」
-    就名存实亡。
 
-    **只拦「实现」不拦「Runtime 的引用协调器」** ——
-    ``enterprise_agent.runtime.checkpoint.coordinator`` 是 Runtime 侧的
-    **引用登记**协调器（切片 C 才真正用它登记 Checkpoint 引用），
-    它**不是** Checkpointer 实现；组合层装配它不构成「接了 Checkpointer」。
+def test_组合层只用受限路径的Checkpointer实现() -> None:
+    """组合层 import Checkpointer **实现**时，只能走**登记过的归属路径**。
+
+    **切片 C 起放宽**（ADR-0042 D13）—— 原文是「组合层零 Checkpointer
+    实现导入」，那是**切片 B 期间**的临时约束；切片 C 就是要接它。
+
+    **约束没有消失，只是换了形状** —— 仍然是「组合层不碰实现」：
+    实现只在 ``infrastructure/database/`` 里（SDK 归属表规则五），
+    组合层 import 的是**我们的适配器**，不是上游的包。
     """
     违例 = [
         f"{路径.relative_to(组合层目录)}: {名字}"
@@ -126,15 +139,30 @@ def test_组合层零Checkpointer实现导入() -> None:
         or 名字.startswith("checkpointer")
     ]
 
-    assert 违例 == [], f"组合层出现了 Checkpointer 实现导入：{违例}"
+    assert 违例 == [], f"组合层直接 import 了 Checkpointer 实现：{违例}"
 
 
-def test_Worker包零Checkpoint引用导入() -> None:
-    """``apps/agent_worker/`` 下**零** ``runtime.checkpoint`` 的 import。
+#: **允许** ``apps/agent_worker/`` import 的 Checkpoint 相关模块。
+#:
+#: ① ``runtime.checkpoint.coordinator`` —— **受控入口**（登记引用）；
+#: ② ``infrastructure.database.checkpointer`` —— **本工程的适配器**
+#: （建池、建表），**不是**上游的实现包。
+#:
+#: **仍禁止**：``runtime.checkpoint.repository``（绕过受控入口）
+#: 与任何上游实现包。
+_允许的WorkerCheckpoint导入 = (
+    "enterprise_agent.runtime.checkpoint.coordinator",
+    "enterprise_agent.infrastructure.database.checkpointer",
+)
 
-    **比上一条更严** —— Worker 进程**连引用协调器都不该碰**：
-    规格 §9.5 / D12 明确「切片 B 不接 Checkpointer、不写
-    ``execution_checkpoint_ref``」。
+
+def test_Worker包只经协调器碰Checkpoint() -> None:
+    """``apps/agent_worker/`` 允许 import **协调器**，仍禁止**仓储**。
+
+    **切片 C 起放宽**（ADR-0042 D13）—— Worker 要登记 Checkpoint 引用，
+    入口是 ``runtime.checkpoint.coordinator``（受控入口）；
+    **仍禁止** ``runtime.checkpoint.repository`` ——
+    Worker 绕过协调器直接摸仓储就破坏了「受控入口」这条边界。
     """
     违例 = [
         f"{路径.relative_to(组合层目录)}: {名字}"
@@ -142,9 +170,10 @@ def test_Worker包零Checkpoint引用导入() -> None:
         if 路径.is_relative_to(组合层目录 / "agent_worker")
         for 名字 in _导入的模块名(模块)
         if "checkpoint" in 名字.lower()
+        and 名字 not in _允许的WorkerCheckpoint导入
     ]
 
-    assert 违例 == [], f"Worker 包出现了 Checkpoint 相关导入：{违例}"
+    assert 违例 == [], f"Worker 包出现了越界的 Checkpoint 导入：{违例}"
 
 
 # --------------------------------------------------------------------------------------
@@ -184,6 +213,8 @@ def _装配(
     执行异常: Exception | None = None,
     推进异常: Exception | None = None,
     消息异常: Exception | None = None,
+    检查点读取: Any = None,
+    引用协调器: Any = None,
 ) -> tuple[TaskDispatchHandler, dict[str, Any]]:
     """装配一个处理器与它依赖的替身。
 
@@ -196,6 +227,8 @@ def _装配(
     租约编排器 = FakeLeaseManager(grant=make_lease_grant(), valid=租约有效)
     执行器 = FakeExecutor(error=执行异常)
     消息编排器 = FakeMessageManager(error=消息异常)
+    事件出口 = FakeEventPort()
+    会话仓储 = FakeSessionRepository()
     选项 = WorkerOptions(instance_id="test-worker")
     写作用域 = FakeScope()
 
@@ -209,6 +242,10 @@ def _装配(
         read_scope=cast(SessionScope, FakeScope()),
         options=选项,
         messages=cast(MessageManager, 消息编排器),
+        events=cast(Any, 事件出口),
+        sessions=cast(Any, 会话仓储),
+        checkpointer=检查点读取,
+        checkpoints=引用协调器,
     )
     替身 = {
         "run_manager": run编排器,
@@ -216,6 +253,8 @@ def _装配(
         "lease_manager": 租约编排器,
         "executor": 执行器,
         "messages": 消息编排器,
+        "events": 事件出口,
+        "sessions": 会话仓储,
         "write_scope": 写作用域,
     }
     return 处理器, 替身
@@ -632,3 +671,163 @@ async def test_消费循环收到停机信号即退出() -> None:
     停机.set()
 
     await asyncio.wait_for(循环.run(stop=停机), timeout=5)
+
+
+# --------------------------------------------------------------------------------------
+# 生命周期事件与取消（Phase 2.0c · 切片 C · EA-2C0-T04 / T06）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_执行成功后按序发布生命周期事件() -> None:
+    """执行成功 → ``TASK_STARTED`` → ``MESSAGE_COMPLETED`` → ``TASK_COMPLETED``。
+
+    **``MESSAGE_COMPLETED`` 在 assistant 消息落库之后**（裁决 D2）——
+    前端收到即回源重拉能拉到完整消息。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    事件序列 = [调用["event_type"] for 调用 in 替身["events"].publish_calls]
+    assert 事件序列 == ["TASK_STARTED", "MESSAGE_COMPLETED", "TASK_COMPLETED"]
+    # **载荷带完整答案** —— 前端据此即时渲染。
+    完成 = 替身["events"].publish_calls[1]
+    assert 完成["payload"]["content"] == "测试答复"
+
+
+@pytest.mark.asyncio
+async def test_消息落库失败时发ERROR而不是MESSAGE_COMPLETED() -> None:
+    """assistant 消息落库失败 → **不发** ``MESSAGE_COMPLETED``，改发 ``ERROR``。
+
+    半截答案不得被当作完成（裁决 D2 / 规格 D20）。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(
+        任务=任务, run=run, 消息异常=RuntimeError("消息表炸了")
+    )
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    事件序列 = [调用["event_type"] for 调用 in 替身["events"].publish_calls]
+    assert "MESSAGE_COMPLETED" not in 事件序列
+    assert "ERROR" in 事件序列
+    assert "TASK_COMPLETED" in 事件序列
+
+
+@pytest.mark.asyncio
+async def test_执行失败时发TASK_FAILED() -> None:
+    """执行失败 → 发 ``TASK_FAILED``，载荷带**脱敏后**的错误分类。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(
+        任务=任务, run=run, 执行异常=RuntimeError("模型炸了")
+    )
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    事件序列 = [调用["event_type"] for 调用 in 替身["events"].publish_calls]
+    assert 事件序列 == ["TASK_STARTED", "TASK_FAILED"]
+    失败 = 替身["events"].publish_calls[-1]
+    assert 失败["payload"]["error_code"] == "INTERNAL_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_发布事件失败不影响执行结果() -> None:
+    """事件发布失败 → **执行照常成功**（事件是观测数据，规格 D1）。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+    替身["events"].error = RuntimeError("事件表炸了")
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 替身["task_manager"].transition_calls[-1]["to_status"] == "SUCCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_取消后不落assistant消息也不发MESSAGE_COMPLETED() -> None:
+    """执行中取消 → Task 转 ``CANCELLED`` + 发 ``TASK_CANCELLED``。
+
+    **不发** ``MESSAGE_COMPLETED``、**不落** assistant 消息（规格 §12.4）。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    处理器, 替身 = _装配(任务=任务, run=run)
+    # **执行要慢到取消感知来得及生效** —— 单元层不跑真模型，
+    # 只能靠这个延迟把「执行中」这个窗口造出来。
+    替身["executor"].delay_seconds = 5.0
+    # **同一个 Task 行**（标识符不变）—— 状态改成「已请求取消」。
+    任务仓储 = cast(FakeTaskRepository, 处理器._tasks)
+    任务仓储.tasks[任务.id] = dataclasses.replace(
+        任务, status=TaskStatus.CANCEL_REQUESTED.value
+    )
+    替身["task_manager"].transition_calls.clear()
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    # **轮询兜底**：Worker 周期查 PG 发现 ``CANCEL_REQUESTED``。
+    for _ in range(30):
+        await asyncio.sleep(0.05)
+        if any(
+            调用["to_status"] == "CANCELLED"
+            for 调用 in 替身["task_manager"].transition_calls
+        ):
+            break
+
+    状态序列 = [调用["to_status"] for 调用 in 替身["task_manager"].transition_calls]
+    assert "CANCELLED" in 状态序列
+    assert 替身["messages"].append_calls == [], "取消后不得落 assistant 消息"
+    事件序列 = [调用["event_type"] for 调用 in 替身["events"].publish_calls]
+    assert "MESSAGE_COMPLETED" not in 事件序列
+    assert "TASK_CANCELLED" in 事件序列
+
+
+@pytest.mark.asyncio
+async def test_登记的引用用的是会话的线程标识() -> None:
+    """登记的 ``thread_id`` **等于** ``agent_session.thread_id``（验收 A17）。
+
+    **为什么关键** —— ``thread_id`` 是 Checkpointer 的**寻址键**；
+    登记的线程与实际存 checkpoint 的线程不一致，恢复时就会**读不到**
+    （基线 §5.3「恢复时以 Checkpointer 中实际可用的状态为准」）。
+    """
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    读取口 = FakeCheckpointReader(checkpoint_id="cp-42")
+    协调器 = FakeCheckpointCoordinator()
+    处理器, 替身 = _装配(
+        任务=任务, run=run, 检查点读取=读取口, 引用协调器=协调器
+    )
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert len(协调器.register_calls) == 1, "应登记一条引用"
+    登记 = 协调器.register_calls[0]
+    # —— 线程标识取自**会话行**，不是 Task ID、也不是 Run ID ——
+    assert 登记["thread_id"] == str(替身["sessions"].thread_id)
+    # —— **登记的是「读回来的那个」checkpoint id** ——
+    assert 登记["checkpoint_id"] == "cp-42"
+    assert 登记["task_id"] == str(任务.id)
+    assert 登记["run_id"] == str(run.id)
+
+
+@pytest.mark.asyncio
+async def test_失权后不登记Checkpoint引用() -> None:
+    """失权 → **不登记**引用（过期 Worker 不得产生有效副作用；CLAUDE.md §5.9）。"""
+    任务 = make_task_record()
+    run = make_run_record(task_id=任务.id, tenant_id=任务.tenant_id)
+    协调器 = FakeCheckpointCoordinator()
+    处理器, _替身 = _装配(
+        任务=任务,
+        run=run,
+        租约有效=False,
+        检查点读取=FakeCheckpointReader(),
+        引用协调器=协调器,
+    )
+
+    await 处理器(_消息(_契约(任务.id).model_dump_json()))
+
+    assert 协调器.register_calls == []
