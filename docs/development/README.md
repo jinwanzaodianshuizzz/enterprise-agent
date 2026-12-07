@@ -130,6 +130,24 @@ Agent Worker 消费循环与进程入口、13 项 `EA_RABBITMQ_*` / `EA_WORKER_*
 [`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)
 与同目录票据。
 
+**切片 B 的 P0 修复（2026-12-07）** —— 切片 C 收官推送后，CI ③ 依赖阶段在切片 B 的
+验收用例 `test_重复投递只建一条Run且只执行一次` 上**红灯**（Task 永远停在 `RUNNING`）。
+根因是**两处独立的并发缺陷**，都在 Worker 租约这一层：
+
+1. **抢占作用域画宽了** —— `acquire()` 无条件作废同 Task/Run 上的既有租约，
+   于是重复投递时**败者毁掉胜者的租约**，双方都不写终态。已收窄为
+   **只作废别的 Run 上的遗留租约**；同 Run 的竞争由 **Run 状态机**仲裁。
+2. **Worker 行登记非幂等** —— `ensure_worker()` 无 SAVEPOINT，并发登记时裸
+   `IntegrityError` 逃出 → 消息被 reject 进死信 → **Task 丢失**。已改为
+   「先查 → SAVEPOINT 内插入 → 撞约束读回既有行」，与 `RunManager.ensure_run` 同构。
+
+架构裁决见
+[ADR-0043](../adr/0043-worker-lease-preemption-scope-and-idempotent-registration.md)
+（**D1 ~ D4**），实施记录见
+[`phase-2.0b-runtime-message-and-execution.md`](./phase-2.0b-runtime-message-and-execution.md)
+§19.1。**两条回归用例均经变异检验**（回退修复即红、恢复即绿）——
+重复投递的并发窗口是概率性的，串行跑绿不能证明修复成立。
+
 **切片 B 的边界** —— **不接 Checkpointer**、**不做 SSE / Event Manager**（属切片 C）、
 **不做恢复扫描与投递退避重试**（属切片 D）；切片 B 让「消息能可靠地从库里
 投到队列、再被 Worker 领走执行」这条链路**首次闭合**，但**对外**还没有

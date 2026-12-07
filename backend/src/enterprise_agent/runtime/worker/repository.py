@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
@@ -259,33 +259,41 @@ class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
         )
         return affected_rows(result) == 1
 
-    async def list_active_by_task(
+    async def list_preemptable_by_task(
         self,
         session: AsyncSession,
         *,
         task_id: uuid.UUID,
-        run_id: uuid.UUID | None = None,
+        current_run_id: uuid.UUID | None,
     ) -> list[WorkerLeaseRecord]:
-        """列出某个 Task（或某个 Run）的**未释放**租约。
+        """列出同一 Task 上**可被本次申请作废**的活跃租约。
 
-        **用途** —— 「抢占」时把**前任持有者**的租约作废：
-        新持有者进场时，旧持有者的租约若仍然有效，它就**还能写状态**
-        （规格 §10.3 的等价判据就断了）。
+        **判据 = 「是不是同一次执行的竞争者」** —— 同一个 Run 上的多条
+        租约是**竞争**关系（谁执行由 Run 状态机的条件更新裁决，规格 §9.4），
+        **不可作废**；属于**别的 Run**（或未绑定 Run）的租约是**前任 attempt
+        的遗留**，新 attempt 接管该 Task 时必须作废（规格 §10.3）。
 
-        **``run_id`` 为 ``None`` 时只按 Task 过滤** —— 调用方不知道
-        Run 时（还没建 Run 的场合）用这个口径。
+        **``current_run_id`` 为 ``None``** —— 调用方是**整个 Task 的接管**
+        （尚未绑定具体 Run），该 Task 上的全部活跃租约都作废。
 
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :param task_id: 被占用的 Task。
-        :param run_id: 被占用的 Run；``None`` 时不按 Run 过滤。
+        :param current_run_id: 本次占用的 Run；``None`` 表示 Task 级接管。
         :return: 租约记录列表。
         """
         conditions = [
             WorkerLease.task_id == task_id,
             WorkerLease.released_at.is_(None),
         ]
-        if run_id is not None:
-            conditions.append(WorkerLease.run_id == run_id)
+        if current_run_id is not None:
+            # 同 Run 的租约**保留**（竞争关系，仲裁点是 Run 状态机）；
+            # 其余（别的 Run / 未绑定 Run）**可作废**（接管语义）。
+            conditions.append(
+                or_(
+                    WorkerLease.run_id.is_(None),
+                    WorkerLease.run_id != current_run_id,
+                )
+            )
         result = await session.execute(select(WorkerLease).where(*conditions))
         return [_to_lease_record(obj) for obj in result.scalars().all()]
 

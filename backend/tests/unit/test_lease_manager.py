@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.runtime.worker.lease_manager import (
@@ -39,6 +40,7 @@ def _租约记录(
     *,
     lease_id: uuid.UUID | None = None,
     worker_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
     fencing_token: int = 1,
     expires_at: datetime | None = None,
     released_at: datetime | None = None,
@@ -49,7 +51,7 @@ def _租约记录(
         tenant_id=uuid.uuid4(),
         worker_id=worker_id or uuid.uuid4(),
         task_id=uuid.uuid4(),
-        run_id=None,
+        run_id=run_id,
         fencing_token=fencing_token,
         heartbeat_at=datetime.now(UTC),
         expires_at=expires_at or (datetime.now(UTC) + timedelta(minutes=1)),
@@ -114,33 +116,84 @@ class 假租约仓储:
         """返回空列表。"""
         return []
 
-    async def list_active_by_task(
+    async def list_preemptable_by_task(
         self,
         session: AsyncSession,
         *,
         task_id: uuid.UUID,
-        run_id: uuid.UUID | None = None,
+        current_run_id: uuid.UUID | None,
     ) -> list[WorkerLeaseRecord]:
-        """返回预置的「既有活跃租约」—— 模拟被抢占的前任持有者。"""
-        return list(self.既有活跃租约)
+        """返回**可被作废**的既有活跃租约 —— 按生产的同一口径筛选。
+
+        **筛选口径与生产一致** —— ``current_run_id`` 给定时，**同 Run 的
+        租约不在作废范围内**（竞争关系，由 Run 状态机仲裁）。
+        """
+        if current_run_id is None:
+            return list(self.既有活跃租约)
+        return [
+            记录
+            for 记录 in self.既有活跃租约
+            if 记录.run_id is None or 记录.run_id != current_run_id
+        ]
+
+
+class _假诊断:
+    """假 psycopg 诊断 —— 只带 ``constraint_name``。"""
+
+    def __init__(self, constraint_name: str) -> None:
+        self.constraint_name = constraint_name
+
+
+class _假驱动异常(Exception):
+    """模拟 psycopg 的驱动异常 —— 带 ``diag.constraint_name``。
+
+    **为什么需要它** —— ``is_unique_violation`` 靠
+    ``exc.orig.diag.constraint_name`` 判定「撞的正是哪条唯一约束」；
+    没有它，幂等登记的分支就走不到。
+    """
+
+    def __init__(self, constraint_name: str) -> None:
+        super().__init__(constraint_name)
+        self.diag = _假诊断(constraint_name)
 
 
 class 假worker仓储:
-    """假 Worker 仓储 —— 按实例标识建 / 找。"""
+    """假 Worker 仓储 —— 按实例标识建 / 找。
+
+    **``撞约束`` 模拟并发登记** —— 另一个请求刚建过同一 ``instance_id``，
+    本次 INSERT 撞 ``worker_instance_id_key`` 唯一约束。
+    """
 
     def __init__(self) -> None:
         self.已建: list[str] = []
+        #: 撞唯一约束时抛出的约束名；``None`` 表示不撞。
+        self.撞约束: str | None = None
+        #: 撞约束后「再查一次」读回的 Worker 行。
+        self.读回行: object | None = None
+        #: **第一次** ``find_by_instance_id`` 返回 ``None`` —— 模拟并发窗口：
+        #: 先查未命中 → 插入 → 撞唯一约束 → 再查命中。
+        self.先查未命中 = False
+        self.已查过 = False
 
     async def find_by_instance_id(
         self, session: AsyncSession, instance_id: str
     ) -> object | None:
-        """已建过就返回同一个 Worker 行。"""
+        """已建过就返回同一个 Worker 行（``读回行`` 优先）。"""
+        if self.先查未命中 and not self.已查过:
+            self.已查过 = True
+            return None
         if instance_id not in self.已建:
             return None
+        if self.读回行 is not None:
+            return self.读回行
         return 假Worker(id=uuid.uuid4())
 
     async def create(self, session: AsyncSession, **kwargs: object) -> object:
-        """记录一次创建。"""
+        """记录一次创建；``撞约束`` 非空时抛唯一约束冲突。"""
+        if self.撞约束 is not None:
+            raise IntegrityError(
+                "INSERT", {}, _假驱动异常(self.撞约束)
+            )
         self.已建.append(str(kwargs["instance_id"]))
         return 假Worker(id=uuid.uuid4())
 
@@ -157,9 +210,41 @@ async def _假令牌(session: AsyncSession) -> int:
     return 42
 
 
+class _假保存点:
+    """假 SAVEPOINT —— 记录进出，**不吞异常**。
+
+    **为什么需要它** —— ``ensure_worker`` 的幂等登记把 INSERT 放进
+    ``session.begin_nested()``（SAVEPOINT）—— 单元层不连数据库，
+    但必须提供**同形的形状**，否则那条路径根本走不到。
+    """
+
+    def __init__(self, 会话: _假会话) -> None:
+        self._会话 = 会话
+
+    async def __aenter__(self) -> None:
+        """进入保存点 —— 记录一次。"""
+        self._会话.保存点深度 += 1
+
+    async def __aexit__(self, exc_type: object, *exc_info: object) -> bool:
+        """退出保存点 —— 异常时记回滚，**不吞异常**。"""
+        self._会话.保存点深度 -= 1
+        return False
+
+
+class _假会话:
+    """假会话 —— 只提供 SAVEPOINT 入口。"""
+
+    def __init__(self) -> None:
+        self.保存点深度 = 0
+
+    def begin_nested(self) -> _假保存点:
+        """开启一个保存点（与 ``AsyncSession.begin_nested`` 同形）。"""
+        return _假保存点(self)
+
+
 def _会话() -> AsyncSession:
     """假会话 —— 管理器**不开事务**，会话内容对编排逻辑无影响。"""
-    return cast(AsyncSession, None)
+    return cast(AsyncSession, _假会话())
 
 
 def _管理器(
@@ -256,6 +341,83 @@ async def test_既无身份也无worker行时报错() -> None:
         )
 
     assert "worker_id" in str(异常.value)
+
+
+@pytest.mark.asyncio
+async def test_申请租约不作废同一Run上的他人租约() -> None:
+    """**同一 Run 上的租约不被作废** —— 那是竞争，由 Run 状态机仲裁。
+
+    **为什么必须这样** —— 同一条消息被重复投递时，两个 Worker 会同时申请
+    同一个 Run 的租约。若这里作废对方的租约，**败者会废掉胜者的租约** ——
+    胜者随后「执行前租约已失效」而放弃回写，**双方都不写终态**，
+    Task 永久卡在 RUNNING。
+    """
+    仓储 = 假租约仓储()
+    同Run租约 = _租约记录(run_id=uuid.uuid4())
+    仓储.既有活跃租约 = [同Run租约]
+    管理器 = _管理器(仓储, 假worker仓储())
+
+    await 管理器.acquire(
+        _会话(),
+        tenant_id=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        run_id=同Run租约.run_id,
+        ttl_seconds=60.0,
+        worker_id=uuid.uuid4(),
+    )
+
+    assert 仓储.已作废 == [], "同一 Run 上的租约不得被作废"
+
+
+@pytest.mark.asyncio
+async def test_申请租约作废别的Run上的遗留租约() -> None:
+    """**别的 Run 上的遗留租约被作废** —— 那是接管，前任必须立即失权。
+
+    **为什么必须这样** —— 新 attempt 接管该 Task 时，前任 attempt 的
+    租约若仍然有效，它就**还能写状态** —— 「被抢占即失权」这条等价判据
+    （规格 §10.3）当场断掉。
+    """
+    仓储 = 假租约仓储()
+    本次Run = uuid.uuid4()
+    遗留租约 = _租约记录(run_id=uuid.uuid4())
+    仓储.既有活跃租约 = [遗留租约]
+    管理器 = _管理器(仓储, 假worker仓储())
+
+    await 管理器.acquire(
+        _会话(),
+        tenant_id=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        run_id=本次Run,
+        ttl_seconds=60.0,
+        worker_id=uuid.uuid4(),
+    )
+
+    assert 仓储.已作废 == [遗留租约.id], "别的 Run 上的遗留租约必须被作废"
+
+
+@pytest.mark.asyncio
+async def test_并发登记worker行读回既有行() -> None:
+    """**并发登记 Worker 行撞唯一约束** → 读回既有行，不抛异常。
+
+    **为什么必须这样** —— 同一进程可能并发申请租约（重复投递时两个消息
+    同时到达），两个协程都会「查不到 → 建一行」。裸 ``IntegrityError``
+    逃出去会让**整条消息被 reject 进死信队列** —— Task 就此丢失。
+    """
+    workers = 假worker仓储()
+    workers.撞约束 = "worker_instance_id_key"
+    workers.先查未命中 = True
+    workers.已建 = ["worker-1"]
+    既有行 = 假Worker(id=uuid.uuid4())
+    workers.读回行 = 既有行
+    管理器 = _管理器(
+        假租约仓储(),
+        workers,
+        identity=WorkerIdentity(pool_type="agent", instance_id="worker-1"),
+    )
+
+    行标识 = await 管理器.ensure_worker(_会话())
+
+    assert 行标识 == 既有行.id, "撞约束后必须读回既有 Worker 行"
 
 
 # --------------------------------------------------------------------------------------

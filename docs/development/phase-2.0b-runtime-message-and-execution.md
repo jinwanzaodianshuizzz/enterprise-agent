@@ -409,6 +409,15 @@ release(lease_id, fencing_token)
 **失权判定** —— `renew` 返回 `False` 即：**租约已被释放、被抢占、或已过期**
 （`expires_at` 已过）。Worker 收到 `False` 必须**立刻停止执行**并**放弃后续写入**。
 
+> **修订（2026-12-07 · ADR-0043 D1）** —— 「**被抢占**」的作用面收窄为
+> **同一 Task 的不同 attempt**：申请租约时**只作废别的 Run 上的遗留租约**，
+> **同一个 Run 上的租约一律不作废** —— 那是**竞争**，仲裁者是 Run 状态机的
+> 条件更新（§9.4「闸门就是 Run 状态机本身」）。原实现无条件作废同 Task/Run 上的
+> 既有租约，导致重复投递时**败者毁掉胜者的租约**，双方都不写终态、Task 永久
+> 卡在 `RUNNING`。**跨 attempt 的接管语义不变** —— 前任 attempt 的租约仍被作废，
+> A8 验收项继续成立。详见文末「修订」段与
+> [ADR-0043](../adr/0043-worker-lease-preemption-scope-and-idempotent-registration.md)。
+
 ### 10.3 状态写入的执行权校验（D6 · 不改 Schema）
 
 CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生有效的执行副作用**」。
@@ -740,3 +749,47 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
   执行的助手消息」、**生效时点 = 切片 E**；ADR-0038 D6 ~ D7 的契约本身不变。
 - **实施时需要重点看的三处** —— D3（publish 与标记同事务的取舍）、
   D6（状态写入的执行权校验不靠 Schema）、D13（登记前同样校验租约有效性）。
+
+---
+
+## 19. 修订
+
+### 19.1 租约抢占作用域收窄 + Worker 行登记幂等（2026-12-07 · ADR-0043）
+
+**来源** —— 切片 C 收官后推送，CI ③ 依赖阶段在切片 B 的验收用例
+`tests/integration/rabbitmq/test_agent_worker.py::test_重复投递只建一条Run且只执行一次`
+上红灯 —— 该用例在「等待终态」处超时（Task 永远停在 `RUNNING`）。
+
+**根因** —— 两处独立的并发缺陷，都在 Worker 租约这一层：
+
+| # | 缺陷 | 后果 | 修复 |
+|---|---|---|---|
+| 1 | `acquire()` 在申请阶段**无条件作废**同 Task/Run 上的既有租约 | 重复投递时**败者毁掉胜者的租约** → 胜者「执行前租约已失效」放弃回写，**双方都不写终态** | 抢占只作用于**别的 Run** 上的遗留租约；同 Run 的竞争由 **Run 状态机**仲裁（§9.4） |
+| 2 | `ensure_worker()` 是「先查 → 未命中就建」且**无 SAVEPOINT** | 并发登记撞 `worker_instance_id_key` → 裸 `IntegrityError` 逃出 → 消息被 reject 进死信 → **Task 丢失** | 改为「先查 → **SAVEPOINT 内**插入 → 撞约束**读回既有行**」，与 `RunManager.ensure_run`（ADR-0033 D3）同构 |
+
+**实施落点** ——
+
+- `runtime/worker/lease_manager.py` —— 抢占作用域收窄 + `ensure_worker` 幂等登记；
+- `runtime/worker/repository.py` —— 新增 `list_preemptable_by_task`；
+- `LeaseGrant` 新增 `run_id` 字段（租约凭证要能回答「我占的是哪个 Run」）。
+
+**不改 Schema** —— `worker_lease` 与 `worker` 两张表的 DDL 一字未动。
+
+**验证 —— 变异检验是这次的关键** —— 重复投递的并发窗口本身是**概率性**的
+（本地约 1/8 复现），「串行跑绿」**不能**证明修复成立。因此：
+
+- 两条回归用例各做一次**变异检验**：把修复回退到缺陷形态后，用例**必须变红**；
+  恢复后必须变绿。已实测通过 —— 缺陷一形态下
+  `test_同一Run上后到者申请租约不作废先到者` 红（先到者的租约被作废），
+  缺陷二形态下 `test_并发登记worker行只建一行` 红（一方拿不到 Worker 行）。
+- 真并发用例用**两个独立会话**（`concurrent_sessions` 夹具）且**先后提交** ——
+  未提交的租约对另一个事务不可见（READ COMMITTED），那种并发窗口**复现不出**缺陷一。
+
+**架构裁决** —— [ADR-0043](../adr/0043-worker-lease-preemption-scope-and-idempotent-registration.md)
+（Accepted）：D1 抢占作用域、D2 执行权仲裁者唯一是 Run 状态机、D3 登记幂等口径、
+D4 幂等键是 `instance_id` 而非进程实例。
+
+**规格 §10.3 的收敛机制本身不变** —— 状态迁移非法 → 状态机拒绝，仍是
+「旧 Worker 写入被拒」的最终保障；本次修的是**竞争场景下胜者的执行权凭证
+被误毁**这一更前置的问题。
+

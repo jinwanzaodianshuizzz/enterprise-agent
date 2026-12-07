@@ -40,8 +40,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from enterprise_agent.infrastructure.database.orm import unique_constraint_name
+from enterprise_agent.infrastructure.database.repository import is_unique_violation
 from enterprise_agent.runtime.worker.repository import (
     WorkerLeaseRecord,
     WorkerLeaseRepository,
@@ -50,6 +53,12 @@ from enterprise_agent.runtime.worker.repository import (
 )
 
 __all__ = ["LeaseGrant", "LeaseManager", "WorkerIdentity"]
+
+#: ``worker.instance_id`` 的唯一约束名 —— 撞它才算「同一个 Worker 行」。
+#:
+#: **由 ORM 的命名函数拼出**，不写死字符串 —— 约束名是 DDL 与 ORM 的共同
+#: 事实，改名要两边一起改（ADR-0023 D6 的「约束名逐字对齐」）。
+_WORKER_INSTANCE_UNIQUE = unique_constraint_name("worker", "instance_id")
 
 
 @dataclass(frozen=True)
@@ -81,12 +90,14 @@ class LeaseGrant:
     :param fencing_token: 租约代次令牌 —— 写入 Runtime 状态时必须携带。
     :param worker_id: 持有者 Worker 行标识。
     :param expires_at: 租约到期时刻。
+    :param run_id: 本次占用的 Run；``None`` 表示**整个 Task 的接管**。
     """
 
     lease_id: uuid.UUID
     fencing_token: int
     worker_id: uuid.UUID
     expires_at: datetime
+    run_id: uuid.UUID | None = None
 
 
 class LeaseManager:
@@ -154,12 +165,17 @@ class LeaseManager:
         token = await self._token_source(session)
         expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
 
-        # **抢占：作废前任持有者的租约** —— 不作废的话，旧持有者的租约
-        # 仍然「未释放且未过期」，``is_valid`` 依然为真，它就**还能写状态**
-        # —— 「被抢占即失权」这条等价判据（规格 §10.3）当场断掉。
-        # 换新 token 本身**不足以**让旧 Worker 失权：旧 Worker 校验的
-        # 是**自己那一条**租约。
-        await self._revoke_previous(session, task_id=task_id, run_id=run_id)
+        # **接管：作废「前任 attempt」的遗留租约** —— 同一 Task 上属于
+        # **别的 Run**（或未绑定 Run）的租约是上一次尝试的遗留，新 attempt
+        # 接管该 Task 时必须让它立即失权，否则前任仍能写状态（规格 §10.3）。
+        #
+        # **同一 Run 上的租约不作废** —— 那不是「接管」，是**竞争**：同一条
+        # 消息被重复投递时，两个 Worker 会同时申请同一个 Run 的租约，谁拿到
+        # 执行权由 **Run 状态机的条件更新**（``PENDING → RUNNING``）裁决
+        # （规格 §9.4「闸门就是 Run 状态机本身」）。若在这里作废同 Run 的
+        # 租约，**败者会废掉胜者的租约** —— 胜者随后「执行前租约已失效」
+        # 而放弃回写，**双方都不写终态**，Task 永久卡在 RUNNING。
+        await self._preempt_stale_leases(session, task_id=task_id, run_id=run_id)
 
         lease = await self._leases.create(
             session,
@@ -175,27 +191,34 @@ class LeaseManager:
             fencing_token=lease.fencing_token,
             worker_id=lease.worker_id,
             expires_at=lease.expires_at,
+            run_id=run_id,
         )
 
-    async def _revoke_previous(
+    async def _preempt_stale_leases(
         self,
         session: AsyncSession,
         *,
         task_id: uuid.UUID,
         run_id: uuid.UUID | None,
     ) -> None:
-        """作废同一个 Task（或 Run）上的**既有活跃租约**。
+        """作废同一 Task 上**不属于本次 Run** 的既有活跃租约。
 
-        **「抢占」的执行权语义**（规格 §10.3）—— 新持有者进场，
-        前任的租约立即作废；前任的 ``renew`` / ``is_valid`` 随之失败，
+        **「接管」的执行权语义**（规格 §10.3）—— 新 attempt 接管该 Task 时，
+        前任 attempt 的租约立即作废；前任的 ``renew`` / ``is_valid`` 随之失败，
         它**不得再写 Runtime 状态**。
+
+        **为什么同 Run 的租约不在作废范围内** —— 同一个 Run 上的多条租约是
+        **竞争**而非「接管」：谁执行由 Run 状态机的条件更新裁决（规格 §9.4），
+        败者拿不到执行权，天然不会写状态。在申请阶段就作废同 Run 的租约，
+        等于让**败者废掉胜者的租约** —— 胜者随后失权放弃回写，双方都不写终态。
 
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :param task_id: 被占用的 Task。
-        :param run_id: 被占用的 Run；``None`` 时按 Task 作废。
+        :param run_id: 本次占用的 Run；``None`` 表示**整个 Task 的接管**，
+            作废该 Task 上的全部活跃租约。
         """
-        existing = await self._leases.list_active_by_task(
-            session, task_id=task_id, run_id=run_id
+        existing = await self._leases.list_preemptable_by_task(
+            session, task_id=task_id, current_run_id=run_id
         )
         for record in existing:
             await self._leases.release(
@@ -203,10 +226,21 @@ class LeaseManager:
             )
 
     async def ensure_worker(self, session: AsyncSession) -> uuid.UUID:
-        """按进程身份找到（或首次创建）Worker 行（**不提交**）。
+        """按进程身份找到（或**幂等地**创建）Worker 行（**不提交**）。
 
         **进程启动时登记自己** —— 有了 Worker 行，心跳才有地方可写
         （规格 §10.4），运维看板也才看得到「这个 Worker 在跑」。
+
+        **登记必须幂等** —— 同一进程可能**并发**申请租约（重复投递时两个
+        消息同时到达），两个协程都会「查不到 → 建一行」，撞
+        ``worker_instance_id_key`` 唯一约束。裸 ``IntegrityError`` 逃出去
+        会让**整条消息被 reject 进死信队列** —— Task 就此丢失。因此这里
+        照 ``RunManager.ensure_run`` 的口径（ADR-0033 D3）：
+
+        1. 先查 → 命中直接返回；
+        2. 未命中 → **SAVEPOINT 内**插入（撞唯一约束不会把整个事务置为
+           failed，SAVEPOINT 回滚后事务仍可用）；
+        3. 撞约束 → **再查一次**读回既有行（并发方刚建过的那一条）。
 
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :return: Worker 行标识。
@@ -224,14 +258,39 @@ class LeaseManager:
         if existing is not None:
             return existing.id
 
-        created = await self._workers.create(
-            session,
-            pool_type=self._identity.pool_type,
-            instance_id=self._identity.instance_id,
-            hostname=self._identity.hostname,
-            max_concurrency=self._identity.max_concurrency,
+        conflict: IntegrityError | None = None
+        try:
+            # SAVEPOINT：撞唯一索引后 PostgreSQL 会把整个事务置为 failed，
+            # 回滚到 SAVEPOINT 才能在同一事务里继续执行「再查一次」。
+            async with session.begin_nested():
+                created = await self._workers.create(
+                    session,
+                    pool_type=self._identity.pool_type,
+                    instance_id=self._identity.instance_id,
+                    hostname=self._identity.hostname,
+                    max_concurrency=self._identity.max_concurrency,
+                )
+                return created.id
+        except IntegrityError as exc:
+            if not is_unique_violation(exc, _WORKER_INSTANCE_UNIQUE):
+                # 撞的是**别的**完整性故障（外键违规等）—— 原样抛出，
+                # 翻译它们会掩盖真实故障（ADR-0035 D3 同一口径）。
+                raise
+            # **原始异常在 except 块结束时被 Python 删除** —— 需要留到块外
+            # 抛出，故先存进变量。
+            conflict = exc
+
+        # 撞约束读回：唯一约束保证读到的就是**同一条** Worker 行。
+        existing = await self._workers.find_by_instance_id(
+            session, self._identity.instance_id
         )
-        return created.id
+        if existing is None:
+            # 读不回来 —— 撞的**不是** ``instance_id`` 唯一约束（或并发方
+            # 在冲突后回滚了）。**重新抛出原始异常** —— 把它伪装成
+            # 「冲突但未找到」会掩盖真实故障类型（Repository 约定二）。
+            assert conflict is not None
+            raise conflict
+        return existing.id
 
     # -- 续租 / 释放 --------------------------------------------------------------
 
