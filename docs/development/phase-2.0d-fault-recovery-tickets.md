@@ -796,3 +796,21 @@ T08（Scheduler 产生恢复请求；端到端验收需要它）。
 | 8 | T08 | `feat(phase-2.0d): 切片 D 第 8 轮 —— Scheduler 进程入口` |
 | 9 | T09 | `feat(phase-2.0d): 切片 D 第 9 轮 —— Maintenance Worker 进程入口` |
 | 10 | T10 | `feat(phase-2.0d): 切片 D 第 10 轮 —— 守卫断言与文档回填` |
+
+**2026-12-08 · 代码审查后的修补** —— `/code-review` 发现的 P0 全部修补
+（提交 `fix(phase-2.0d): 切片 D 代码审查修补`）：
+
+| # | 缺陷 | 修补 |
+|---|---|---|
+| P0-1 | `RETRYING → RETRYING` 非法迁移 ⇒ Task 永久卡住 | 按当前状态三分支（`QUEUED` 零跳 / `RETRYING` 一跳 / 其余两跳） |
+| P0-2 | 重复投递不收敛 ⇒ 打断正在执行的健康 attempt | 比对消息 attempt 与当前最大 attempt，短路 |
+| P0-3 | Checkpoint 引用补登记是死代码 | 回传 `old_run_id`；组合层接真实的 `CheckpointCoordinator` 与 `SessionRepository` |
+| P0-4 | 恢复动作完全不发事件 | 编排器与扫描器接 `EventPort`（判定 / 恢复 / 超限三处） |
+| P0-5 | 维护队列在 Maintenance Worker 全挂时不可路由 | Agent Worker 也声明维护拓扑（幂等） |
+| P0-6 | 缺 Session 互斥单点检查 | 新增 `has_active_in_session`，接进 `recover()` |
+
+补测：编排器 +6 条用例；新增 `tests/integration/database/test_maintenance_recovery_handler.py`
+（A15 的行为级覆盖）；变异检验补 6 条（**逐条实测回退即红**）。
+
+规格 §16.1 偏离 #4 改口径、§16.2 补变异记录、§16.3 补 A8 / A15 / A16 对照；
+ADR-0044「修订与追溯」补补做记录（**决策条款本身未变**）。
