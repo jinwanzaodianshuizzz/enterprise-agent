@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.infrastructure.database.repository import Repository
-from enterprise_agent.runtime.message.models import AgentMessage
+from enterprise_agent.runtime.message.models import AgentMessage, MessageRole
 
 __all__ = ["MessageRecord", "MessageRepository"]
 
@@ -110,6 +110,35 @@ class MessageRepository(Repository[AgentMessage, MessageRecord]):
             .order_by(AgentMessage.seq)
         )
         return [_to_record(row) for row in result.scalars().all()]
+
+    async def has_assistant_for_task(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+    ) -> bool:
+        """该 Task 名下是否**已有** ``assistant`` 消息。
+
+        **缺口检测的判据**（Phase 2.0d · ADR-0044 D11）——
+        Task 终态 ``SUCCEEDED`` 却**没有** assistant 消息 ⇒
+        用户拿不到答案。
+
+        **只看 assistant** —— ``user`` 消息（用户提问）在 Task 创建时就落了，
+        用它判会**永远命中**，缺口就永远看不见。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task_id: 目标 Task。
+        :return: 有 assistant 消息返回 ``True``。
+        """
+        result = await session.execute(
+            select(AgentMessage.id)
+            .where(
+                AgentMessage.task_id == task_id,
+                AgentMessage.role == MessageRole.ASSISTANT.value,
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
 
     async def count_by_session(
         self,
