@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import uuid
 from pathlib import Path
 
@@ -24,7 +25,9 @@ from pydantic import ValidationError
 from enterprise_agent.runtime.messaging.contracts import (
     OutboxEventType,
     TaskDispatchMessage,
+    TaskRecoveryRequestedMessage,
     parse_task_dispatch,
+    parse_task_recovery_request,
 )
 
 pytestmark = [pytest.mark.unit, pytest.mark.contract]
@@ -217,3 +220,104 @@ def test_契约模块零Ports依赖() -> None:
             模块名.append(节点.module)
 
     assert not any("runtime.ports" in 名称 for 名称 in 模块名), 模块名
+
+
+# --------------------------------------------------------------------------------------
+# 恢复请求契约（Phase 2.0d 切片 D · EA-2D0-T03）
+# --------------------------------------------------------------------------------------
+
+
+def _恢复请求(**覆盖: object) -> TaskRecoveryRequestedMessage:
+    """造一条合法恢复请求（各字段可覆盖）。"""
+    字段: dict[str, object] = {
+        "event_id": uuid.uuid4(),
+        "tenant_id": uuid.uuid4(),
+        "task_id": uuid.uuid4(),
+        "session_id": uuid.uuid4(),
+    }
+    字段.update(覆盖)
+    return TaskRecoveryRequestedMessage(**字段)  # type: ignore[arg-type]
+
+
+def test_恢复请求与派发消息字段集合同构() -> None:
+    """两个契约的**字段集合完全相同** —— 消费端可共用同一套解码纪律。
+
+    **语义不同但形状同构** —— 这是「与派发消息同构」这条裁定的可执行形式。
+    """
+    assert set(TaskRecoveryRequestedMessage.model_fields) == set(
+        TaskDispatchMessage.model_fields
+    )
+
+
+def test_恢复请求模型是冻结的且禁止多余字段() -> None:
+    """``frozen=True`` + ``extra="forbid"`` —— 与派发消息同一纪律。"""
+    配置 = TaskRecoveryRequestedMessage.model_config
+
+    assert 配置["frozen"] is True
+    assert 配置["extra"] == "forbid"
+
+
+def test_恢复请求往返一致() -> None:
+    """``model_dump_json()`` → 解析 → 等价。"""
+    消息 = _恢复请求(attempt=3)
+
+    解析后 = parse_task_recovery_request(消息.model_dump_json())
+
+    assert 解析后 == 消息
+
+
+def test_恢复请求的attempt是被恢复的那次() -> None:
+    """``attempt`` 语义 = **被恢复的那个** Run 的 attempt（不是新 attempt）。"""
+    消息 = _恢复请求(attempt=3)
+
+    assert 消息.attempt == 3
+    assert parse_task_recovery_request(消息.model_dump_json()).attempt == 3
+
+
+def test_恢复请求缺字段明确失败() -> None:
+    """缺必填字段 → 明确失败（不宽容解析）。"""
+    with pytest.raises(ValidationError):
+        TaskRecoveryRequestedMessage(event_id=uuid.uuid4())  # type: ignore[call-arg]
+
+
+def test_恢复请求多字段明确失败() -> None:
+    """多余字段 → 明确失败。"""
+    with pytest.raises(ValidationError):
+        TaskRecoveryRequestedMessage(
+            event_id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            session_id=uuid.uuid4(),
+            额外字段="不允许",  # type: ignore[call-arg]
+        )
+
+
+def test_恢复请求反序列化缺版本字段明确失败() -> None:
+    """**跨进程载荷必须自带版本号** —— 缺失即失败。
+
+    与派发消息**同一纪律**（缺 ``message_version`` 按 ``missing`` 报错）。
+    """
+    载荷 = json.dumps(
+        {
+            "event_id": str(uuid.uuid4()),
+            "tenant_id": str(uuid.uuid4()),
+            "task_id": str(uuid.uuid4()),
+            "session_id": str(uuid.uuid4()),
+            "attempt": 1,
+        }
+    )
+
+    with pytest.raises(ValidationError):
+        parse_task_recovery_request(载荷)
+
+
+def test_恢复请求反序列化非法JSON明确失败() -> None:
+    """载荷不是合法 JSON → 明确失败。"""
+    with pytest.raises(ValidationError):
+        parse_task_recovery_request("不是 JSON")
+
+
+def test_恢复请求反序列化非对象载荷明确失败() -> None:
+    """载荷是 JSON 但不是对象 → 明确失败。"""
+    with pytest.raises(ValidationError):
+        parse_task_recovery_request("[1, 2, 3]")

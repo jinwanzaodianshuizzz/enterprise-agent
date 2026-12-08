@@ -47,7 +47,9 @@ from pydantic_core import PydanticCustomError
 __all__ = [
     "OutboxEventType",
     "TaskDispatchMessage",
+    "TaskRecoveryRequestedMessage",
     "parse_task_dispatch",
+    "parse_task_recovery_request",
 ]
 
 
@@ -148,6 +150,67 @@ def parse_task_dispatch(payload: str) -> TaskDispatchMessage:
         )
 
     return TaskDispatchMessage.model_validate_json(payload)
+
+
+class TaskRecoveryRequestedMessage(BaseModel):
+    """「请来恢复这个 Task」的消息体（Phase 2.0d 切片 D · ADR-0044 D9）。
+
+    **与 :class:`TaskDispatchMessage` 同构** —— 字段集合完全相同，
+    语义不同：
+
+    * ``attempt`` —— **被恢复的那个 Run 的 attempt**（**不是**新 attempt）。
+      消费端据此知道「要恢复的是哪一次尝试」；新 attempt 由消费端在
+      执行恢复时算出（规格 §8.3）。
+    * 其余字段语义与派发消息相同（``event_id`` 是去重键、
+      ``tenant_id`` **不可信**、``task_id`` / ``session_id`` 指向业务对象）。
+
+    **为什么与派发消息分开建模而不复用** —— 两者消费端行为**完全不同**：
+    派发消息的消费者「执行这个 Task」，恢复请求的消费者「把这个失联 Task
+    重新推回队列」。共用一个模型会让消费端「按内容猜意图」。
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: 契约版本 —— 当前只有 ``1``。
+    message_version: int = 1
+    #: 事件唯一标识 —— 消费端的去重键。
+    event_id: uuid.UUID
+    #: 租户标识 —— **不可信**，只作日志与交叉校验。
+    tenant_id: uuid.UUID
+    #: 待恢复的 Task。
+    task_id: uuid.UUID
+    #: 待恢复 Task 所属的 Session。
+    session_id: uuid.UUID
+    #: **被恢复的那个** Run 的 attempt（不是新 attempt）。
+    attempt: int = 1
+
+
+def parse_task_recovery_request(payload: str) -> TaskRecoveryRequestedMessage:
+    """从 ``outbox_event.payload`` 的文本反序列化出恢复请求消息对象。
+
+    **纪律与 :func:`parse_task_dispatch` 完全同构** —— 不合契约即抛
+    :class:`pydantic.ValidationError`；**版本字段必须显式存在**
+    （跨进程载荷必须自带版本号）。
+
+    :param payload: ``model_dump_json()`` 的结果。
+    :return: 反序列化出的消息对象。
+    :raises pydantic.ValidationError: 载荷不符合契约（含版本字段缺失）。
+    """
+    raw = _parse_payload_object(payload)
+
+    if "message_version" not in raw:
+        raise ValidationError.from_exception_data(
+            TaskRecoveryRequestedMessage.__name__,
+            [
+                {
+                    "type": "missing",
+                    "loc": ("message_version",),
+                    "input": raw,
+                }
+            ],
+        )
+
+    return TaskRecoveryRequestedMessage.model_validate_json(payload)
 
 
 def _parse_payload_object(payload: str) -> dict[str, Any]:
