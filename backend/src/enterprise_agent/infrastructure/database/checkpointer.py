@@ -56,9 +56,27 @@ CHECKPOINTER_SCHEMA = "checkpointer"
 
 __all__ = [
     "CHECKPOINTER_SCHEMA",
+    "CheckpointPointer",
     "CheckpointerHandle",
     "create_checkpointer",
+    "read_latest_checkpoint",
 ]
+
+
+@dataclass(frozen=True)
+class CheckpointPointer:
+    """Checkpointer 上一个 checkpoint 的**指针**（标识，不含状态）。
+
+    **只承载标识** —— ``checkpoint_id`` 与 ``checkpoint_ns``；
+    **不承载 Graph State** —— 状态快照只在 Checkpointer 侧，
+    本仓库的引用表也只存引用与执行元数据（CLAUDE.md §5.3）。
+
+    :param checkpoint_id: checkpoint 标识。
+    :param checkpoint_ns: checkpoint 命名空间；可为空。
+    """
+
+    checkpoint_id: str
+    checkpoint_ns: str | None
 
 
 @dataclass(frozen=True)
@@ -140,3 +158,57 @@ async def create_checkpointer(
 
     logger.info("Checkpointer 已就绪：schema=%s", CHECKPOINTER_SCHEMA)
     return CheckpointerHandle(saver=saver, pool=pool)
+
+
+async def read_latest_checkpoint(
+    handle: CheckpointerHandle, *, thread_id: str
+) -> CheckpointPointer | None:
+    """按 ``thread_id`` 读回该线程**最新**的 checkpoint 标识。
+
+    **为什么在基础设施层** —— 读 Checkpointer 实际状态必须 import
+    ``langgraph``，而守卫规则十二规定 ``runtime/`` **不得** import
+    ``langgraph`` ⇒ 这个能力只能落在**基础设施层**，
+    由**组合层**（``apps/maintenance_worker/``）调用。
+
+    **「最新」的含义** —— 上游的 ``aget_tuple`` 对一个 ``thread_id``
+    返回该线程**最近一次**写入的 checkpoint（它内部按 checkpoint 序
+    取最新）。恢复路径用它判断「这个 Task 的 thread 上到底有没有状态」。
+
+    **返回 ``None`` 而不抛** —— thread 上**没有** checkpoint 是**正常**
+    情形（这个 Task 还没跑到写过状态那一步），不是故障。
+
+    :param handle: Checkpointer 句柄。
+    :param thread_id: 线程标识。
+    :return: 最新 checkpoint 的指针；该线程**没有** checkpoint 时返回 ``None``。
+    """
+    checkpoint = await handle.saver.aget_tuple(
+        {"configurable": {"thread_id": thread_id}}
+    )
+    if checkpoint is None:
+        return None
+
+    configurable = _configurable_of(checkpoint)
+    checkpoint_id = configurable.get("checkpoint_id")
+    if not isinstance(checkpoint_id, str) or not checkpoint_id:
+        return None
+    checkpoint_ns = configurable.get("checkpoint_ns")
+    return CheckpointPointer(
+        checkpoint_id=checkpoint_id,
+        checkpoint_ns=checkpoint_ns if isinstance(checkpoint_ns, str) else None,
+    )
+
+
+def _configurable_of(checkpoint: Any) -> dict[str, Any]:
+    """从 checkpoint 元组里取出 ``configurable`` 段。
+
+    **容错** —— 上游的返回形状是 ``CheckpointTuple``，其 ``config`` 是
+    ``RunnableConfig``；本模块**不 import 上游的类型**
+    （Checkpointer 的实现包有唯一归属），因此按「有就用、没有就空」处理。
+    """
+    config = getattr(checkpoint, "config", None)
+    if not isinstance(config, dict):
+        return {}
+    configurable = config.get("configurable")
+    if not isinstance(configurable, dict):
+        return {}
+    return configurable

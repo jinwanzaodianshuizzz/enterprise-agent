@@ -169,6 +169,53 @@ class WorkerRepository(Repository[Worker, WorkerRecord]):
         )
         return affected_rows(result) == 1
 
+    async def list_by_heartbeat_before(
+        self, session: AsyncSession, *, heartbeat_before: datetime, limit: int = 100
+    ) -> list[WorkerRecord]:
+        """列出**心跳超期**的 Worker（按心跳时间排序）。
+
+        **失联回收的入口查询**（Phase 2.0d · ADR-0044 D16）——
+        批量回收「别人」的失联 Worker 是切片 D 的事；切片 B 只做
+        **进程内自判**（判自己失联）。
+
+        **阈值由调用方给** —— 取**租约时长**（``EA_WORKER_LEASE_TTL_SECONDS``），
+        与失联判定**同一口径**（不另立阈值）。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param heartbeat_before: 失联判据 —— ``last_heartbeat_at`` 早于此刻。
+        :param limit: 本批最多取多少条。
+        :return: 心跳超期的 Worker（按心跳时间升序 —— 最失联的在前）。
+        """
+        result = await session.execute(
+            select(Worker)
+            .where(Worker.last_heartbeat_at < heartbeat_before)
+            .order_by(Worker.last_heartbeat_at, Worker.id)
+            .limit(limit)
+        )
+        return [_to_worker_record(row) for row in result.scalars().all()]
+
+    async def mark_lost(
+        self, session: AsyncSession, worker_id: uuid.UUID
+    ) -> bool:
+        """把 Worker 行标为 ``LOST``（**幂等**）。
+
+        **幂等** —— 重复标记**不报错**，受影响行数照样是 1
+        （``status`` 被写成同一个值）；「已标记过」不算失败。
+
+        **条件更新** —— 只在「当前不是 ``LOST``」时改；
+        已 ``LOST`` 的行**不动**（受影响行数 0 ⇒ 返回 ``False``）。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param worker_id: 目标 Worker。
+        :return: 本次**真的**改动了状态返回 ``True``；已是 ``LOST`` 返回 ``False``。
+        """
+        result = await session.execute(
+            update(Worker)
+            .where(Worker.id == worker_id, Worker.status != WorkerStatus.LOST.value)
+            .values(status=WorkerStatus.LOST.value)
+        )
+        return affected_rows(result) == 1
+
 
 class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
     """Worker 租约仓储。"""
