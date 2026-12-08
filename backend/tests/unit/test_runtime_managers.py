@@ -77,12 +77,20 @@ pytestmark = pytest.mark.unit
         # 接入层只表达「请求取消」，不自己拼状态机。
         # 票面 T06 2.3 指定该逻辑落 ``runtime/task/manager.py``。
         "request_cancel",
+        # —— Phase 2.0d 切片 D 增补：恢复链路的两个语义封装（EA-2D0-T05）——
+        # 「置 ``RETRYING``」与「重排队」——之下仍是 ``transition_task``，
+        # 状态推进**只经状态机校验**这一条不许破。
+        "mark_retrying",
+        "requeue",
     },
     RunManager: {
         "ensure_run",
         "list_by_task",
         "transition_run",
         "mark_lost",
+        # —— Phase 2.0d 切片 D 增补：取该 Task 的最大 attempt（EA-2D0-T05）——
+        # 新 attempt 与恢复上限**共用**它（``agent_run.attempt`` 是事实来源）。
+        "max_attempt",
     },
 }
 

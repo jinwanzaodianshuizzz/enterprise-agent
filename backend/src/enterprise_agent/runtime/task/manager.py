@@ -524,6 +524,62 @@ class TaskManager:
             target_status=TaskStatus.RUNNING.value,
         )
 
+    async def mark_retrying(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        task_id: uuid.UUID,
+    ) -> TaskRecord:
+        """把 Task 置为 ``RETRYING``（**恢复链路的中间态**）。
+
+        **语义封装** —— 之下仍是 :meth:`transition_task`（唯一状态收口点），
+        本方法只是把「置 ``RETRYING``」这件事的意图说清楚。
+
+        **为什么需要这个中间态** —— 恢复的语义是「这个 Task 要重来一次」，
+        与「普通失败后重试」不同：它携带「**原执行权已失效**」这一事实。
+        状态机里 ``RUNNING → RETRYING → QUEUED`` 两条边**已存在**
+        （ADR-0032 D2），本方法只是把它们接上。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 目标 Task 所属租户。
+        :param task_id: 目标 Task。
+        :return: 推进后的 Task 领域值对象。
+        :raises InvalidStateTransitionError: 迁移非法；或状态被并发改变。
+        """
+        return await self.transition_task(
+            session,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            to_status=TaskStatus.RETRYING,
+        )
+
+    async def requeue(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        task_id: uuid.UUID,
+    ) -> TaskRecord:
+        """把 ``RETRYING`` 的 Task **重排队**（``RETRYING → QUEUED``）。
+
+        **两跳同事务** —— 调用方在**同一个事务**里先
+        :meth:`mark_retrying` 再 ``requeue``，中间态**不可见**：
+        失败即整事务回滚，**没有「卡在 ``RETRYING``」的 Task**。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 目标 Task 所属租户。
+        :param task_id: 目标 Task。
+        :return: 推进后的 Task 领域值对象。
+        :raises InvalidStateTransitionError: 迁移非法；或状态被并发改变。
+        """
+        return await self.transition_task(
+            session,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            to_status=TaskStatus.QUEUED,
+        )
+
     async def transition_task(
         self,
         session: AsyncSession,

@@ -170,6 +170,21 @@ class RunManager:
         """
         return await self._runs.list_by_task(session, task_id)
 
+    async def max_attempt(self, session: AsyncSession, task_id: uuid.UUID) -> int:
+        """取该 Task 的**最大 attempt** —— 恢复链路的两个用途共用它。
+
+        * **新 attempt** = 本值 + 1（Task ID 不变，ADR-0032 D2）；
+        * **恢复上限** = 本值（达上限即不再恢复，ADR-0044 D7）。
+
+        **以 ``agent_run.attempt`` 为事实来源** —— 不另加计数列，
+        否则「次数」会有两个来源。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task_id: 所属 Task 标识。
+        :return: 最大 attempt；无 Run 时为 ``0``。
+        """
+        return await self._runs.max_attempt(session, task_id)
+
     async def transition_run(
         self,
         session: AsyncSession,
