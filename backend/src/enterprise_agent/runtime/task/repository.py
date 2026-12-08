@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -146,6 +147,44 @@ class TaskRepository(Repository[AgentTask, TaskRecord]):
             select(AgentTask)
             .where(AgentTask.session_id == session_id)
             .order_by(AgentTask.created_at, AgentTask.id)
+        )
+        return [_to_record(row) for row in result.scalars().all()]
+
+    async def list_by_status(
+        self,
+        session: AsyncSession,
+        *,
+        statuses: Sequence[str],
+        updated_before: datetime,
+        limit: int = 100,
+    ) -> list[TaskRecord]:
+        """列出**处于给定状态且已停滞超期**的 Task（按更新时间排序）。
+
+        **恢复扫描的入口查询**（Phase 2.0d · ADR-0044 D6）——
+        判定只关心两件事：**状态**（还在跑 / 还在排队）与**停滞时长**
+        （``updated_at` 距今超过宽限期）。
+
+        **停滞从 ``updated_at`` 起算** —— 状态推进时该列被刷新
+        （SQLAlchemy 的 ``onupdate`` 在 Core 层 ``update()`` 下同样生效），
+        因此它就是「这个 Task 最近一次有动作的时刻」。
+
+        **不按租户过滤** —— 扫描是**跨租户**的系统级动作（每个租户的
+        Task 都要能被恢复）；租户归属随记录返回，由调用方在写事件时带上。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param statuses: 关心的状态集合（如 ``("RUNNING", "RETRYING")``）。
+        :param updated_before: 停滞判据 —— ``updated_at`` 早于此刻即算停滞。
+        :param limit: 本批最多取多少条。
+        :return: 命中集合的 Task（按更新时间升序 —— 最停滞的在前）。
+        """
+        result = await session.execute(
+            select(AgentTask)
+            .where(
+                AgentTask.status.in_(tuple(statuses)),
+                AgentTask.updated_at < updated_before,
+            )
+            .order_by(AgentTask.updated_at, AgentTask.id)
+            .limit(limit)
         )
         return [_to_record(row) for row in result.scalars().all()]
 

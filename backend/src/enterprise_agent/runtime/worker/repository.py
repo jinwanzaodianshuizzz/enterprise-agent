@@ -308,6 +308,33 @@ class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
         )
         return [_to_lease_record(row) for row in result.scalars().all()]
 
+    async def has_valid_lease(
+        self, session: AsyncSession, *, task_id: uuid.UUID
+    ) -> bool:
+        """该 Task 上是否存在**有效租约**（= 当前还有没有人持有执行权）。
+
+        **「有效」的定义**（Phase 2.0d · ADR-0044 D6）——
+        存在 ``released_at IS NULL AND expires_at > now()`` 的租约行。
+
+        **不是「租约未过期」** —— 优雅停机时 Worker 在 ``finally`` 里
+        **正常释放**了租约 ⇒ ``released_at`` **非空**但 ``expires_at``
+        **仍在未来**。按「未过期」判 ⇒ **漏掉整整一类**。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param task_id: 目标 Task。
+        :return: 有有效租约返回 ``True``。
+        """
+        result = await session.execute(
+            select(WorkerLease.id)
+            .where(
+                WorkerLease.task_id == task_id,
+                WorkerLease.released_at.is_(None),
+                WorkerLease.expires_at > datetime.now(UTC),
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
+
 
 async def next_fencing_token(session: AsyncSession) -> int:
     """从序列 ``runtime.fencing_token_seq`` 取下一个 fencing token。

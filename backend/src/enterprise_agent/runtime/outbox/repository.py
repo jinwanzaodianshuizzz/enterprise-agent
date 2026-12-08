@@ -130,6 +130,32 @@ class OutboxRepository(Repository[OutboxEvent, OutboxEventRecord]):
         await session.flush()
         return _to_record(obj)
 
+    async def find_by_idempotency_key(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        idempotency_key: str,
+    ) -> OutboxEventRecord | None:
+        """按 ``(tenant_id, idempotency_key)`` 查找 Outbox 事件。
+
+        **幂等键作用域含 ``tenant_id``**（ADR-0034 D5）—— 不同租户用同一个
+        键互不相干。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param tenant_id: 租户标识。
+        :param idempotency_key: 业务幂等键。
+        :return: 命中的事件；未命中返回 ``None``。
+        """
+        result = await session.execute(
+            select(OutboxEvent).where(
+                OutboxEvent.tenant_id == tenant_id,
+                OutboxEvent.idempotency_key == idempotency_key,
+            )
+        )
+        obj = result.scalar_one_or_none()
+        return None if obj is None else _to_record(obj)
+
     async def list_pending(
         self, session: AsyncSession, *, limit: int = 100
     ) -> list[OutboxEventRecord]:

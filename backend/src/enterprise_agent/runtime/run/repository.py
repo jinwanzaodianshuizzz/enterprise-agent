@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.infrastructure.database.repository import Repository, affected_rows
@@ -106,6 +106,25 @@ class RunRepository(Repository[AgentRun, RunRecord]):
             select(AgentRun).where(AgentRun.task_id == task_id).order_by(AgentRun.attempt)
         )
         return [_to_record(row) for row in result.scalars().all()]
+
+    async def max_attempt(
+        self, session: AsyncSession, task_id: uuid.UUID
+    ) -> int:
+        """取该 Task 的**最大 attempt** —— 恢复链路的两个用途共用它。
+
+        * **新 attempt** = 本值 + 1（Task ID 不变，ADR-0032 D2）；
+        * **恢复上限** = 本值（达上限即不再恢复，ADR-0044 D7）。
+
+        **为什么以 ``agent_run.attempt`` 为事实来源** —— 它**已经是**事实
+        来源（既有列、既有唯一约束 ``(task_id, attempt)``）；
+        Task 表再加一列「恢复次数」会让「次数」有**两个来源**。
+
+        **无 Run 时返回 0** —— 该 Task 还没被任何 attempt 执行过。
+        """
+        result = await session.execute(
+            select(func.max(AgentRun.attempt)).where(AgentRun.task_id == task_id)
+        )
+        return result.scalar_one() or 0
 
     async def update_status(
         self,
