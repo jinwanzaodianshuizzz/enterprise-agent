@@ -44,7 +44,7 @@ __all__ = ["GapDetectionResult", "GapDetector"]
 #:
 #: **取值取租约时长**（``EA_WORKER_LEASE_TTL_SECONDS``）——
 #: 与失联判定**同一口径**（不另立第二个时间标准）。
-默认最小停滞秒数 = 60.0
+DEFAULT_MIN_STALLED_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -77,7 +77,7 @@ class GapDetector:
         tasks: TaskRepository | None = None,
         messages: MessageRepository | None = None,
         events: EventPort | None = None,
-        min_stalled_seconds: float = 默认最小停滞秒数,
+        min_stalled_seconds: float = DEFAULT_MIN_STALLED_SECONDS,
     ) -> None:
         """构造检测器（**不建立连接**）。"""
         if min_stalled_seconds < 0:
@@ -88,7 +88,7 @@ class GapDetector:
         self._events = events
         self._min_stalled_seconds = min_stalled_seconds
         #: 已告警过的 Task —— **不重复刷屏**。
-        self._已告警: set[uuid.UUID] = set()
+        self._alerted: set[uuid.UUID] = set()
 
     async def detect(
         self,
@@ -121,10 +121,10 @@ class GapDetector:
                 # **有 assistant 消息** —— 不是缺口。
                 continue
             gaps.append(task.id)
-            if task.id in self._已告警:
+            if task.id in self._alerted:
                 # **已告警过** —— 不重复刷屏（同一 Task 不重复发事件）。
                 continue
-            self._已告警.add(task.id)
+            self._alerted.add(task.id)
             alerted += 1
             await self._alert(session, task=task)
 

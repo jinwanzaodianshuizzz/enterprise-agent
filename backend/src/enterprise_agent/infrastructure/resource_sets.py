@@ -49,6 +49,20 @@ class ProcessRole(StrEnum):
     #: 本阶段**只落地资源集合的划分**，进程入口属 Phase 2。
     WORKER = "worker"
 
+    #: **Scheduler 进程**角色 —— 周期触发恢复判定（Phase 2.0d · ADR-0044 D19）。
+    #:
+    #: **资源集合 = Database only** —— Scheduler **不直连 MQ** ⇒
+    #: MQ 抖动不停摆判定（ADR-0044 D19）。它只登记恢复请求事件，
+    #: 投递由**投递器**负责，而投递器可多实例。
+    SCHEDULER = "scheduler"
+
+    #: **Maintenance Worker 进程**角色 —— 消费恢复请求并执行恢复动作
+    #: （Phase 2.0d · ADR-0044 D19）。
+    #:
+    #: **资源集合 = Database + RabbitMQ** —— 它要**消费**恢复请求；
+    #: **不需要 Redis**（事件通知不是它的职责）。
+    MAINTENANCE = "maintenance"
+
 
 def build_api_resources(settings: Settings) -> list[ManagedResource]:
     """构造 API 角色的资源集合 —— **恰为**数据库与 Redis 两项。
@@ -99,9 +113,41 @@ def build_worker_resources(settings: Settings) -> list[ManagedResource]:
 #:
 #: 新增进程角色时**必须**先在此登记 —— 否则角色与资源集合的关系
 #: 就散落到各个入口里，迟早出现「某个进程顺带建了用不到的资源」。
+def build_scheduler_resources(settings: Settings) -> list[ManagedResource]:
+    """构造 **Scheduler 角色**的资源集合 —— **Database only**。
+
+    **为什么只有数据库**（Phase 2.0d · ADR-0044 D19）——
+    Scheduler 只做「周期触发判定 + 登记恢复请求事件」，
+    **不直连 RabbitMQ** ⇒ MQ 抖动不停摆判定。
+    恢复请求事件的**投递**由投递器负责（可多实例）。
+
+    :param settings: 进程配置。
+    """
+    return [DatabaseResource(settings)]
+
+
+def build_maintenance_resources(settings: Settings) -> list[ManagedResource]:
+    """构造 **Maintenance Worker 角色**的资源集合 —— **Database + RabbitMQ**。
+
+    **为什么不需要 Redis** —— 它的职责是「消费恢复请求 → 执行恢复动作」，
+    不负责事件通知；事件通知由 Agent Worker 承担。
+
+    **登记顺序固定为「先数据库、后 RabbitMQ」** —— 释放时自动逆序
+    （先关 MQ、最后关数据库）。
+
+    :param settings: 进程配置。
+    """
+    return [
+        DatabaseResource(settings),
+        RabbitMQResource(settings),
+    ]
+
+
 ROLE_RESOURCE_BUILDERS: dict[ProcessRole, Callable[[Settings], list[ManagedResource]]] = {
     ProcessRole.API: build_api_resources,
     ProcessRole.WORKER: build_worker_resources,
+    ProcessRole.SCHEDULER: build_scheduler_resources,
+    ProcessRole.MAINTENANCE: build_maintenance_resources,
 }
 
 
