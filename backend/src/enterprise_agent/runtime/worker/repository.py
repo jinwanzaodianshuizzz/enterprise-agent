@@ -356,27 +356,44 @@ class WorkerLeaseRepository(Repository[WorkerLease, WorkerLeaseRecord]):
         return [_to_lease_record(row) for row in result.scalars().all()]
 
     async def has_valid_lease(
-        self, session: AsyncSession, *, task_id: uuid.UUID
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        now: datetime | None = None,
     ) -> bool:
         """该 Task 上是否存在**有效租约**（= 当前还有没有人持有执行权）。
 
         **「有效」的定义**（Phase 2.0d · ADR-0044 D6）——
-        存在 ``released_at IS NULL AND expires_at > now()`` 的租约行。
+        存在 ``released_at IS NULL AND expires_at > <参考时刻>`` 的租约行。
 
         **不是「租约未过期」** —— 优雅停机时 Worker 在 ``finally`` 里
         **正常释放**了租约 ⇒ ``released_at`` **非空**但 ``expires_at``
         **仍在未来**。按「未过期」判 ⇒ **漏掉整整一类**。
 
+        **参考时刻可注入** —— 判定方（恢复扫描器）把「停滞判定」与
+        「租约有效性判定」放在**同一个参考时刻**上：两个判据用两个时钟
+        ⇒ 边界上的 Task 会被**判出自相矛盾**的结果（按时刻 A 算它停滞
+        超期，按时刻 B 算它还有有效租约）。``now`` 让调用方**注入**
+        同一个时刻（测试可注入固定值）；``None`` 时取当前时刻。
+
+        **时钟口径与租约写入侧一致** —— 租约的 ``expires_at`` 由
+        ``LeaseManager`` 按**应用侧**时钟写入（``datetime.now(UTC)``），
+        本方法也按应用侧时钟比较 ⇒ 写与读**同一个钟**（混用数据库
+        ``now()`` 会引入两个节点的时钟偏差）。
+
         :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
         :param task_id: 目标 Task。
+        :param now: 参考时刻；``None`` 时取当前时刻。
         :return: 有有效租约返回 ``True``。
         """
+        moment = now if now is not None else datetime.now(UTC)
         result = await session.execute(
             select(WorkerLease.id)
             .where(
                 WorkerLease.task_id == task_id,
                 WorkerLease.released_at.is_(None),
-                WorkerLease.expires_at > datetime.now(UTC),
+                WorkerLease.expires_at > moment,
             )
             .limit(1)
         )

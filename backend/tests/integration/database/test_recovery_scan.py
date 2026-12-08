@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import select, update
@@ -31,7 +32,7 @@ from enterprise_agent.infrastructure.database.session import transaction
 from enterprise_agent.runtime.messaging.contracts import OutboxEventType
 from enterprise_agent.runtime.outbox.models import OutboxEvent, OutboxStatus
 from enterprise_agent.runtime.outbox.repository import OutboxRepository
-from enterprise_agent.runtime.recovery.scan import RecoveryScanner
+from enterprise_agent.runtime.recovery.scan import RecoveryReason, RecoveryScanner
 from enterprise_agent.runtime.run.repository import RunRepository
 from enterprise_agent.runtime.task.models import AgentTask, TaskStatus
 from enterprise_agent.runtime.task.repository import TaskRepository
@@ -89,12 +90,16 @@ async def _造租约(
     tenant_id: uuid.UUID,
     已释放: bool,
     剩余秒数: float,
+    到期时刻: datetime | None = None,
 ) -> None:
     """给 Task 造一条租约（**已释放与否**、**剩余时长**可控）。
 
     **走真实的 ``LeaseManager.acquire``** —— 租约的 ``worker_id`` 有指向
     ``runtime.worker`` 的外键，手工塞一个随机 UUID 会被拒；
     由 LeaseManager 申请可顺带建好 Worker 行。
+
+    :param 到期时刻: 显式的 ``expires_at``；``None`` 时用
+        ``LeaseManager`` 按真实时钟算出的值。
     """
     管理器 = LeaseManager(
         WorkerIdentity(
@@ -109,12 +114,17 @@ async def _造租约(
             会话, tenant_id=tenant_id, task_id=task_id, ttl_seconds=剩余秒数
         )
 
-    if 已释放:
+    if 已释放 or 到期时刻 is not None:
         async with transaction(工厂) as 会话:
+            赋值: dict[str, Any] = {}
+            if 已释放:
+                赋值["released_at"] = datetime.now(UTC)
+            if 到期时刻 is not None:
+                赋值["expires_at"] = 到期时刻
             await 会话.execute(
                 update(WorkerLease)
                 .where(WorkerLease.id == 凭证.lease_id)
-                .values(released_at=datetime.now(UTC))
+                .values(**赋值)
             )
 
 
@@ -175,7 +185,7 @@ async def test_无有效租约且停滞超期则命中(
         candidates = await 扫描器.scan(会话, now=判定时刻)
 
     assert [c.task.id for c in candidates] == [task_id]
-    assert candidates[0].reason == "no_valid_lease"
+    assert candidates[0].reason == RecoveryReason.NO_VALID_LEASE
 
 
 @pytest.mark.asyncio
@@ -219,6 +229,42 @@ async def test_已释放但未到期的租约不算有效(
         candidates = await 扫描器.scan(会话, now=判定时刻)
 
     assert [c.task.id for c in candidates] == [task_id]
+
+
+@pytest.mark.asyncio
+async def test_租约判定与停滞判定用同一个时刻(
+    standalone_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """租约有效性按**注入的参考时刻**判，不是按真实时钟。
+
+    **为什么这条能分辨两个时钟** —— 租约的 ``expires_at`` 被放在
+    「判定时刻」与「真实当前时刻」**之间**：
+
+    * 按**判定时刻**看 ⇒ 租约**还有效** ⇒ Task **不该**被判定；
+    * 按**真实时钟**看 ⇒ 租约**已过期** ⇒ Task **该**被判定。
+
+    **一次判定里的两个判据必须用同一个时刻** —— 否则边界上的 Task
+    会得到**自相矛盾**的结论（按时刻 A 算它停滞超期，按时刻 B 算它
+    还有有效租约），且结论取决于实现细节而非业务事实。
+    """
+    task_id, tenant_id = await _造任务(
+        standalone_session_factory, 状态=TaskStatus.RUNNING.value
+    )
+    # **到期时刻落在判定时刻与真实时钟之间** ——
+    await _造租约(
+        standalone_session_factory,
+        task_id=task_id,
+        tenant_id=tenant_id,
+        已释放=False,
+        剩余秒数=3600.0,
+        到期时刻=判定时刻 + timedelta(days=180),
+    )
+    扫描器 = _扫描器()
+
+    async with transaction(standalone_session_factory) as 会话:
+        candidates = await 扫描器.scan(会话, now=判定时刻)
+
+    assert candidates == [], "租约判定没用注入的参考时刻"
 
 
 @pytest.mark.asyncio
@@ -276,7 +322,7 @@ async def test_派发事件终态失败则命中(
         candidates = await 扫描器.scan(会话, now=判定时刻)
 
     assert [c.task.id for c in candidates] == [task_id]
-    assert candidates[0].reason == "dispatch_missing"
+    assert candidates[0].reason == RecoveryReason.DISPATCH_MISSING
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import signal
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -59,6 +58,7 @@ from enterprise_agent.runtime.worker.models import WorkerStatus
 from enterprise_agent.runtime.worker.repository import WorkerRepository
 
 from ..assembly import assemble_worker_components, ensure_rabbitmq_configured
+from ..lifecycle import install_signal_handlers
 from ..maintenance_worker.topology import declare_maintenance_topology
 from .errors import WorkerConfigurationError
 from .executor import AgentEngineExecutor
@@ -242,7 +242,7 @@ async def run_worker(settings: Settings) -> None:
         # 停止接新消息 → 等在途收尾 → 释放租约 → 取消订阅 → 心跳停止）。
         stop = asyncio.Event()
         heartbeat_stop = asyncio.Event()
-        _install_signal_handlers(stop)
+        install_signal_handlers(stop)
 
         consumer_task = asyncio.create_task(
             components.consumer.run(stop=stop), name="agent-worker-consumer"
@@ -285,22 +285,6 @@ async def run_worker(settings: Settings) -> None:
         if checkpointer is not None:
             await checkpointer.close()
         await manager.stop_all()
-
-
-def _install_signal_handlers(stop: asyncio.Event) -> None:
-    """把 SIGTERM / SIGINT 接到停机信号上。
-
-    **只在 Unix 上装** —— Windows 没有 ``add_signal_handler``；
-    那里退回到默认的键盘中断行为。
-
-    :param stop: 停机信号。
-    """
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):  # pragma: no cover —— 非 Unix
-            logger.warning("无法注册信号处理：%s", sig)
 
 
 def main() -> None:

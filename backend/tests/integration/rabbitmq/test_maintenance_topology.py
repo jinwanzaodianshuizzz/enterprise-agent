@@ -112,7 +112,7 @@ async def test_恢复请求进维护队列(
     声明拓扑: None,
 ) -> None:
     """恢复请求（``task.recovery``）**进**维护队列。"""
-    from apps.agent_worker.messaging import RabbitMQMessagePort
+    from apps.messaging import RabbitMQMessagePort
 
     port = RabbitMQMessagePort(
         channel=await rabbitmq_resource.open_channel(),
@@ -138,7 +138,7 @@ async def test_派发事件不进维护队列(
     声明拓扑: None,
 ) -> None:
     """派发事件（``task.created``）**不进**维护队列 —— 两者靠路由键分流。"""
-    from apps.agent_worker.messaging import RabbitMQMessagePort
+    from apps.messaging import RabbitMQMessagePort
 
     port = RabbitMQMessagePort(
         channel=await rabbitmq_resource.open_channel(),
@@ -167,7 +167,7 @@ async def test_维护队列与派发队列共用交换机(
 
     派发事件走既有绑定；恢复请求走维护队列的绑定 —— 两者**同一个交换机**。
     """
-    from apps.agent_worker.messaging import RabbitMQMessagePort
+    from apps.messaging import RabbitMQMessagePort
 
     port = RabbitMQMessagePort(
         channel=await rabbitmq_resource.open_channel(),

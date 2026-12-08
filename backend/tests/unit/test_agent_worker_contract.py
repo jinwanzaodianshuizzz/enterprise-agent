@@ -25,8 +25,8 @@ from typing import Any, cast
 import pytest
 from apps.agent_worker.consumer import TaskDispatchHandler, WorkerConsumer
 from apps.agent_worker.executor import TaskExecutor
-from apps.agent_worker.messaging import RabbitMQMessagePort
 from apps.agent_worker.options import WorkerOptions
+from apps.messaging import RabbitMQMessagePort
 from pydantic import ValidationError
 
 from enterprise_agent.runtime.errors import InvalidStateTransitionError, TaskNotFoundError

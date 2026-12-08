@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import signal
 import sys
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
@@ -68,8 +67,9 @@ from enterprise_agent.runtime.session.repository import SessionRepository
 from enterprise_agent.runtime.task.repository import TaskRepository
 from enterprise_agent.runtime.worker.repository import WorkerRepository
 
-from ..agent_worker.messaging import RabbitMQMessagePort
 from ..assembly import ensure_rabbitmq_configured
+from ..lifecycle import install_signal_handlers
+from ..messaging import RabbitMQMessagePort
 from .consumer import RecoveryConsumer, RecoveryRequestHandler
 from .topology import declare_maintenance_topology
 
@@ -188,7 +188,7 @@ async def run_maintenance_worker(settings: Settings) -> None:
         await declare_maintenance_topology(consume_channel, settings)
 
         stop = asyncio.Event()
-        _install_signal_handlers(stop)
+        install_signal_handlers(stop)
 
         consumer_task = asyncio.create_task(
             consumer.run(stop=stop), name="maintenance-consumer"
@@ -313,21 +313,6 @@ async def _gap_detection_loop(
                 logger.warning("检出 %d 个消息缺口（已发 ERROR 事件）", result.alerted)
         except Exception:
             logger.exception("缺口检测失败（已忽略，下一轮继续）")
-
-
-def _install_signal_handlers(stop: asyncio.Event) -> None:
-    """把 SIGTERM / SIGINT 接到停机信号上。
-
-    **只在 Unix 上装** —— Windows 没有 ``add_signal_handler``。
-
-    :param stop: 停机信号。
-    """
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):  # pragma: no cover —— 非 Unix
-            logger.warning("无法注册信号处理：%s", sig)
 
 
 def main() -> None:

@@ -88,8 +88,8 @@ from enterprise_agent.runtime.worker.lease_manager import LeaseManager, WorkerId
 from .agent_worker.consumer import TaskDispatchHandler, WorkerConsumer
 from .agent_worker.errors import WorkerConfigurationError
 from .agent_worker.executor import TaskExecutor
-from .agent_worker.messaging import RabbitMQMessagePort
 from .agent_worker.options import WorkerOptions
+from .messaging import RabbitMQMessagePort
 
 __all__ = [
     "DatabaseSessionProvider",

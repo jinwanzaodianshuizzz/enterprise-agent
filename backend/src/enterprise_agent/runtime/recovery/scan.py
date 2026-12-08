@@ -39,6 +39,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,6 +64,7 @@ __all__ = [
     "RECOVERY_ROUTING_KEY",
     "TASK_CREATED_ROUTING_KEY",
     "RecoveryCandidate",
+    "RecoveryReason",
     "RecoveryScanner",
 ]
 
@@ -80,6 +82,26 @@ RECOVERY_ROUTING_KEY = "task.recovery"
 _AGGREGATE_TYPE = "task"
 
 
+class RecoveryReason(StrEnum):
+    """「为什么判定这个 Task 需要恢复」（判定命中的原因）。
+
+    **为什么是枚举而不是裸字符串** —— 命中原因会**进事件载荷**
+    （``trigger`` 字段）⇒ 它是**跨进程可观测的数据**，不是内部实现细节。
+    裸字符串意味着「拼错一个字母」不会有任何报错，只会让下游**静默**
+    收到一个陌生的取值；枚举让取值集合**自证**。
+
+    **取值与条件一一对应** —— 条件 A ⇒ ``NO_VALID_LEASE``，
+    条件 B ⇒ ``DISPATCH_MISSING``；新增判定条件时**必须**新增成员，
+    不会悄悄复用旧取值。
+    """
+
+    #: 条件 A —— 执行权失效型（无有效租约且停滞超期）。
+    NO_VALID_LEASE = "no_valid_lease"
+
+    #: 条件 B —— 派发丢失型（``QUEUED`` 但派发事件不在途）。
+    DISPATCH_MISSING = "dispatch_missing"
+
+
 @dataclass(frozen=True)
 class RecoveryCandidate:
     """一个「待恢复」的 Task。
@@ -87,13 +109,12 @@ class RecoveryCandidate:
     :param task: 命中的 Task。
     :param attempt: **被恢复的那个** Run 的 attempt（= 该 Task 的最大 attempt）。
         恢复请求事件的幂等键与消息契约都用它。
-    :param reason: 命中原因 —— ``"no_valid_lease"``（条件 A）
-        或 ``"dispatch_missing"``（条件 B）。
+    :param reason: 命中原因 —— :class:`RecoveryReason` 的取值。
     """
 
     task: TaskRecord
     attempt: int
-    reason: str
+    reason: RecoveryReason
 
 
 class RecoveryScanner:
@@ -163,12 +184,18 @@ class RecoveryScanner:
             limit=limit,
         )
         for task in active:
-            if await self._leases.has_valid_lease(session, task_id=task.id):
+            if await self._leases.has_valid_lease(
+                session, task_id=task.id, now=moment
+            ):
                 # **还有人在持有执行权** —— 不动（规格 §7.5）。
+                #
+                # **用同一个参考时刻** —— 「停滞超期」与「租约仍有效」
+                # 是**一次判定里的两个判据**；两个判据用两个时钟 ⇒
+                # 边界上的 Task 会得到**自相矛盾**的结论。
                 continue
             attempt = await self._runs.max_attempt(session, task.id)
             candidates.append(
-                RecoveryCandidate(task=task, attempt=attempt, reason="no_valid_lease")
+                RecoveryCandidate(task=task, attempt=attempt, reason=RecoveryReason.NO_VALID_LEASE)
             )
 
         # —— 条件 B：派发丢失型 ——
@@ -184,7 +211,11 @@ class RecoveryScanner:
                 continue
             attempt = await self._runs.max_attempt(session, task.id)
             candidates.append(
-                RecoveryCandidate(task=task, attempt=attempt, reason="dispatch_missing")
+                RecoveryCandidate(
+                    task=task,
+                    attempt=attempt,
+                    reason=RecoveryReason.DISPATCH_MISSING,
+                )
             )
 
         return candidates

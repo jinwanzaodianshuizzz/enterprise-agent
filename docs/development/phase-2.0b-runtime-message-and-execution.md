@@ -153,11 +153,13 @@ backend/src/enterprise_agent/
 ├── apps/agent_worker/                # 【新建】进程入口
 │   ├── main.py                       # 进程入口（组合 + 消费循环 + 优雅停机）
 │   ├── consumer.py                   # 消费循环（领任务 → 执行 → 回写 → ACK）
-│   ├── messaging.py                  # MessagePort 的实现（组合层装配，ADR-0034 D3）
 │   ├── topology.py                   # 队列 / 交换机 / 死信的声明
 │   ├── executor.py                   # 执行入口的窄接口 + Harness 实现
 │   ├── options.py                    # Worker 进程参数
 │   └── errors.py                     # 装配期异常
+├── apps/messaging.py                 # MessagePort 的实现（组合层装配，ADR-0034 D3）
+│                                     # 【切片 D 修订】由 apps/agent_worker/ 上移 ——
+│                                     #   它已被两个进程共用（见 §14 D17 就地修订）
 └── apps/assembly.py                  # 【扩充】装配 Worker 所需组件
 ```
 
@@ -602,6 +604,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D15（就地修订 · 2026-12-08）** | **投递器可多实例** —— Maintenance Worker 进程**亦内嵌**一个投递器。**理由是恢复能力的自指问题**：投递器只住在 Agent Worker 里 ⇒ **Agent Worker 全挂时，恢复请求事件永远投不出去** —— 恢复能力在它最需要的场景里自己停摆。**其余表述不变** | [ADR-0044](../adr/0044-fault-recovery-contract.md) D18；[ADR-0045](../adr/0045-outbox-delivery-reliability.md) |
 | **D16** | **事件 ID 预分配 + 幂等命中不发事件** —— `new_uuid7()` 预分配并**同时**用作契约的 `event_id` 与 `outbox_event.id`；幂等重放**直接返回既有 Task、不发第二条事件**；事件另设 `idempotency_key`（租户内唯一）由部分唯一索引兜底 | 2026-12-06 裁决 J3；§7.1 / §7.2 |
 | **D17** | **`MessagePort` 的实现落在**组合层**（`apps/agent_worker/messaging.py`）—— 既不落基础设施层（那是**反向依赖**，规则②），也不落 Runtime 层（Runtime 不该知道具体 Broker） | ADR-0034 D3；2026-12-06 第 4 轮实施裁决 |
+| **D17（就地修订 · 2026-12-08）** | **实现的**位置仍在组合层**，但**上移到组合层根**（`apps/messaging.py`）—— 切片 D 起它被 **Agent Worker 与 Maintenance Worker 两个进程共用** ⇒ 留在 `apps/agent_worker/` 下会让另一个进程变成「借用别人的私有模块」，且**确认 / 拒绝语义一旦分叉成两份**，缺陷就只在一半进程里出现。**「落在组合层」这一裁决本身不变** | [ADR-0044](../adr/0044-fault-recovery-contract.md) D18；切片 D 规格 §16.1 偏离 #8 |
 | **D18** | **鲁棒通道必须显式 `initialize()`** —— `aio_pika` 的 `RobustChannel` 在**连接已建立之后**创建时，「已恢复」标记不会被置位；不显式初始化，第一次 `await` 会**永久挂死** | 2026-12-06 第 4 轮实施裁决（实测挂死） |
 
 ---
@@ -809,3 +812,4 @@ D4 幂等键是 `instance_id` 而非进程实例。
 | 1 | §14 D15 | **投递器可多实例** —— Maintenance Worker 亦内嵌一个投递器（自指问题：恢复能力不能只活在 Agent Worker 里） | ADR-0044 D18 |
 | 2 | §16.1 排除项表（末行） | 「`FAILED` 事件重投」**被取代**；`FAILED` 语义**收窄**为「失败**且已达上限**」 | ADR-0045 D1 / D7 |
 | 3 | §16.1 排除项表（Scheduler / Maintenance Worker / 失联 Worker 批量回收 / 投递失败退避重试一行） | **已落地** —— 切片 D 以 Scheduler + Maintenance Worker 两个进程落地（`EA-2D0-T08` / `T09`） | ADR-0044 D4 / D19 |
+| 4 | §7.1 目录树（`apps/agent_worker/messaging.py` 一行） + §14 D17 | **消息适配器上移到组合层根**（`apps/messaging.py`）—— 它已被两个进程共用；「落在组合层」这一裁决**不变**，变的只是**组合层内的位置** | ADR-0044 D18；切片 D 规格 §16.1 偏离 #8 |

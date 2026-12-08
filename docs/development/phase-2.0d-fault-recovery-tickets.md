@@ -814,3 +814,22 @@ T08（Scheduler 产生恢复请求；端到端验收需要它）。
 
 规格 §16.1 偏离 #4 改口径、§16.2 补变异记录、§16.3 补 A8 / A15 / A16 对照；
 ADR-0044「修订与追溯」补补做记录（**决策条款本身未变**）。
+
+**2026-12-08 · 代码审查的**第二类**问题（结构与重复）** —— 不是「做错了」，
+是「放错了 / 复制了 / 放弃了类型检查」：
+
+| # | 问题 | 修补 |
+|---|---|---|
+| S1 | 消息适配器住在 `apps/agent_worker/`，却被 Maintenance Worker 共用 | 上移到组合层根 `apps/messaging.py`（**确认 / 拒绝语义只有一处**） |
+| S2 | 三个进程入口各带一份**逐字相同**的 `_install_signal_handlers` | 抽到 `apps/lifecycle.py::install_signal_handlers`（**唯一实现**） |
+| S3 | `RecoveryRequestHandler` 的形参是 `Any \| None` | 收窄为 `CheckpointRefPort` / `SessionRepository` / `TaskRecord` |
+| S4 | `RecoveryCandidate.reason` 是裸 `str`（会进事件载荷） | 改为 `RecoveryReason` 枚举（`StrEnum`） |
+| S5 | `has_valid_lease` 按**真实时钟**判，而停滞判定用**注入时刻** | 参考时刻**可注入**（`now=`），两个判据**同一个钟** |
+
+补测：新增 `tests/unit/test_composition_layer_ownership.py`（15 条归属与去重守卫）；
+`test_recovery_scan.py` 补一条能分辨两个时钟的用例；
+变异检验补 4 条（**逐条实测回退即红**）。
+
+规格 §16.1 补偏离 #8 ~ #11、§16.2 补变异记录 #16 ~ #19；
+切片 B §7.1 目录树 / §14 D17 / §18 修订表加**就地修订指针**；
+ADR-0044 D6 加就地修订（参考时刻可注入）、「修订与追溯」补记录。

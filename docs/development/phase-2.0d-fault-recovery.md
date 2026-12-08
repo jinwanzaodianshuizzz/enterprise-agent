@@ -836,6 +836,10 @@ Scheduler（周期触发）
 | 5 | §7.1 条件 A「其**当前 Run**不存在有效租约」 | 判据放宽为「该 **Task** 上不存在有效租约」 | 有效租约按 `task_id` 判定（租约表有 `task_id` 列）；「当前 Run 的租约」需先定位 Run，而租约表上 `run_id` **可空**（Task 级接管形态），按 Run 判会漏判 |
 | 6 | §12.2 的命名（`EA_MAINTENANCE_QUEUE` 等） | **按表格取值**（表格与同节「改名理由」段**自相矛盾**，见 §17.1 的说明） | 表格是具体取值（裁决结果），理由段是残留表述 |
 | 7 | §5.2「`runtime/scheduler/` 编排（何时扫、扫多宽）」 | 调度器放在 `runtime/scheduler/scheduler.py`，**判定器**放在 `runtime/recovery/scan.py` | 与 §5.1 的「判定在 `runtime/recovery/`、编排在 `runtime/scheduler/`」一致；此处只是把 §5.2 的表述与 §5.1 对齐 |
+| 8 | §15 交付物 #9 的 Maintenance Worker **复用** Agent Worker 的消息适配器 | 适配器**上移**到组合层根 `apps/messaging.py`（切片 B 的 `apps/agent_worker/messaging.py` **移走**） | 它已被**两个进程**共用 ⇒ 放在 `agent_worker/` 下会让 Maintenance Worker 变成「借用别人的私有模块」；**确认 / 拒绝语义只有一处**（分叉 ⇒ 「消息被确认了但活没干完」只在一半进程里出现） |
+| 9 | 三个进程入口各自实现停机信号处理 | 抽到 `apps/lifecycle.py::install_signal_handlers`（**唯一实现**） | 三份**逐字相同**的实现 = 三个独立修改点 ⇒ 某个进程的停机行为与其余两个不一致，而这种不一致**只在真停机时**暴露 |
+| 10 | `RecoveryCandidate.reason` 为裸 `str` | 改为 `RecoveryReason` 枚举（`StrEnum`） | 该值会**进事件载荷**（`trigger`）⇒ 是跨进程可观测数据；裸字符串「拼错一个字母」无任何报错，只会让下游静默收到陌生取值 |
+| 11 | `RecoveryRequestHandler` 的 `checkpoint_coordinator` / `sessions` 形参为 `Any \| None` | 收窄为 `CheckpointRefPort` / `SessionRepository` | `Any` 等于**放弃类型检查**；组合层拿得到精确类型（`CheckpointCoordinator` 实现 `CheckpointRefPort`）⇒ 签名对不上时 mypy 直接报错 |
 
 ### 16.2 变异检验记录
 
@@ -856,6 +860,10 @@ Scheduler（周期触发）
 | 13 | 进程入口**不**接 `CheckpointCoordinator` / `SessionRepository`（传 `None`） | `test_进程入口接线了引用补登记` 转红（引用补登记成**死代码**） |
 | 14 | Agent Worker **不**声明维护拓扑 | `test_AgentWorker也声明维护拓扑` 转红（维护队列在 Agent Worker 全挂时**不可路由** ⇒ 恢复请求投递失败） |
 | 15 | 恢复编排**不**做 Session 互斥单点检查 | `test_同会话另有活动任务则本轮跳过` 转红（恢复会**放大**同会话并发） |
+| 16 | 进程目录下**放一份**消息适配器副本 | `test_没有进程私有的消息适配器副本` 转红（确认 / 拒绝语义分叉成两份） |
+| 17 | 进程入口**自带一份** ``_install_signal_handlers`` | `test_进程入口不重复实现信号处理` 转红（停机语义分叉成三份） |
+| 18 | 进程入口**不**接共享的信号处理 | `test_进程入口使用共享的信号处理` 转红（抽出来了但没人用） |
+| 19 | `has_valid_lease` **忽略**注入的参考时刻（按真实时钟判） | `test_租约判定与停滞判定用同一个时刻` 转红（一次判定的两个判据用了两个时钟） |
 
 ### 16.3 验收项对照
 

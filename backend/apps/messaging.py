@@ -1,6 +1,7 @@
 """``MessagePort`` 的 RabbitMQ 实现（组合层装配）。
 
-（Phase 2.0b · 切片 B · EA-2B0-T07 · 规格 §9.5 / §11.2）
+（Phase 2.0b · 切片 B · EA-2B0-T07 · 规格 §9.5 / §11.2；
+Phase 2.0d 切片 D · EA-2D0-T09 —— 由 ``apps/agent_worker/`` 移到组合层根）
 
 **这个模块是什么** —— 把基础设施层的 :class:`RabbitMQChannel`（中立信封 +
 声明 + 发布）**适配**成 Runtime 侧的窄接口 :class:`MessagePort`。
@@ -17,6 +18,15 @@ Runtime 与组合层只认端口，**不认具体 Broker**。
 
 于是只剩组合层 —— **依赖注入的装配处**（``apps/assembly.py`` 已经是
 Runtime 与 Harness 的装配点）。
+
+**为什么在组合层根而不是某个进程目录下**（切片 D 的修订）——
+本适配器**不专属**任何一个进程：Agent Worker（切片 B）与
+Maintenance Worker（切片 D）**共用**同一份实现 ⇒ 放在
+``apps/agent_worker/`` 下会让 Maintenance Worker 变成
+「借用别人的私有模块」，而同一份确认 / 拒绝语义一旦分叉成两份，
+「消息被确认了但活没干完」这类缺陷就会**只在一半的进程里出现**。
+**确认语义只有一处** —— 这与「端口实现复用同一份，不做两个副本」
+是同一条纪律。
 
 **确认语义的落点** —— 端口规定「确认与拒绝由适配器独占」：
 本类**独占**确认权 —— 处理正常返回即 **ACK**，处理抛异常即 **NACK**

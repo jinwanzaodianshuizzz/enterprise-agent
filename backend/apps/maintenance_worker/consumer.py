@@ -34,15 +34,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from typing import Any, Protocol
+from typing import Protocol
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.infrastructure.database.checkpointer import CheckpointPointer
 from enterprise_agent.runtime.errors import TaskNotFoundError
 from enterprise_agent.runtime.messaging.contracts import parse_task_recovery_request
+from enterprise_agent.runtime.ports.checkpoint_port import CheckpointRefPort
 from enterprise_agent.runtime.ports.messaging_port import MessagePort, ReceivedMessage
 from enterprise_agent.runtime.recovery.orchestration import RecoveryOrchestrator
 from enterprise_agent.runtime.scopes import SessionScope
-from enterprise_agent.runtime.task.repository import TaskRepository
+from enterprise_agent.runtime.session.repository import SessionRepository
+from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +90,9 @@ class RecoveryRequestHandler:
     :param write_scope: **写会话作用域**（恢复动作与补登记共用的事务）。
     :param checkpoint_reader: Checkpointer 读取口（``aget_tuple`` 形状，
         与 Agent Worker 侧同一协议）；``None`` 时不补登记引用。
-    :param checkpoint_coordinator: Checkpoint 引用协调器；``None`` 时不补登记。
+    :param checkpoint_coordinator: Checkpoint 引用协调器
+        （``CheckpointRefPort`` 形状 —— 本处理器只用它的 ``register_reference``）；
+        ``None`` 时不补登记。
     :param sessions: 会话仓储 —— 反查 ``thread_id``（Checkpoint 用）。
     """
 
@@ -97,8 +103,8 @@ class RecoveryRequestHandler:
         orchestrator: RecoveryOrchestrator,
         write_scope: SessionScope,
         checkpoint_reader: CheckpointReader | None = None,
-        checkpoint_coordinator: Any | None = None,
-        sessions: Any | None = None,
+        checkpoint_coordinator: CheckpointRefPort | None = None,
+        sessions: SessionRepository | None = None,
     ) -> None:
         """构造处理器（**不建立连接**）。"""
         self._tasks = tasks
@@ -152,7 +158,7 @@ class RecoveryRequestHandler:
                 run_id=outcome.old_run_id,
             )
 
-    async def _load_task(self, task_id: uuid.UUID) -> Any:
+    async def _load_task(self, task_id: uuid.UUID) -> TaskRecord | None:
         """按消息里的 ``task_id`` 取 Task 行。
 
         **租户由行反查** —— 消息里的 ``tenant_id`` **不可信**
@@ -163,7 +169,7 @@ class RecoveryRequestHandler:
 
     async def _repair_checkpoint_reference(
         self,
-        session: Any,
+        session: AsyncSession,
         *,
         task_id: uuid.UUID,
         session_id: uuid.UUID,

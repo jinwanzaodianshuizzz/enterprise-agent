@@ -20,6 +20,7 @@ from enterprise_agent.runtime.recovery.scan import (
     RECOVERY_ROUTING_KEY,
     TASK_CREATED_ROUTING_KEY,
     RecoveryCandidate,
+    RecoveryReason,
     RecoveryScanner,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "RECOVERY_ROUTING_KEY",
     "TASK_CREATED_ROUTING_KEY",
     "RecoveryCandidate",
+    "RecoveryReason",
     "RecoveryScanner",
 ]

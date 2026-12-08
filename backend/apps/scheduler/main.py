@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import signal
 import sys
 from contextlib import AbstractAsyncContextManager
 
@@ -52,6 +51,8 @@ from enterprise_agent.infrastructure.resource_sets import (
 from enterprise_agent.runtime.event.manager import EventManager
 from enterprise_agent.runtime.recovery.scan import RecoveryScanner
 from enterprise_agent.runtime.scheduler.scheduler import RecoveryScheduler
+
+from ..lifecycle import install_signal_handlers
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ async def run_scheduler(settings: Settings) -> None:
         )
 
         stop = asyncio.Event()
-        _install_signal_handlers(stop)
+        install_signal_handlers(stop)
 
         task = asyncio.create_task(scheduler.run(stop=stop), name="scheduler-scan")
         try:
@@ -100,22 +101,6 @@ async def run_scheduler(settings: Settings) -> None:
             await asyncio.gather(task, return_exceptions=True)
     finally:
         await manager.stop_all()
-
-
-def _install_signal_handlers(stop: asyncio.Event) -> None:
-    """把 SIGTERM / SIGINT 接到停机信号上。
-
-    **只在 Unix 上装** —— Windows 没有 ``add_signal_handler``；
-    那里退回到默认的键盘中断行为。
-
-    :param stop: 停机信号。
-    """
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):  # pragma: no cover —— 非 Unix
-            logger.warning("无法注册信号处理：%s", sig)
 
 
 def main() -> None:

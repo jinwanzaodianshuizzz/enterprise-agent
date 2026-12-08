@@ -27,7 +27,11 @@ from typing import Any, cast
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from enterprise_agent.runtime.recovery.scan import RecoveryCandidate, RecoveryScanner
+from enterprise_agent.runtime.recovery.scan import (
+    RecoveryCandidate,
+    RecoveryReason,
+    RecoveryScanner,
+)
 from enterprise_agent.runtime.scheduler.scheduler import RecoveryScheduler
 
 pytestmark = [pytest.mark.unit]
@@ -246,7 +250,7 @@ async def test_判定出待恢复发事件() -> None:
     )
 
     候选 = RecoveryCandidate(
-        task=cast(Any, _假任务()), attempt=1, reason="no_valid_lease"
+        task=cast(Any, _假任务()), attempt=1, reason=RecoveryReason.NO_VALID_LEASE
     )
     await 扫描器._publish_detected(cast(AsyncSession, object()), candidate=候选)
 
@@ -262,7 +266,7 @@ async def test_无事件出口时不发事件() -> None:
     扫描器 = RecoveryScanner(grace_period_seconds=60.0)
 
     候选 = RecoveryCandidate(
-        task=cast(Any, _假任务()), attempt=1, reason="no_valid_lease"
+        task=cast(Any, _假任务()), attempt=1, reason=RecoveryReason.NO_VALID_LEASE
     )
     await 扫描器._publish_detected(cast(AsyncSession, object()), candidate=候选)
 
