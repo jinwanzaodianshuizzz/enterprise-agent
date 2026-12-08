@@ -859,7 +859,7 @@ Worker 的双路感知：
 | # | 内容 | 归属 |
 |---|---|---|
 | 1 | token 级流式 / `MESSAGE_DELTA` 产生 | 需重开 `ChatModel` / `GraphRunner` 协议（ADR-0042 D1） |
-| 2 | Resume（从 checkpoint 续跑） | 切片 D（ADR-0042 D11） |
+| 2 | Resume（从 checkpoint 续跑） | ~~切片 D（ADR-0042 D11）~~ —— **已裁决（2026-12-08）**：切片 D **明确不做** Resume，归 **Phase 3 候选**（「Worker 重启后可以恢复任务」≠「从 checkpoint 续跑」）。本期靠工具幂等键 + 外部业务状态查询兜底 | [ADR-0044](../adr/0044-fault-recovery-contract.md) D2 |
 | 3 | 恢复扫描 / Scheduler / Maintenance Worker | 切片 D |
 | 4 | 失联 Worker 的批量回收 | 切片 D |
 | 5 | 外部业务操作的取消语义（查业务状态不盲目中断） | Phase 4（Tool 系统） |
@@ -996,3 +996,15 @@ Worker 的双路感知：
   并让切片 B §10.3 的复核收口为「Ports 不需扩宽」的终局结论；
 - ⑨ **守卫精确放宽而非删除** —— 守卫的价值是约束边界，不是禁止功能；
 - ⑩ **手写 SSE 解析** —— `EventSource` 不能带 header，query 传令牌是实质安全缺陷。
+
+
+---
+
+## 修订（就地修订 · Phase 2.0d 切片 D）
+
+> **纪律** —— 按 [ADR-0031](../adr/0031-adr-granularity-ladder-and-retrofit.md) D3，
+> **加指针、不静默覆盖**。
+
+| # | 被修订处 | 修订内容 | 依据 |
+|---|---|---|---|
+| 1 | §16 排除项表（「Resume」一行） | Resume **归 Phase 3 候选** —— 切片 D 明确不做（「可以恢复任务」≠「从 checkpoint 续跑」） | [ADR-0044](../adr/0044-fault-recovery-contract.md) D2 |

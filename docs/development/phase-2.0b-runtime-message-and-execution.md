@@ -599,6 +599,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | **D13** | **执行权校验点落在 Runtime 侧编排层** —— Worker 在**登记与状态写入之前**校验租约有效性；**Ports 签名不变宽**，`CheckpointCoordinator` 不感知执行权 | ADR-0033 D4；CLAUDE.md §5.9 |
 | **D14** | **生产者侧新开一票 `EA-2B0-T11`** —— `create_task` **同事务**登记 Outbox 事件（闭合 Outbox Pattern 的前半段）；生产者与消费者**分票** | §6 / §18；2026-12-06 裁决 J1 |
 | **D15** | **投递器由 Agent Worker 进程内嵌持有** —— 与消费循环**并行**（独立协程 + 独立 Channel 作用域）；**不进 API 进程**（MQ 对 API 是可选依赖，忘配 MQ 会静默堆积）、**不新增独立投递进程**（超出既有进程清单） | 2026-12-06 裁决 J2；§13 |
+| **D15（就地修订 · 2026-12-08）** | **投递器可多实例** —— Maintenance Worker 进程**亦内嵌**一个投递器。**理由是恢复能力的自指问题**：投递器只住在 Agent Worker 里 ⇒ **Agent Worker 全挂时，恢复请求事件永远投不出去** —— 恢复能力在它最需要的场景里自己停摆。**其余表述不变** | [ADR-0044](../adr/0044-fault-recovery-contract.md) D18；[ADR-0045](../adr/0045-outbox-delivery-reliability.md) |
 | **D16** | **事件 ID 预分配 + 幂等命中不发事件** —— `new_uuid7()` 预分配并**同时**用作契约的 `event_id` 与 `outbox_event.id`；幂等重放**直接返回既有 Task、不发第二条事件**；事件另设 `idempotency_key`（租户内唯一）由部分唯一索引兜底 | 2026-12-06 裁决 J3；§7.1 / §7.2 |
 | **D17** | **`MessagePort` 的实现落在**组合层**（`apps/agent_worker/messaging.py`）—— 既不落基础设施层（那是**反向依赖**，规则②），也不落 Runtime 层（Runtime 不该知道具体 Broker） | ADR-0034 D3；2026-12-06 第 4 轮实施裁决 |
 | **D18** | **鲁棒通道必须显式 `initialize()`** —— `aio_pika` 的 `RobustChannel` 在**连接已建立之后**创建时，「已恢复」标记不会被置位；不显式初始化，第一次 `await` 会**永久挂死** | 2026-12-06 第 4 轮实施裁决（实测挂死） |
@@ -660,7 +661,7 @@ CLAUDE.md §5.9：「**过期 Worker 不得继续写入 Runtime 状态或产生�
 | Scheduler、Maintenance Worker、**失联 Worker 的批量回收**、投递失败退避重试 | 切片 D |
 | **Task 级业务幂等键**的**读取点**（从 `Idempotency-Key` 请求头取出并传给 `create_task`） | 随 **Task 创建端点**落地 —— ADR-0038 D6 ~ D7 |
 | 前端（`frontend/` 目录） | Phase 1.3 / 切片 C |
-| 投递器的**退避重试**与 `FAILED` 事件重投 | 切片 D（需要「下次重试时间」列 → Schema 变更） |
+| 投递器的**退避重试**与 `FAILED` 事件重投 | ~~切片 D（需要「下次重试时间」列 → Schema 变更）~~ —— **已落地（2026-12-08）**：切片 D 以 `RETRYING` 状态 + `next_attempt_at` 列实现退避重试；「`FAILED` 事件重投」**被取代**（不再是独立机制）：可重试的失败落 `RETRYING`，由到期重投驱动；只有超限才停在 `FAILED`。**`FAILED` 的语义因此收窄**为「投递失败**且已达上限、放弃**」 | [ADR-0045](../adr/0045-outbox-delivery-reliability.md) D1 / D7 |
 
 ### 16.2 依据同层排除（不提前实现）
 
@@ -793,3 +794,18 @@ D4 幂等键是 `instance_id` 而非进程实例。
 「旧 Worker 写入被拒」的最终保障；本次修的是**竞争场景下胜者的执行权凭证
 被误毁**这一更前置的问题。
 
+
+
+---
+
+## 18. 修订（就地修订 · Phase 2.0d 切片 D）
+
+> **纪律** —— 切片 D 落地后，本规格有三处**实施期裁决**需要回写；
+> 按 [ADR-0031](../adr/0031-adr-granularity-ladder-and-retrofit.md) D3，
+> **加指针、不静默覆盖**（规则写在被修订处，原始裁决保留）。
+
+| # | 被修订处 | 修订内容 | 依据 |
+|---|---|---|---|
+| 1 | §14 D15 | **投递器可多实例** —— Maintenance Worker 亦内嵌一个投递器（自指问题：恢复能力不能只活在 Agent Worker 里） | ADR-0044 D18 |
+| 2 | §16.1 排除项表（末行） | 「`FAILED` 事件重投」**被取代**；`FAILED` 语义**收窄**为「失败**且已达上限**」 | ADR-0045 D1 / D7 |
+| 3 | §16.1 排除项表（Scheduler / Maintenance Worker / 失联 Worker 批量回收 / 投递失败退避重试一行） | **已落地** —— 切片 D 以 Scheduler + Maintenance Worker 两个进程落地（`EA-2D0-T08` / `T09`） | ADR-0044 D4 / D19 |

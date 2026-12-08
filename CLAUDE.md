@@ -537,6 +537,7 @@ Phase 2.0d 切片 D 新增 7 项 `EA_MAINTENANCE_*`（3 项）/ `EA_RECOVERY_MAX
 | Phase 2.0b | Phase 2 切片 B（消息与执行） | [`docs/development/phase-2.0b-runtime-message-and-execution.md`](docs/development/phase-2.0b-runtime-message-and-execution.md) · [ADR-0034](docs/adr/0034-runtime-messaging-contract-and-queue-topology.md) |
 | Phase 2.0e | Phase 2 切片 E（接入层与配置发布） | [`docs/development/phase-2.0e-access-and-config-publication.md`](docs/development/phase-2.0e-access-and-config-publication.md) · [ADR-0041](docs/adr/0041-task-creation-endpoint-and-config-snapshot-provenance.md) |
 | Phase 2.0c | Phase 2 切片 C（流式与可观测）—— **✅ 已落地**（2026-12-07） | [`docs/development/phase-2.0c-streaming-and-observability.md`](docs/development/phase-2.0c-streaming-and-observability.md) · [ADR-0042](docs/adr/0042-phase-2-slice-c-streaming-and-observability.md) |
+| Phase 2.0d | Phase 2 切片 D（故障恢复）—— **✅ 已落地**（2026-12-08） | [`docs/development/phase-2.0d-fault-recovery.md`](docs/development/phase-2.0d-fault-recovery.md) · [ADR-0044](docs/adr/0044-fault-recovery-contract.md) · [ADR-0045](docs/adr/0045-outbox-delivery-reliability.md) |
 | — | 阶段编号映射与 Phase 1 验收裁剪 | [ADR-0027](docs/adr/0027-phase-numbering-mapping-and-phase1-acceptance-trim.md) |
 | — | CI 门禁与文档一致性守护 | [ADR-0028](docs/adr/0028-ci-gate-and-doc-consistency-guard.md) |
 | — | Phase 2 切片规划与技术选型 | [ADR-0029](docs/adr/0029-phase-2-slicing-and-key-choices.md) |

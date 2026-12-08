@@ -2534,6 +2534,74 @@ def _首个导入行号(源码: str, 模块名: str) -> int:
     return 0
 
 
+def 规则十一之镜像_runtime恢复不得碰事件仓储() -> list[违规记录]:
+    """``runtime/recovery/`` 下**不得** import ``runtime.event`` 的仓储 / 实现模块。
+
+    **这是规则十一的镜像**（Phase 2.0d · 切片 D · ADR-0044）——
+    恢复动作发事件**经** ``EventPort``，**不直接**写
+    ``runtime.event.repository``；否则 ``seq`` 的分配权被绕开。
+
+    **只管 ``runtime/recovery/``** —— Runtime 内部其它模块
+    （如 ``runtime/event/manager.py`` 本身）当然要碰事件仓储；
+    这条规则约束的是**恢复这条链路**上的模块。
+    """
+    违规: list[违规记录] = []
+    for 路径 in sorted((源码根 / "runtime" / "recovery").rglob("*.py")):
+        源码 = 路径.read_text(encoding="utf-8")
+        for 名字 in _收集导入模块名(源码):
+            if not 名字.startswith("enterprise_agent.runtime.event"):
+                continue
+            if 名字 in (
+                "enterprise_agent.runtime.ports.event_port",
+                # **纯枚举模块** —— 零依赖、无仓储、无 ORM。
+                "enterprise_agent.runtime.event.types",
+            ):
+                continue
+            违规.append(
+                违规记录(
+                    规则="恢复链路直连事件仓储",
+                    位置=f"{路径}:{_首个导入行号(源码, 名字)}",
+                    说明=(
+                        f"runtime/recovery/ 不得 import {名字} —— "
+                        "恢复动作发事件只经 EventPort"
+                    ),
+                )
+            )
+    return 违规
+
+
+def test_规则十一之镜像_恢复链路不碰事件仓储() -> None:
+    """回归哨兵 —— 恢复动作只经 ``EventPort`` 发事件（ADR-0044）。"""
+    违规 = 规则十一之镜像_runtime恢复不得碰事件仓储()
+
+    assert 违规 == [], "架构违规:\n" + "\n".join(
+        f"[{项.规则}] {项.位置} —— {项.说明}" for 项 in 违规
+    )
+
+
+def test_规则十一之镜像_能检出注入的仓储导入(tmp_path: Path) -> None:
+    """**变异检验** —— 往恢复模块里 import 事件仓储，断言必须失败。"""
+    路径 = _写临时文件(
+        tmp_path / "enterprise_agent" / "runtime" / "recovery",
+        "bad.py",
+        "from enterprise_agent.runtime.event.repository import EventRepository\n",
+    )
+
+    源码 = 路径.read_text(encoding="utf-8")
+    命中 = [
+        名字
+        for 名字 in _收集导入模块名(源码)
+        if 名字.startswith("enterprise_agent.runtime.event")
+        and 名字
+        not in (
+            "enterprise_agent.runtime.ports.event_port",
+            "enterprise_agent.runtime.event.types",
+        )
+    ]
+
+    assert 命中 == ["enterprise_agent.runtime.event.repository"]
+
+
 def test_规则十一_harness不碰事件仓储() -> None:
     """回归哨兵 —— Harness 只经 ``EventPort`` 发布事件（验收 A10）。"""
     违规 = 规则十一_harness不得碰事件仓储()

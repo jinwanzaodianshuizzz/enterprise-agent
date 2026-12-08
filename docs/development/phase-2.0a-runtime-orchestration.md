@@ -826,7 +826,7 @@ CLAUDE.md §5.3 定 Checkpoint Coordinator 的职责是三件：**引用维护**
 | **D5** | Run 迁移表 = §7.3 的表 | `PENDING → LOST` 不可省（Worker 领了 Task 未转 RUNNING 就失联）；`LOST` 是终态，恢复走新 Run |
 | **D6** | 三个 Manager **都不开事务**（收外部 `AsyncSession`） | 基线 §14.1 要求 Outbox 与业务写入同事务；Manager 自己开事务会让调用方无法把 Outbox 写纳入同一事务 |
 | **D7** | 获取锁靠**唯一索引冲突**，**不做先查后写** | 先查后写有竞态窗口；基线 §9.2 + ADR-0019 §三均定「以数据库约束直接实现」 |
-| **D8** | 过期锁**允许抢占**，抢占时从 `runtime.fencing_token_seq` 取新 `fencing_token` | 不可抢占则 Worker 崩溃后 Session 永久卡死（维护 Worker 在切片 D 才存在）；换 token 防旧持有者继续写 |
+| **D8** | 过期锁**允许抢占**，抢占时从 `runtime.fencing_token_seq` 取新 `fencing_token` | 不可抢占则 Worker 崩溃后 Session 永久卡死（~~维护 Worker 在切片 D 才存在~~ —— **该前提已成立**：Maintenance Worker 于 2026-12-08 随切片 D 落地）；换 token 防旧持有者继续写 |
 | **D9** | `session_lock` 由 **`SessionManager`** 持有 | 锁的唯一键维度是 `session_id`，语义是「这段对话现在有人在用」；`RunManager` 是使用者不是所有者 |
 | **D10** | 释放操作**幂等**，且**校验持有者** | 重复释放不报错；旧持有者不得释放已被抢占的新持有者的锁 |
 | **D11** | Ports 覆盖范围 = `CheckpointRefPort` + `EventPort`（边界文档 §3.4 已定，不增不减）；`EventPort` **只定义不实现** | Event Manager 属切片 C；提前实现会撞车 |

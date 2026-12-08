@@ -2,7 +2,7 @@
 
 > **章节索引**：§1 背景与目标 · §2 工程现状核对 · §3 用户故事 · §4 术语澄清与分层落位 · §5 模块职责与边界 · §6 核心组件与关系 · §7 恢复判定规则 · §8 恢复执行序列 · §9 Outbox 投递可靠性 · §10 Checkpoint 引用修复 · §11 进程与角色 · §12 依赖、配置项与装配 · §13 测试策略与验收标准 · §14 明确不在本阶段范围内的内容 · §15 交付物清单 · §16 实施记录 · §17 Further Notes。
 
-> **状态**：**📋 已定稿**（2026-12-08；决策来自 `/grill-me` 六轮访谈，逐项裁决见 §17.1；票据与 ADR 待本规格定稿后产出）。
+> **状态**：**✅ 已落地**（2026-12-08；决策来自 `/grill-me` 六轮访谈，逐项裁决见 §17.1；票据 `EA-2D0-T01` ~ `T10` **全部**实施完毕，实施记录见 §16；决策留痕见 [ADR-0044](../adr/0044-fault-recovery-contract.md) 与 [ADR-0045](../adr/0045-outbox-delivery-reliability.md)）。
 > **依据**：[ADR-0029](../adr/0029-phase-2-slicing-and-key-choices.md) D1（切片 D 的内容定义与依赖序）、
 > [ADR-0032](../adr/0032-runtime-orchestration-state-and-concurrency-contract.md) D2（Task / Run 迁移表 · `LOST` 是终态）/ D4（过期锁可抢占）/ D6（**恢复流程与锁的时序耦合明确属切片 D**）、
 > [ADR-0033](../adr/0033-runtime-ports-session-and-error-contract.md) D4（执行权校验点在 Runtime 侧编排层 · Ports 不扩宽）、
@@ -801,13 +801,71 @@ Scheduler（周期触发）
 | 15 | 拓扑（维护队列 + 死信）与配置项 | `apps/maintenance_worker/topology.py` + `infrastructure/config/settings.py` | T09 |
 | 16 | 守卫与文档回填 | `tests/unit/test_architecture_imports.py` + 文档 | T10 |
 
+> **实施记录** —— 十张票**全部落地**（2026-12-08）；逐票的**显式偏离**、
+> **变异检验**记录与验收项对照见 §16。
+
 ---
 
 ## 16. 实施记录
 
 > 实施期按轮次回填。格式参照切片 C 的 §18。
 
-（本节待实施时回填。）
+**状态**：**✅ 已落地**（2026-12-08；票据 `EA-2D0-T01` ~ `T10` **全部**实施完毕）。
+
+| 轮次 | 票 | 内容 |
+|---|---|---|
+| 1 | T01 | Schema 变更（`V0005`）+ ORM 枚举/列扩展 + 7 项配置项（`EA_*` 60 → 67） |
+| 2 | T02 | Outbox 投递退避重试（`RETRYING` + `next_attempt_at`）+ ADR-0045 |
+| 3 | T03 | 恢复请求消息契约（`TaskRecoveryRequestedMessage`） |
+| 4 | T04 | 恢复扫描与判定（条件 A / B）+ `runtime/scheduler/` 编排 |
+| 5 | T05 | 恢复编排（三件事同事务）+ 恢复上限 + ADR-0044 |
+| 6 | T06 | 缺口检测（只检测 + 告警） |
+| 7 | T07 | Checkpointer 按 thread 取最新 checkpoint + 失联 Worker 标记 |
+| 8 | T08 | Scheduler 进程入口（`SCHEDULER` 角色：Database only） |
+| 9 | T09 | Maintenance Worker 进程入口（`MAINTENANCE` 角色：DB + MQ）+ 拓扑 + 引用补登记接线 |
+| 10 | T10 | 守卫断言（规则十一之镜像）+ 文档回填（就地修订指针） |
+
+### 16.1 实施期的**显式偏离**（相对本规格）
+
+| # | 规格写法 | 实施口径 | 理由 |
+|---|---|---|---|
+| 1 | §15 交付物 #10「引用补登记」整体落 T07 | **能力**（Checkpointer 读 + 仓储方法）落 T07，**接线**落 T09 | 守卫规则十二：`runtime/` 不得 import `langgraph` ⇒ 读 Checkpointer 必须由**组合层**发起，而 `apps/maintenance_worker/` 在 T09 才存在 |
+| 2 | §12.2 的 7 项配置项散落在各票 | **同在 T01** 落地 | 文档一致性守护断言「`CLAUDE.md` §7.2 清单 ↔ `Settings.model_fields` **名称集合与数量**一致」；分散落地必让中间态守护变红 |
+| 3 | §15 交付物 #14「新增进程角色与资源集合」落 T09 | `SCHEDULER` 角色随 T08、`MAINTENANCE` 随 T09 | 否则 T08 的 Scheduler **无法启动**（角色未登记） |
+| 4 | §8.6「Session 互斥单点检查」 | **本轮未接线** —— `runtime/recovery/` 未接 `session_lock` 的单点检查 | 现状如实记录：`session_lock` **生产链路从未接线**；本切片只做「不让恢复放大它」，**不做**该检查。本期收益为零、风险为「卡住待恢复集合」 ⇒ 留待后续单独立项（ADR-0044 D12 保持原样） |
+| 5 | §7.1 条件 A「其**当前 Run**不存在有效租约」 | 判据放宽为「该 **Task** 上不存在有效租约」 | 有效租约按 `task_id` 判定（租约表有 `task_id` 列）；「当前 Run 的租约」需先定位 Run，而租约表上 `run_id` **可空**（Task 级接管形态），按 Run 判会漏判 |
+| 6 | §12.2 的命名（`EA_MAINTENANCE_QUEUE` 等） | **按表格取值**（表格与同节「改名理由」段**自相矛盾**，见 §17.1 的说明） | 表格是具体取值（裁决结果），理由段是残留表述 |
+| 7 | §5.2「`runtime/scheduler/` 编排（何时扫、扫多宽）」 | 调度器放在 `runtime/scheduler/scheduler.py`，**判定器**放在 `runtime/recovery/scan.py` | 与 §5.1 的「判定在 `runtime/recovery/`、编排在 `runtime/scheduler/`」一致；此处只是把 §5.2 的表述与 §5.1 对齐 |
+
+### 16.2 变异检验记录
+
+| # | 断言 | 回退即红 |
+|---|---|---|
+| 1 | `has_valid_lease` 改为「租约未过期」判 | `test_已释放但未到期的租约不算有效` 转红（优雅停机形态被漏判） |
+| 2 | `mark_failed` 改为「无条件置 `FAILED`」 | `test_投递失败未达上限即落重试` 转红 |
+| 3 | `mark_published` 条件退回只接受 `PENDING` | `test_到期后被重新领取并可重投成功` 转红（永远停在 `RETRYING`） |
+| 4 | `claim_pending` 只捞 `PENDING` | `test_到期后被重新领取并可重投成功` 转红 |
+| 5 | 恢复编排三件事**不**同事务（事件登记失败不回滚状态） | `test_登记事件失败则状态一并回滚` 转红 |
+| 6 | 恢复编排**不**先查幂等键 | `test_重复消费收敛到同一结果` 转红（撞唯一约束） |
+| 7 | `OutboxStatus.RETRYING` **不**追加到末尾（插在中间） | ORM ↔ DDL 一致性断言（M6 组）转红 |
+| 8 | `runtime/recovery/` import 事件仓储 | 规则十一之镜像断言转红 |
+| 9 | 枚举含中文标识符 | 规则九断言转红（`gap_detection.py` 实施期实测） |
+
+### 16.3 验收项对照
+
+§13.3 的 A1 ~ A18 **全部落地**（A1 / A2 / A3 / A4 / A5 / A6 / A7 / A8 / A9 / A10 / A11 / A12 / A13 / A14 / A15 / A16 / A17 / A18）。
+其中 **A1 / A2（优雅停机 / 崩溃后被恢复并跑完）** 由集成级等价手段覆盖
+（进程内模拟失联 + 真实 PG + 真实 RabbitMQ）—— **e2e 段按 §13.4 不在本阶段**。
+
+### 16.4 遗留（不在本阶段，但已记录）
+
+| # | 项 | 去向 |
+|---|---|---|
+| 1 | `session_lock` 生产链路**从未接线**（「同一 Session 同时最多一个活动 Run」**目前没有强制**） | 单独立项 —— 改切片 B / C 已定链路（ADR-0044 D12） |
+| 2 | Resume（从 checkpoint 续跑） | Phase 3 候选（ADR-0044 D2） |
+| 3 | DLQ 消费者 / 死信重投运维流程 | Phase 7 运维 |
+| 4 | 事件历史清理 / 归档、会话清理 / 数据清理 | Phase 7 |
+| 5 | e2e 段（真实 Worker `kill -9` + compose 编排） | ADR-0028 记录的「e2e 用例就位后必须补起 compose 三步」 |
 
 ---
 

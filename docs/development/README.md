@@ -38,7 +38,7 @@
 | **Phase 2** | **Phase 2.0b**（切片 B · 消息与执行） | 实现 | ✅ 已落地（第 1 ~ 6 轮，T01 ~ T11 **全部**实施完毕，2026-12-06 ~ 12-07） |
 | **Phase 2** | **Phase 2.0e**（切片 E · 接入层与配置发布） | 实现 | ✅ 已落地（第 1 轮，票据 `EA-2E0-T01 ~ T07` **全部**实施完毕，2026-12-07；规格见 [`phase-2.0e-access-and-config-publication.md`](./phase-2.0e-access-and-config-publication.md)） |
 | **Phase 2** | **Phase 2.0c**（切片 C · 流式与可观测） | 实现 | ✅ 已落地（2026-12-07；票据 `EA-2C0-T01 ~ T08` **全部**实施完毕；规格见 [`phase-2.0c-streaming-and-observability.md`](./phase-2.0c-streaming-and-observability.md)；架构裁决见 [ADR-0042](../adr/0042-phase-2-slice-c-streaming-and-observability.md) D1 ~ D14） |
-| **Phase 2** | **Phase 2.0d**（切片 D · 故障恢复） | 实现 | ⬜ 待实施（规格已定稿，见 [`phase-2.0d-fault-recovery.md`](./phase-2.0d-fault-recovery.md)） |
+| **Phase 2** | **Phase 2.0d**（切片 D · 故障恢复） | 实现 | ✅ 已落地（2026-12-08；票据 `EA-2D0-T01` ~ `T10` **全部**实施完毕；规格见 [`phase-2.0d-fault-recovery.md`](./phase-2.0d-fault-recovery.md)；ADR-0044 / ADR-0045） |
 | **Phase 3** Agent Harness 完善 | — | 未启动 | ⬜ 待实施 |
 | **Phase 4** 企业 Tool 系统 | — | 未启动 | ⬜ 待实施 |
 | **Phase 5** 企业知识库与 RAG | — | 未启动 | ⬜ 待实施 |
@@ -620,7 +620,7 @@ D1 ~ D6 一次性收口**（2026-12-07 项目负责人裁决）：
 | `phase-2.0b-runtime-message-and-execution.md` | 规格 | ✅ 已实施（2026-12-07；第 1 ~ 6 轮全部落地） | `phase-2.0b-runtime-message-and-execution-tickets.md` | ADR-0034 / ADR-0033 D4 |
 | `phase-2.0e-access-and-config-publication.md` | 规格 | ✅ 已实施（2026-12-07；第 1 轮全部落地） | `phase-2.0e-access-and-config-publication-tickets.md` | ADR-0041 / ADR-0038 / ADR-0035 |
 | `phase-2.0c-streaming-and-observability.md` | 规格 | ✅ **已实施**（2026-12-07；票据 `EA-2C0-T01 ~ T08` 全部落地） | `phase-2.0c-streaming-and-observability-tickets.md` | ADR-0042 / ADR-0033 D12 |
-| `phase-2.0d-fault-recovery.md` | 规格 | 📋 **已定稿**（2026-12-08；票据已拆分，未实施） | `phase-2.0d-fault-recovery-tickets.md` | 待产出 ADR-0044 / ADR-0045 |
+| `phase-2.0d-fault-recovery.md` | 规格 | ✅ **已实施**（2026-12-08；票据 `EA-2D0-T01` ~ `T10` 全部落地） | `phase-2.0d-fault-recovery-tickets.md` | ADR-0044 / ADR-0045 |
 | `phase-2.0-prep-deferred-items.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-2.0-prep-deferred-items-tickets.md` | ADR-0035 / ADR-0036 |
 | `phase-1.1-iam-login-and-tokens.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.1-iam-login-and-tokens-tickets.md` | ADR-0037 |
 | `phase-1.2-session-persistence.md` | 规格 | ✅ 已实施（2026-12-06） | `phase-1.2-session-persistence-tickets.md` | ADR-0039 |

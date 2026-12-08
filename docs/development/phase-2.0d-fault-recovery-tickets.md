@@ -18,16 +18,20 @@
 
 | 内部编号 | 标题 | 阻塞于（Blocked by） | 落地层次 | 实现状态 |
 |---|---|---|---|---|
-| `EA-2D0-T01` | Schema 变更（`V0005`）+ 枚举/列扩展 + 7 项配置项 | 无（可立即开始） | 基础设施 · 配置 | ⬜ 未实施 |
-| `EA-2D0-T02` | Outbox 退避重试（`RETRYING` 状态 + 退避写入）+ ADR-0045 | T01 | Runtime | ⬜ 未实施 |
-| `EA-2D0-T03` | 恢复请求消息契约（`TaskRecoveryRequestedMessage`） | T01 | Runtime | ⬜ 未实施 |
-| `EA-2D0-T04` | 恢复扫描与判定（条件 A / B） | T01、T03 | Runtime | ⬜ 未实施 |
-| `EA-2D0-T05` | 恢复编排（标 `LOST` → 重排队 → 登记派发事件，同事务）+ 恢复上限 + ADR-0044 | T03、T04 | Runtime | ⬜ 未实施 |
-| `EA-2D0-T06` | 缺口检测（`SUCCEEDED` 但无 assistant 消息 → 告警） | T04 | Runtime | ⬜ 未实施 |
-| `EA-2D0-T07` | Checkpointer 读能力 + 失联 Worker 标记（仓储/基础设施层能力） | 无（可立即开始） | Runtime · 基础设施 | ⬜ 未实施 |
-| `EA-2D0-T08` | Scheduler 进程入口（`SCHEDULER` 角色：Database only） | T01、T03、T04 | 组合层 | ⬜ 未实施 |
-| `EA-2D0-T09` | Maintenance Worker 进程入口（`MAINTENANCE` 角色：DB + MQ）+ 拓扑 + 引用补登记接线 | T02、T05、T07、T08 | 组合层 | ⬜ 未实施 |
-| `EA-2D0-T10` | 守卫测试改写与新增断言 + 文档回填（就地修订指针） | T01 ~ T09 全部 | 测试 · 文档 | ⬜ 未实施 |
+| `EA-2D0-T01` | Schema 变更（`V0005`）+ 枚举/列扩展 + 7 项配置项 | 无（可立即开始） | 基础设施 · 配置 | ✅ 已实施 |
+| `EA-2D0-T02` | Outbox 退避重试（`RETRYING` 状态 + 退避写入）+ ADR-0045 | T01 | Runtime | ✅ 已实施 |
+| `EA-2D0-T03` | 恢复请求消息契约（`TaskRecoveryRequestedMessage`） | T01 | Runtime | ✅ 已实施 |
+| `EA-2D0-T04` | 恢复扫描与判定（条件 A / B） | T01、T03 | Runtime | ✅ 已实施 |
+| `EA-2D0-T05` | 恢复编排（标 `LOST` → 重排队 → 登记派发事件，同事务）+ 恢复上限 + ADR-0044 | T03、T04 | Runtime | ✅ 已实施 |
+| `EA-2D0-T06` | 缺口检测（`SUCCEEDED` 但无 assistant 消息 → 告警） | T04 | Runtime | ✅ 已实施 |
+| `EA-2D0-T07` | Checkpointer 读能力 + 失联 Worker 标记（仓储/基础设施层能力） | 无（可立即开始） | Runtime · 基础设施 | ✅ 已实施 |
+| `EA-2D0-T08` | Scheduler 进程入口（`SCHEDULER` 角色：Database only） | T01、T03、T04 | 组合层 | ✅ 已实施 |
+| `EA-2D0-T09` | Maintenance Worker 进程入口（`MAINTENANCE` 角色：DB + MQ）+ 拓扑 + 引用补登记接线 | T02、T05、T07、T08 | 组合层 | ✅ 已实施 |
+| `EA-2D0-T10` | 守卫测试改写与新增断言 + 文档回填（就地修订指针） | T01 ~ T09 全部 | 测试 · 文档 | ✅ 已实施 |
+
+> **实施状态（2026-12-08）** —— 十张票**全部实施完毕**；
+> 逐票的落地内容、实施期的**显式偏离**与**变异检验**记录见
+> [`phase-2.0d-fault-recovery.md`](./phase-2.0d-fault-recovery.md) §16。
 
 > **票据编号沿用规格 §15 的交付物归属** —— 规格已把 16 项交付物钉到 T01 ~ T10，
 > 本页**不重排编号**，只细化每票的边界、前置依赖与验收项。
@@ -776,4 +780,19 @@ T08（Scheduler 产生恢复请求；端到端验收需要它）。
 
 > 实施期按轮次回填。格式参照切片 C 的 §18。
 
-（本节待实施时回填。）
+**2026-12-08 · 十张票全部实施完毕** —— 逐票的落地内容、**显式偏离**与
+**变异检验**记录见
+[`phase-2.0d-fault-recovery.md`](./phase-2.0d-fault-recovery.md) §16。
+
+| 轮次 | 票 | 提交 |
+|---|---|---|
+| 1 | T01 | `feat(phase-2.0d): 切片 D 第 1 轮 —— Schema/枚举/配置项` |
+| 2 | T02 | `feat(phase-2.0d): 切片 D 第 2 轮 —— Outbox 投递退避重试` |
+| 3 | T03 | `feat(phase-2.0d): 切片 D 第 3 轮 —— 恢复请求消息契约` |
+| 4 | T04 | `feat(phase-2.0d): 切片 D 第 4 轮 —— 恢复扫描与判定` |
+| 5 | T05 | `feat(phase-0d): 切片 D 第 5 轮 —— 恢复编排` |
+| 6 | T06 | `feat(phase-2.0d): 切片 D 第 6 轮 —— 缺口检测` |
+| 7 | T07 | `feat(phase-2.0d): 切片 D 第 7 轮 —— 恢复所需的两项能力` |
+| 8 | T08 | `feat(phase-2.0d): 切片 D 第 8 轮 —— Scheduler 进程入口` |
+| 9 | T09 | `feat(phase-2.0d): 切片 D 第 9 轮 —— Maintenance Worker 进程入口` |
+| 10 | T10 | `feat(phase-2.0d): 切片 D 第 10 轮 —— 守卫断言与文档回填` |
