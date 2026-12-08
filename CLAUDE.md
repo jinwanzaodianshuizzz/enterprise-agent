@@ -391,12 +391,15 @@ enterprise-agent/
 ```
 
 后端工程位于 `backend/`，包根为 `backend/src/enterprise_agent/`，导入路径仍为 `enterprise_agent.*`。
-`maintenance_worker` 入口对应基线 §9.3 的 Maintenance Worker Pool，Phase 2 创建（见 ADR-0012）。
 
-`apps/` 下 `agent_worker` **已有进程入口**（Phase 2.0b 切片 B · `EA-2B0-T07`：
-消费循环 + 内嵌 Outbox 投递器 + 心跳）；`tool_worker` / `rag_worker` /
-`scheduler` 三个目录**目前只有 docstring**，`maintenance_worker` 目录
-**尚不存在** —— 其余 Worker 进程入口属 Phase 2。
+`apps/` 下 **三个目录已有进程入口**：`agent_worker`（Phase 2.0b 切片 B ·
+`EA-2B0-T07`：消费循环 + 内嵌 Outbox 投递器 + 心跳）、
+`scheduler`（Phase 2.0d 切片 D · `EA-2D0-T08`：周期触发恢复判定，
+**Database only**）、`maintenance_worker`（Phase 2.0d 切片 D · `EA-2D0-T09`：
+消费恢复请求 → 执行恢复动作 + 内嵌 Outbox 投递器 + 失联 Worker 标记 +
+缺口检测，对应基线 §9.3 的 Maintenance Worker Pool，见 ADR-0012）；
+`tool_worker` / `rag_worker` 两个目录**目前只有 docstring** ——
+其余 Worker 进程入口属 Phase 2。
 
 `skills/` 与 `memory/` 第一阶段只定义接口，不实现全部功能。
 

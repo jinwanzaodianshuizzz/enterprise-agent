@@ -34,7 +34,6 @@ import signal
 import sys
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -42,10 +41,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from enterprise_agent.infrastructure.config.settings import Settings
 from enterprise_agent.infrastructure.database.checkpointer import (
     CheckpointerHandle,
+    CheckpointPointer,
     create_checkpointer,
+    read_latest_checkpoint,
 )
 from enterprise_agent.infrastructure.database.engine import psycopg_dsn
-from enterprise_agent.infrastructure.database.session import transaction
+from enterprise_agent.infrastructure.database.session import read_session, transaction
 from enterprise_agent.infrastructure.lifecycle import ResourceManager
 from enterprise_agent.infrastructure.logging.setup import configure_logging
 from enterprise_agent.infrastructure.resource_sets import (
@@ -54,6 +55,8 @@ from enterprise_agent.infrastructure.resource_sets import (
     find_database_resource,
     find_rabbitmq_resource,
 )
+from enterprise_agent.runtime.checkpoint.coordinator import CheckpointCoordinator
+from enterprise_agent.runtime.event.manager import EventManager
 from enterprise_agent.runtime.messaging.outbox_publisher import (
     OutboxPublisher,
     OutboxRetryPolicy,
@@ -61,6 +64,7 @@ from enterprise_agent.runtime.messaging.outbox_publisher import (
 from enterprise_agent.runtime.recovery.gap_detection import GapDetector
 from enterprise_agent.runtime.recovery.orchestration import RecoveryOrchestrator
 from enterprise_agent.runtime.run.repository import RunRepository
+from enterprise_agent.runtime.session.repository import SessionRepository
 from enterprise_agent.runtime.task.repository import TaskRepository
 from enterprise_agent.runtime.worker.repository import WorkerRepository
 
@@ -132,12 +136,23 @@ async def run_maintenance_worker(settings: Settings) -> None:
                 max_size=settings.checkpointer_pool_max_size,
             )
 
+        # —— **事件出口**（恢复动作发事件使其可观测，ADR-0044 D16）——
+        # **Redis 未启用时通知整体跳过** —— 事件**照落 PG**（事实来源不受影响）。
+        event_port = EventManager(session_factory=database.session_factory)
+
         # —— **恢复编排器** ——
         orchestrator = RecoveryOrchestrator(
             task_repo=TaskRepository(),
             run_repo=RunRepository(),
+            events=event_port,
             max_attempts=settings.recovery_max_attempts,
         )
+
+        # —— **Checkpoint 引用协调器**（补登记用）——
+        # 读路径用**只读**作用域（ADR-0022 D4：读路径结构上没有提交能力）。
+        def read_scope() -> AbstractAsyncContextManager[AsyncSession]:
+            """只读会话作用域 —— 事务边界由基础设施层划定。"""
+            return read_session(database.session_factory)
 
         handler = RecoveryRequestHandler(
             tasks=TaskRepository(),
@@ -146,7 +161,11 @@ async def run_maintenance_worker(settings: Settings) -> None:
             checkpoint_reader=(
                 _SaverReader(checkpointer) if checkpointer is not None else None
             ),
-            checkpoint_coordinator=None,
+            checkpoint_coordinator=CheckpointCoordinator(
+                write_scope=write_scope,
+                read_scope=read_scope,
+            ),
+            sessions=SessionRepository(),
         )
         consumer = RecoveryConsumer(
             port=consume_port,
@@ -190,7 +209,7 @@ async def run_maintenance_worker(settings: Settings) -> None:
             _gap_detection_loop(
                 stop,
                 session_factory=database.session_factory,
-                detector=GapDetector(),
+                detector=GapDetector(events=event_port),
             ),
             name="maintenance-gap-detector",
         )
@@ -216,12 +235,12 @@ async def run_maintenance_worker(settings: Settings) -> None:
 
 
 class _SaverReader:
-    """把 ``CheckpointerHandle`` 适配成 ``aget_tuple`` 形状的读取口。
+    """把 ``CheckpointerHandle`` 适配成消费端的**读取口**。
 
     **为什么需要这一层薄适配** —— ``CheckpointerHandle`` 持有 saver 与
-    连接池，而消费端要的是「按 thread 读回最新 checkpoint」这一个方法。
-    **组合层不 import 上游类型**（Checkpointer 的实现包有唯一归属），
-    因此按协议形状适配。
+    连接池，而消费端要的是「按 thread 读回最新 checkpoint 的标识」这一个动作。
+    真正的读法在**基础设施层**（``read_latest_checkpoint``）——
+    组合层只做**形状适配**，不重复实现读逻辑。
 
     :param handle: Checkpointer 句柄。
     """
@@ -229,9 +248,9 @@ class _SaverReader:
     def __init__(self, handle: CheckpointerHandle) -> None:
         self._handle = handle
 
-    async def aget_tuple(self, config: Any) -> Any:
+    async def read_latest(self, thread_id: str) -> CheckpointPointer | None:
         """读回某个线程的最新 checkpoint（``None`` = 该线程没有）。"""
-        return await self._handle.saver.aget_tuple(config)
+        return await read_latest_checkpoint(self._handle, thread_id=thread_id)
 
 
 async def _mark_lost_workers_loop(

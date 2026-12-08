@@ -49,6 +49,7 @@ from enterprise_agent.infrastructure.resource_sets import (
     build_resources,
     find_database_resource,
 )
+from enterprise_agent.runtime.event.manager import EventManager
 from enterprise_agent.runtime.recovery.scan import RecoveryScanner
 from enterprise_agent.runtime.scheduler.scheduler import RecoveryScheduler
 
@@ -80,6 +81,9 @@ async def run_scheduler(settings: Settings) -> None:
         scheduler = RecoveryScheduler(
             scanner=RecoveryScanner(
                 grace_period_seconds=settings.worker_lease_ttl_seconds,
+                # **判定出待恢复时发一条事件**（规格 §6.4）——
+                # 恢复动作对用户可见，不发事件等于让用户对着「卡住的任务」干瞪眼。
+                events=EventManager(session_factory=database.session_factory),
             ),
             write_scope=write_scope,
             interval_seconds=settings.maintenance_scan_interval_seconds,

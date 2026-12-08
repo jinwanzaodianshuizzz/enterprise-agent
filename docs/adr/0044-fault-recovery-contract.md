@@ -238,3 +238,12 @@ Resume、DLQ 消费者、事件历史清理 / 归档、会话清理、Task 级�
   - ADR-0041（缺口补偿口径修订 —— D11）；
 - **落地实现**：`EA-2D0-T04`（判定）、`EA-2D0-T05`（编排 + 上限）、
   `EA-2D0-T06`（缺口检测）、`EA-2D0-T08`（Scheduler）、`EA-2D0-T09`（Maintenance Worker）。
+- **代码审查后的补做**（2026-12-08，实施期补做，**决策条款本身未变**）：
+  - **D12 的单点检查已接线** —— `TaskRepository.has_active_in_session` +
+    `RecoveryOrchestrator.recover` 前置检查（同会话另有非终态 Task ⇒ 本轮跳过）；
+    **D12 的另一半（不把 `session_lock` 接进 Worker 主流程）保持原样**；
+  - **D16 的事件可观测已接线** —— 判定 / 恢复 / 超限三处均发事件
+    （经 `EventPort`，不直连事件仓储）；
+  - **Checkpoint 引用补登记已接线**（D5）—— 组合层构造
+    `CheckpointCoordinator` 与 `SessionRepository`，用**旧 Run** 的标识补登记
+    （新 attempt 的 Run 此刻还不存在）。

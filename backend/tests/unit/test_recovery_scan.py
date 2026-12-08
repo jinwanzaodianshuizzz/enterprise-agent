@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import uuid
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, cast
@@ -26,10 +27,27 @@ from typing import Any, cast
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from enterprise_agent.runtime.recovery.scan import RecoveryScanner
+from enterprise_agent.runtime.recovery.scan import RecoveryCandidate, RecoveryScanner
 from enterprise_agent.runtime.scheduler.scheduler import RecoveryScheduler
 
 pytestmark = [pytest.mark.unit]
+
+
+class _假事件出口:
+    """假的事件出口 —— 记录发布过的事件。"""
+
+    def __init__(self) -> None:
+        self.已发布: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def publish(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: dict[str, Any] | None,
+        run_id: str | None = None,
+    ) -> Any:
+        self.已发布.append((task_id, event_type, payload or {}))
+        return None
 
 
 class _假扫描器:
@@ -209,3 +227,50 @@ async def test_批次级异常不终止循环() -> None:
     )
 
     assert 扫描器.轮次 >= 3
+
+
+# --------------------------------------------------------------------------------------
+# 判定出待恢复时发事件（规格 §6.4 / ADR-0044 D16）
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_判定出待恢复发事件() -> None:
+    """判定命中 ⇒ 发一条 ``EXECUTION_PROGRESS``（恢复过程**可观察**）。"""
+    from enterprise_agent.runtime.event.types import AgentEventType
+
+    事件出口 = _假事件出口()
+    扫描器 = RecoveryScanner(
+        grace_period_seconds=60.0,
+        events=cast(Any, 事件出口),
+    )
+
+    候选 = RecoveryCandidate(
+        task=cast(Any, _假任务()), attempt=1, reason="no_valid_lease"
+    )
+    await 扫描器._publish_detected(cast(AsyncSession, object()), candidate=候选)
+
+    assert len(事件出口.已发布) == 1
+    _, 事件类型, 载荷 = 事件出口.已发布[0]
+    assert 事件类型 == AgentEventType.EXECUTION_PROGRESS.value
+    assert 载荷["reason"] == "RECOVERY_DETECTED"
+
+
+@pytest.mark.asyncio
+async def test_无事件出口时不发事件() -> None:
+    """**没有**事件出口 ⇒ 不发（事件是观测数据，缺它不影响判定）。"""
+    扫描器 = RecoveryScanner(grace_period_seconds=60.0)
+
+    候选 = RecoveryCandidate(
+        task=cast(Any, _假任务()), attempt=1, reason="no_valid_lease"
+    )
+    await 扫描器._publish_detected(cast(AsyncSession, object()), candidate=候选)
+
+
+def _假任务() -> Any:
+    """造一个最小 Task 值对象（判定只需要它的 ``id``）。"""
+
+    class _任务:
+        id = uuid.uuid4()
+
+    return _任务()

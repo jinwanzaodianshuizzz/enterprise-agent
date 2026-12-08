@@ -36,6 +36,7 @@ import logging
 import uuid
 from typing import Any, Protocol
 
+from enterprise_agent.infrastructure.database.checkpointer import CheckpointPointer
 from enterprise_agent.runtime.errors import TaskNotFoundError
 from enterprise_agent.runtime.messaging.contracts import parse_task_recovery_request
 from enterprise_agent.runtime.ports.messaging_port import MessagePort, ReceivedMessage
@@ -49,23 +50,27 @@ __all__ = ["CheckpointReader", "RecoveryConsumer", "RecoveryRequestHandler"]
 
 
 class CheckpointReader(Protocol):
-    """读取 Checkpointer 最新 checkpoint 的**窄接口**。
+    """按 ``thread_id`` 读回 Checkpointer 最新 checkpoint 的**窄接口**。
 
     **为什么是 Protocol** —— Checkpointer 的**实现包**的唯一合法归属是
     ``infrastructure/database/``（架构守卫规则五）；组合层不 import 它的
     实现，只声明**用到的那个方法**。
 
-    **与 Agent Worker 侧同一协议** —— 两个进程读 Checkpointer 的方式
-    **必须同形**，否则「Worker 登记的引用」与「MW 补登记的引用」会读出
-    不同的东西。
+    **返回「指针」而不是上游元组** —— 上游的返回形状是
+    ``CheckpointTuple``；组合层**不 import 上游的类型**，
+    因此只认「一个 checkpoint 标识 + 命名空间」这个**自有形状**
+    （``CheckpointPointer``）。
+
+    **与 Agent Worker 侧读的是同一份事实** —— 两个进程读 Checkpointer
+    的方式必须同源，否则「Worker 登记的引用」与「MW 补登记的引用」
+    会读出不同的东西。
     """
 
-    async def aget_tuple(self, config: Any) -> Any:
+    async def read_latest(self, thread_id: str) -> CheckpointPointer | None:
         """读回某个线程的最新 checkpoint。
 
-        :param config: LangGraph 的 ``RunnableConfig`` —— 至少带
-            ``configurable.thread_id``。
-        :return: checkpoint 元组；该线程还没有 checkpoint 时返回 ``None``。
+        :param thread_id: 线程标识。
+        :return: 最新 checkpoint 的指针；该线程**没有** checkpoint 时返回 ``None``。
         """
         ...
 
@@ -144,7 +149,7 @@ class RecoveryRequestHandler:
                 session,
                 task_id=task.id,
                 session_id=task.session_id,
-                run_id=outcome.new_attempt,
+                run_id=outcome.old_run_id,
             )
 
     async def _load_task(self, task_id: uuid.UUID) -> Any:
@@ -162,7 +167,7 @@ class RecoveryRequestHandler:
         *,
         task_id: uuid.UUID,
         session_id: uuid.UUID,
-        run_id: int | None,
+        run_id: uuid.UUID | None,
     ) -> None:
         """补登记**缺失**的 Checkpoint 引用（ADR-0044 D5）。
 
@@ -179,7 +184,10 @@ class RecoveryRequestHandler:
         if self._checkpoint_reader is None or self._checkpoints is None:
             return
         if run_id is None:
-            # 没有新 attempt ⇒ 没有要补登记的 Run。
+            # 没有旧 Run ⇒ 没有可关联的 Run ⇒ 不补登记。
+            # （新 attempt 的 Run **此刻还不存在** —— 它由 Agent Worker
+            # 消费派发事件时创建；而 ``register_reference`` 会校验 Run
+            # **存在且属于该 Task**。）
             return
 
         thread_id = await self._resolve_thread_id(session_id)
@@ -187,29 +195,21 @@ class RecoveryRequestHandler:
             return
 
         try:
-            checkpoint = await self._checkpoint_reader.aget_tuple(
-                {"configurable": {"thread_id": thread_id}}
-            )
+            pointer = await self._checkpoint_reader.read_latest(thread_id)
         except Exception:
             logger.exception("读取 Checkpoint 失败（已忽略）：task_id=%s", task_id)
             return
-        if checkpoint is None:
+        if pointer is None:
             # **该 thread 上没有 checkpoint** —— 没有可登记的引用。
             return
-
-        configurable = _configurable_of(checkpoint)
-        checkpoint_id = configurable.get("checkpoint_id")
-        if not isinstance(checkpoint_id, str) or not checkpoint_id:
-            return
-        checkpoint_ns = configurable.get("checkpoint_ns")
 
         try:
             await self._checkpoints.register_reference(
                 task_id=str(task_id),
                 run_id=str(run_id),
                 thread_id=thread_id,
-                checkpoint_id=checkpoint_id,
-                checkpoint_ns=checkpoint_ns if isinstance(checkpoint_ns, str) else None,
+                checkpoint_id=pointer.checkpoint_id,
+                checkpoint_ns=pointer.checkpoint_ns,
                 metadata={"repaired": True},
             )
         except Exception:
@@ -300,19 +300,3 @@ class RecoveryConsumer:
                 message.routing_key,
                 message.delivery_tag,
             )
-
-
-def _configurable_of(checkpoint: Any) -> dict[str, Any]:
-    """从 checkpoint 元组里取出 ``configurable`` 段（**容错**）。
-
-    上游的返回形状是 ``CheckpointTuple``，其 ``config`` 是 ``RunnableConfig``；
-    本模块**不 import 上游的类型**（Checkpointer 的实现包有唯一归属），
-    因此按「有就用、没有就空」处理。
-    """
-    config = getattr(checkpoint, "config", None)
-    if not isinstance(config, dict):
-        return {}
-    configurable = config.get("configurable")
-    if not isinstance(configurable, dict):
-        return {}
-    return configurable

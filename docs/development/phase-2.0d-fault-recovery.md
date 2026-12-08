@@ -832,7 +832,7 @@ Scheduler（周期触发）
 | 1 | §15 交付物 #10「引用补登记」整体落 T07 | **能力**（Checkpointer 读 + 仓储方法）落 T07，**接线**落 T09 | 守卫规则十二：`runtime/` 不得 import `langgraph` ⇒ 读 Checkpointer 必须由**组合层**发起，而 `apps/maintenance_worker/` 在 T09 才存在 |
 | 2 | §12.2 的 7 项配置项散落在各票 | **同在 T01** 落地 | 文档一致性守护断言「`CLAUDE.md` §7.2 清单 ↔ `Settings.model_fields` **名称集合与数量**一致」；分散落地必让中间态守护变红 |
 | 3 | §15 交付物 #14「新增进程角色与资源集合」落 T09 | `SCHEDULER` 角色随 T08、`MAINTENANCE` 随 T09 | 否则 T08 的 Scheduler **无法启动**（角色未登记） |
-| 4 | §8.6「Session 互斥单点检查」 | **本轮未接线** —— `runtime/recovery/` 未接 `session_lock` 的单点检查 | 现状如实记录：`session_lock` **生产链路从未接线**；本切片只做「不让恢复放大它」，**不做**该检查。本期收益为零、风险为「卡住待恢复集合」 ⇒ 留待后续单独立项（ADR-0044 D12 保持原样） |
+| 4 | §8.6「Session 互斥单点检查」 | **已落地**（实施期补做）—— `TaskRepository.has_active_in_session` + `RecoveryOrchestrator.recover` 前置单点检查 | 代码审查发现该检查**缺失**会「放大」同会话并发（恢复推进出第二个活动 Task）⇒ 补做。**仍然不把 `session_lock` 接进 Worker 主流程**（ADR-0044 D12 口径不变）：本项只是**恢复路径上的单点检查**，不替代那条约束本身 |
 | 5 | §7.1 条件 A「其**当前 Run**不存在有效租约」 | 判据放宽为「该 **Task** 上不存在有效租约」 | 有效租约按 `task_id` 判定（租约表有 `task_id` 列）；「当前 Run 的租约」需先定位 Run，而租约表上 `run_id` **可空**（Task 级接管形态），按 Run 判会漏判 |
 | 6 | §12.2 的命名（`EA_MAINTENANCE_QUEUE` 等） | **按表格取值**（表格与同节「改名理由」段**自相矛盾**，见 §17.1 的说明） | 表格是具体取值（裁决结果），理由段是残留表述 |
 | 7 | §5.2「`runtime/scheduler/` 编排（何时扫、扫多宽）」 | 调度器放在 `runtime/scheduler/scheduler.py`，**判定器**放在 `runtime/recovery/scan.py` | 与 §5.1 的「判定在 `runtime/recovery/`、编排在 `runtime/scheduler/`」一致；此处只是把 §5.2 的表述与 §5.1 对齐 |
@@ -850,12 +850,26 @@ Scheduler（周期触发）
 | 7 | `OutboxStatus.RETRYING` **不**追加到末尾（插在中间） | ORM ↔ DDL 一致性断言（M6 组）转红 |
 | 8 | `runtime/recovery/` import 事件仓储 | 规则十一之镜像断言转红 |
 | 9 | 枚举含中文标识符 | 规则九断言转红（`gap_detection.py` 实施期实测） |
+| 10 | 恢复编排**不**按当前状态分流（一律走 `RUNNING → RETRYING → QUEUED` 两跳） | `test_RETRYING的任务只重排队` 转红（`RETRYING → RETRYING` 无此边 ⇒ 消息进死信、Task 永久卡住） |
+| 11 | 恢复编排**不**比对消息 attempt 与当前最大 attempt | `test_重复投递不打断正在执行的尝试` 转红（把**健康的** attempt 标 `LOST` 并重新派发） |
+| 12 | 恢复编排**不**发事件（去掉 `EventPort` 调用） | `test_恢复动作发事件` / `test_超限发失败事件` 转红（恢复过程无痕迹） |
+| 13 | 进程入口**不**接 `CheckpointCoordinator` / `SessionRepository`（传 `None`） | `test_进程入口接线了引用补登记` 转红（引用补登记成**死代码**） |
+| 14 | Agent Worker **不**声明维护拓扑 | `test_AgentWorker也声明维护拓扑` 转红（维护队列在 Agent Worker 全挂时**不可路由** ⇒ 恢复请求投递失败） |
+| 15 | 恢复编排**不**做 Session 互斥单点检查 | `test_同会话另有活动任务则本轮跳过` 转红（恢复会**放大**同会话并发） |
 
 ### 16.3 验收项对照
 
 §13.3 的 A1 ~ A18 **全部落地**（A1 / A2 / A3 / A4 / A5 / A6 / A7 / A8 / A9 / A10 / A11 / A12 / A13 / A14 / A15 / A16 / A17 / A18）。
 其中 **A1 / A2（优雅停机 / 崩溃后被恢复并跑完）** 由集成级等价手段覆盖
 （进程内模拟失联 + 真实 PG + 真实 RabbitMQ）—— **e2e 段按 §13.4 不在本阶段**。
+
+**代码审查后的补做**（2026-12-08）让三项验收从「口径成立」变成「**行为被测到**」：
+
+| 验收项 | 补做前 | 补做后 |
+|---|---|---|
+| **A8**（恢复上限 ⇒ `FAILED` + 事件） | 状态收敛有测；**事件没发**（编排器未接 `EventPort`） | 编排器接 `EventPort` ⇒ 超限发 `TASK_FAILED`（`test_超限发失败事件`） |
+| **A15**（Checkpoint 引用补登记） | 只被**源码断言**覆盖（接线存在）；**行为**无测 | 新增**行为级**集成用例（真实 `CheckpointCoordinator` + 真实 PG）：登记成功、登记的是**旧 Run**、无 checkpoint 时不登记（`tests/integration/database/test_maintenance_recovery_handler.py`） |
+| **A16**（恢复动作发事件使其可观测） | 判定 / 恢复 / 超限三处**都没发** | 三处均接 `EventPort`（`test_恢复动作发事件` / `test_超限发失败事件` / `test_判定出待恢复发事件`） |
 
 ### 16.4 遗留（不在本阶段，但已记录）
 

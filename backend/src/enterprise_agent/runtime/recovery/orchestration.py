@@ -28,17 +28,21 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.runtime.errors import InvalidStateTransitionError
+from enterprise_agent.runtime.event.types import AgentEventType
 from enterprise_agent.runtime.messaging.contracts import (
     OutboxEventType,
     TaskDispatchMessage,
 )
 from enterprise_agent.runtime.outbox.repository import OutboxRepository
+from enterprise_agent.runtime.ports.event_port import EventPort
 from enterprise_agent.runtime.run.manager import RunManager
 from enterprise_agent.runtime.run.models import RunStatus
 from enterprise_agent.runtime.run.repository import RunRepository
@@ -46,6 +50,8 @@ from enterprise_agent.runtime.task.manager import TaskManager
 from enterprise_agent.runtime.task.models import TaskStatus
 from enterprise_agent.runtime.task.repository import TaskRepository
 from enterprise_agent.shared.utils.ids import new_uuid7
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["RecoveryOrchestrator", "RecoveryOutcome"]
 
@@ -75,12 +81,19 @@ class RecoveryOutcome:
         （幂等 —— 重复消费同一恢复请求时走这条路）。
     :param exhausted: 是否因**超过恢复上限**而把 Task 收敛到 ``FAILED``。
     :param new_attempt: 新 attempt 的编号；未恢复时为 ``None``。
+    :param old_run_id: 被标 ``LOST`` 的那个 Run 的标识；未恢复时为 ``None``。
+
+    **``old_run_id`` 的用途** —— Checkpoint 引用补登记要的是
+    **产生那个 checkpoint 的 Run**（即旧 Run）；新 attempt 的 Run
+    **此刻还不存在**（由 Agent Worker 消费派发事件时创建），
+    而 ``register_reference`` 会校验 Run **存在且属于该 Task**。
     """
 
     recovered: bool
     already_terminal: bool
     exhausted: bool
     new_attempt: int | None
+    old_run_id: uuid.UUID | None = None
 
 
 class RecoveryOrchestrator:
@@ -96,6 +109,9 @@ class RecoveryOrchestrator:
     :param outbox: Outbox 仓储。
     :param max_attempts: 恢复尝试上限 —— 计数口径是该 Task 的
         **最大 ``agent_run.attempt``**（ADR-0044 D7）。
+    :param events: 事件出口（``EventPort``）—— 恢复动作**发事件使其可观测**
+        （ADR-0044 D16）；``None`` 时**不发任何事件**（事件是观测数据，
+        缺它不影响恢复本身）。
     """
 
     def __init__(
@@ -106,6 +122,7 @@ class RecoveryOrchestrator:
         task_repo: TaskRepository | None = None,
         run_repo: RunRepository | None = None,
         outbox: OutboxRepository | None = None,
+        events: EventPort | None = None,
         max_attempts: int = 3,
     ) -> None:
         """构造编排器（**不建立连接**）。"""
@@ -117,6 +134,7 @@ class RecoveryOrchestrator:
         self._task_repo = task_repo if task_repo is not None else TaskRepository()
         self._run_repo = run_repo if run_repo is not None else RunRepository()
         self._outbox = outbox if outbox is not None else OutboxRepository()
+        self._events = events
         self._max_attempts = max_attempts
 
     async def recover(
@@ -161,10 +179,51 @@ class RecoveryOrchestrator:
         if current.status in _TERMINAL_TASK_STATUSES:
             # **已是终态** → 按「已完成」处理（幂等；ADR-0044 D15）。
             return RecoveryOutcome(
-                recovered=False, already_terminal=True, exhausted=False, new_attempt=None
+                recovered=False,
+                already_terminal=True,
+                exhausted=False,
+                new_attempt=None,
+                old_run_id=None,
+            )
+
+        # —— **Session 互斥单点检查**（ADR-0044 D12）——
+        # 同一 Session 已有**别的**非终态 Task ⇒ **本轮跳过**（等下一轮）。
+        #
+        # **这是「单点检查」** —— 只在恢复路径查一次；
+        # **不**把 ``session_lock`` 接进 Worker 主流程（那会改切片 B / C
+        # 已定的执行链路，另立缺口）。
+        if await self._task_repo.has_active_in_session(
+            session, session_id=current.session_id, exclude_task_id=task_id
+        ):
+            logger.info(
+                "同会话另有活动任务，本轮跳过恢复：task_id=%s session_id=%s",
+                task_id,
+                current.session_id,
+            )
+            return RecoveryOutcome(
+                recovered=False,
+                already_terminal=False,
+                exhausted=False,
+                new_attempt=None,
+                old_run_id=None,
             )
 
         max_attempt = await self._runs.max_attempt(session, task_id)
+
+        if attempt < max_attempt:
+            # **重复投递** —— 消息说的那次 attempt 已经不是当前那次了
+            # （前一次恢复已经推进到更大的 attempt，且可能**正在跑**）。
+            #
+            # **不碰它** —— 把一个**健康的** attempt 标 ``LOST`` 并重新派发，
+            # 等于「打断正在执行的任务」。收敛方式：**按「已完成」处理**。
+            return RecoveryOutcome(
+                recovered=False,
+                already_terminal=True,
+                exhausted=False,
+                new_attempt=None,
+                old_run_id=None,
+            )
+
         if max_attempt >= self._max_attempts:
             # **超过恢复上限** → Task 收敛到 ``FAILED`` 终态。
             await self._tasks.transition_task(
@@ -175,29 +234,80 @@ class RecoveryOrchestrator:
                 error_code="INTERNAL_ERROR",
                 error_message="恢复尝试次数已达上限",
             )
+            await self._publish(
+                session,
+                task_id=task_id,
+                event_type=AgentEventType.TASK_FAILED,
+                payload={
+                    "reason": "RECOVERY_ATTEMPTS_EXHAUSTED",
+                    "message": "恢复尝试次数已达上限，任务转入失败终态",
+                    "max_attempts": self._max_attempts,
+                },
+            )
             return RecoveryOutcome(
-                recovered=False, already_terminal=False, exhausted=True, new_attempt=None
+                recovered=False,
+                already_terminal=False,
+                exhausted=True,
+                new_attempt=None,
+                old_run_id=None,
             )
 
+        new_attempt = max_attempt + 1
+
+        # —— **按当前状态分流**（状态机只认合法的边）——
+        #
+        # ``RUNNING``  → 两跳（``RUNNING → RETRYING → QUEUED``）
+        # ``RETRYING`` → 一跳（``RETRYING → QUEUED``）—— **没有**
+        #                ``RETRYING → RETRYING`` 这条边，硬走两跳必抛
+        #                ``InvalidStateTransitionError`` ⇒ 消息进死信、
+        #                Task 永久卡在 ``RETRYING``（条件 A 明确含它）
+        # ``QUEUED``   → 零跳（本来就在队列里；状态机里也**没有**
+        #                ``QUEUED → RETRYING`` 这条边）—— 它要做的
+        #                只是**重新派发**
         if current.status == TaskStatus.QUEUED.value:
-            # —— **条件 B**（派发丢失型）—— Task 本来就排在队列里，
-            # **不需要重排队**；状态机里也确实**没有** ``QUEUED → RETRYING``
-            # 这条边。它要做的只是**重新派发**。
-            pass
-        else:
-            # —— ① 旧 Run → ``LOST`` ——
-            await self._mark_old_run_lost(
+            # —— **条件 B**（派发丢失型）——
+            old_run_id = None
+        elif current.status == TaskStatus.RETRYING.value:
+            # —— 旧 Run 仍标 ``LOST``（它确实失联了）——
+            old_run_id = await self._mark_old_run_lost(
                 session, tenant_id=tenant_id, task_id=task_id, attempt=attempt
             )
+            await self._publish_lost(session, task_id=task_id, attempt=attempt)
+            await self._tasks.requeue(session, tenant_id=tenant_id, task_id=task_id)
+            await self._publish(
+                session,
+                task_id=task_id,
+                event_type=AgentEventType.EXECUTION_PROGRESS,
+                payload={
+                    "reason": "TASK_REQUEUED",
+                    "message": "任务已重新排队，等待新的执行尝试",
+                    "new_attempt": new_attempt,
+                },
+            )
+        else:
+            # —— ① 旧 Run → ``LOST`` ——
+            old_run_id = await self._mark_old_run_lost(
+                session, tenant_id=tenant_id, task_id=task_id, attempt=attempt
+            )
+            await self._publish_lost(session, task_id=task_id, attempt=attempt)
 
             # —— ② Task 两跳：``RUNNING → RETRYING → QUEUED``（同事务）——
             await self._tasks.mark_retrying(
                 session, tenant_id=tenant_id, task_id=task_id
             )
             await self._tasks.requeue(session, tenant_id=tenant_id, task_id=task_id)
+            await self._publish(
+                session,
+                task_id=task_id,
+                event_type=AgentEventType.EXECUTION_PROGRESS,
+                payload={
+                    "reason": "TASK_REQUEUED",
+                    "message": "任务已重新排队，等待新的执行尝试",
+                    "new_attempt": new_attempt,
+                },
+            )
 
         # —— ③ 登记新 attempt 的派发事件 ——
-        new_attempt = max_attempt + 1
         await self._register_dispatch(
             session,
             tenant_id=tenant_id,
@@ -211,9 +321,67 @@ class RecoveryOrchestrator:
             already_terminal=False,
             exhausted=False,
             new_attempt=new_attempt,
+            old_run_id=old_run_id,
         )
 
     # -- 内部动作 --------------------------------------------------------------
+
+    async def _publish(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """发一条恢复动作的事件（**经** ``EventPort``）。
+
+        **为什么经 ``EventPort``** —— 事件落库、``seq`` 分配与通知都是
+        Runtime 侧 Event Manager 的职责（ADR-0042 D4）；
+        直接写事件仓储会绕开 ``seq`` 的分配权。
+
+        **失败不冒泡** —— 事件是**观测数据**，它的失败不该让整条恢复请求
+        重投（重投会重复执行恢复动作）。
+
+        :param session: 当前会话（事件发布自开短事务，不依赖它）。
+        :param task_id: 目标 Task。
+        :param event_type: 事件类型（**既有**枚举取值）。
+        :param payload: 事件载荷。
+        """
+        if self._events is None:
+            return
+        try:
+            await self._events.publish(str(task_id), event_type, payload)
+        except Exception:
+            logger.exception(
+                "恢复事件发布失败（已忽略）：task_id=%s event_type=%s",
+                task_id,
+                event_type,
+            )
+
+    async def _publish_lost(
+        self,
+        session: AsyncSession,
+        *,
+        task_id: uuid.UUID,
+        attempt: int,
+    ) -> None:
+        """旧 Run 标 ``LOST`` 后发一条 ``TASK_FAILED`` 事件。
+
+        **为什么用 ``TASK_FAILED``** —— 恢复语义下的失败：那次执行确实
+        **没能完成**（失联）。事件类型**复用既有枚举**（不新增取值、
+        不改 DDL CHECK）—— 规格 §6.4 的四个时点都由既有取值表达得完。
+        """
+        await self._publish(
+            session,
+            task_id=task_id,
+            event_type=AgentEventType.TASK_FAILED,
+            payload={
+                "reason": "RUN_LOST",
+                "message": "执行尝试失联，已标记为 LOST 并重新排队",
+                "attempt": attempt,
+            },
+        )
 
     async def _mark_old_run_lost(
         self,
@@ -222,7 +390,7 @@ class RecoveryOrchestrator:
         tenant_id: uuid.UUID,
         task_id: uuid.UUID,
         attempt: int,
-    ) -> None:
+    ) -> uuid.UUID | None:
         """把**被恢复的那次** Run 标 ``LOST``（**终态容忍**）。
 
         **按 attempt 定位** —— 恢复请求带的就是「被恢复的那个 Run 的 attempt」，
@@ -232,6 +400,8 @@ class RecoveryOrchestrator:
         → 若已是 ``LOST`` 则按「已完成」处理；否则**原样抛出**
         （裁决 J10 —— 与 ``request_cancel`` 同模式，
         **不改** ``mark_lost`` 的严格语义）。
+
+        :return: 被标 ``LOST`` 的 Run 的标识；**没有**对应 Run 时为 ``None``。
         """
         runs = await self._runs.list_by_task(session, task_id)
         for run in runs:
@@ -245,8 +415,10 @@ class RecoveryOrchestrator:
                 reread = await self._run_repo.find_by_id(session, run.id)
                 if reread is not None and reread.status == RunStatus.LOST.value:
                     # **已是 ``LOST``** —— 按「已完成」处理。
-                    return
+                    return run.id
                 raise
+            return run.id
+        return None
 
     async def _register_dispatch(
         self,

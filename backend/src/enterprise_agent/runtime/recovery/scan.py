@@ -36,23 +36,28 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from enterprise_agent.runtime.event.types import AgentEventType
 from enterprise_agent.runtime.messaging.contracts import (
     OutboxEventType,
     TaskRecoveryRequestedMessage,
 )
 from enterprise_agent.runtime.outbox.models import OutboxEvent, OutboxStatus
 from enterprise_agent.runtime.outbox.repository import OutboxRepository
+from enterprise_agent.runtime.ports.event_port import EventPort
 from enterprise_agent.runtime.run.repository import RunRepository
 from enterprise_agent.runtime.task.models import TaskStatus
 from enterprise_agent.runtime.task.repository import TaskRecord, TaskRepository
 from enterprise_agent.runtime.worker.repository import WorkerLeaseRepository
 from enterprise_agent.shared.utils.ids import new_uuid7
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "RECOVERY_ROUTING_KEY",
@@ -102,6 +107,8 @@ class RecoveryScanner:
     :param leases: Worker 租约仓储。
     :param outbox: Outbox 仓储。
     :param grace_period_seconds: 宽限期（秒）—— 调用方传**租约时长**。
+    :param events: 事件出口（``EventPort``）—— 判定出待恢复时发一条
+        ``EXECUTION_PROGRESS``（规格 §6.4）；``None`` 时**不发任何事件**。
     """
 
     def __init__(
@@ -111,6 +118,7 @@ class RecoveryScanner:
         runs: RunRepository | None = None,
         leases: WorkerLeaseRepository | None = None,
         outbox: OutboxRepository | None = None,
+        events: EventPort | None = None,
         grace_period_seconds: float = 60.0,
     ) -> None:
         """构造扫描器（**不建立连接** —— 仓储都由调用方持有）。"""
@@ -121,6 +129,7 @@ class RecoveryScanner:
         self._runs = runs if runs is not None else RunRepository()
         self._leases = leases if leases is not None else WorkerLeaseRepository()
         self._outbox = outbox if outbox is not None else OutboxRepository()
+        self._events = events
         self._grace_period_seconds = grace_period_seconds
 
     # -- 判定 ------------------------------------------------------------------
@@ -267,6 +276,36 @@ class RecoveryScanner:
         candidates = await self.scan(session, limit=limit, now=now)
         requested = 0
         for candidate in candidates:
+            await self._publish_detected(session, candidate=candidate)
             if await self.request_recovery(session, candidate=candidate):
                 requested += 1
         return candidates, requested
+
+    async def _publish_detected(
+        self, session: AsyncSession, *, candidate: RecoveryCandidate
+    ) -> None:
+        """判定出待恢复时发一条 ``EXECUTION_PROGRESS``（规格 §6.4）。
+
+        **为什么发** —— 恢复动作会改用户可见的 Task 状态；
+        不发事件等于让用户对着一个「卡住的任务」干瞪眼
+        （ADR-0044 D16「恢复动作发事件使其可观测」）。
+
+        **失败不冒泡** —— 事件是**观测数据**，它的失败不该让扫描轮次停摆。
+        """
+        if self._events is None:
+            return
+        try:
+            await self._events.publish(
+                str(candidate.task.id),
+                AgentEventType.EXECUTION_PROGRESS.value,
+                {
+                    "reason": "RECOVERY_DETECTED",
+                    "message": "检测到失联任务，准备恢复",
+                    "attempt": candidate.attempt,
+                    "trigger": candidate.reason,
+                },
+            )
+        except Exception:
+            logger.exception(
+                "恢复检测事件发布失败（已忽略）：task_id=%s", candidate.task.id
+            )

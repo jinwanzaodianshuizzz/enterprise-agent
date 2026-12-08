@@ -59,6 +59,7 @@ from enterprise_agent.runtime.worker.models import WorkerStatus
 from enterprise_agent.runtime.worker.repository import WorkerRepository
 
 from ..assembly import assemble_worker_components, ensure_rabbitmq_configured
+from ..maintenance_worker.topology import declare_maintenance_topology
 from .errors import WorkerConfigurationError
 from .executor import AgentEngineExecutor
 from .options import build_worker_options
@@ -220,6 +221,16 @@ async def run_worker(settings: Settings) -> None:
         )
 
         await declare_topology(components.consume_channel, settings)
+
+        # —— **也声明维护拓扑**（Phase 2.0d · ADR-0044 D18）——
+        #
+        # **为什么 Agent Worker 也要声明** —— 维护队列若**无人绑定**，
+        # 恢复请求事件就是**不可路由** ⇒ 投递器把它标成 ``PUBLISHED``
+        # ⇒ 请求**永久丢失**。而「Maintenance Worker 全挂」恰恰是
+        # 最需要恢复请求被投出去的时刻 —— 它不能是「唯一的声明者」。
+        #
+        # **声明是幂等的** —— 多个进程声明同一套拓扑不报错。
+        await declare_maintenance_topology(components.consume_channel, settings)
 
         # **登记 Worker 自身** —— 心跳要有地方可写（规格 §10.4）。
         async with transaction(database.session_factory) as session:

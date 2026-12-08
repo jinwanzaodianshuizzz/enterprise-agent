@@ -150,6 +150,46 @@ class TaskRepository(Repository[AgentTask, TaskRecord]):
         )
         return [_to_record(row) for row in result.scalars().all()]
 
+    async def has_active_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        session_id: uuid.UUID,
+        exclude_task_id: uuid.UUID | None = None,
+    ) -> bool:
+        """该会话下是否存在**另一个**非终态 Task（恢复前的互斥检查）。
+
+        **「非终态」= 还有可能产出结果的 Task** —— ``QUEUED`` /
+        ``RUNNING`` / ``RETRYING`` / ``WAITING_APPROVAL`` /
+        ``CANCEL_REQUESTED``；终态（``SUCCEEDED`` / ``FAILED`` /
+        ``CANCELLED``）不算。
+
+        **为什么排除自己** —— 恢复的目标 Task **自己**就是非终态的；
+        不排除它，检查会**永远命中** ⇒ 恢复永远跳过。
+
+        :param session: 外部传入的会话 —— 本方法**不开事务、不提交**。
+        :param session_id: 目标会话。
+        :param exclude_task_id: 要排除的 Task（通常是待恢复的那个）。
+        :return: 有别的非终态 Task 返回 ``True``。
+        """
+        active_statuses = (
+            TaskStatus.QUEUED.value,
+            TaskStatus.RUNNING.value,
+            TaskStatus.RETRYING.value,
+            TaskStatus.WAITING_APPROVAL.value,
+            TaskStatus.CANCEL_REQUESTED.value,
+        )
+        conditions = [
+            AgentTask.session_id == session_id,
+            AgentTask.status.in_(active_statuses),
+        ]
+        if exclude_task_id is not None:
+            conditions.append(AgentTask.id != exclude_task_id)
+        result = await session.execute(
+            select(AgentTask.id).where(*conditions).limit(1)
+        )
+        return result.scalar_one_or_none() is not None
+
     async def list_by_status(
         self,
         session: AsyncSession,

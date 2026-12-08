@@ -145,6 +145,37 @@ def test_进程入口不实现判定() -> None:
     assert not any("runtime.recovery.scan" in 名称 for 名称 in 模块名), 模块名
 
 
+def test_进程入口接线了引用补登记() -> None:
+    """Checkpoint 引用补登记**真的接线**了 —— 不是「传 ``None`` 的死代码」。
+
+    ``register_reference`` 会校验 Run **存在且属于该 Task** ⇒ 必须传
+    ``CheckpointCoordinator`` 与会话仓储（反查 ``thread_id``）。
+    """
+    源码 = 入口路径.read_text(encoding="utf-8")
+
+    assert "checkpoint_coordinator=CheckpointCoordinator(" in 源码
+    assert "sessions=SessionRepository()" in 源码
+    assert "checkpoint_coordinator=None" not in 源码
+
+
+def test_进程入口注入了事件出口() -> None:
+    """恢复动作**发事件使其可观测**（ADR-0044 D16）——
+    编排器与缺口检测器都要拿到 ``EventPort``。"""
+    源码 = 入口路径.read_text(encoding="utf-8")
+
+    assert "events=event_port" in 源码
+    assert "detector=GapDetector(events=event_port)" in 源码
+
+
+def test_进程入口用基础设施层的读法() -> None:
+    """Checkpoint 的读法**只有一处**（基础设施层）——
+    组合层不做「第二份实现」。"""
+    源码 = 入口路径.read_text(encoding="utf-8")
+
+    assert "read_latest_checkpoint(self._handle, thread_id=thread_id)" in 源码
+    assert "aget_tuple" not in 源码
+
+
 # --------------------------------------------------------------------------------------
 # 拓扑
 # --------------------------------------------------------------------------------------
@@ -174,3 +205,21 @@ def test_拓扑模块零AioPikaImport() -> None:
     模块名 = _导入(拓扑路径)
 
     assert not any("aio_pika" in 名称 for 名称 in 模块名), 模块名
+
+
+def test_AgentWorker也声明维护拓扑() -> None:
+    """Agent Worker **也**声明维护拓扑 —— 声明是**幂等**的。
+
+    **为什么必须两处都声明** —— 维护队列若**只在** Maintenance Worker
+    存活时存在，则 Agent Worker 全挂 ⇒ 维护队列消失 ⇒ 恢复请求事件
+    **不可路由** ⇒ 投递直接失败（恢复能力恰恰在最需要时失效）。
+
+    **为什么不会打架** —— RabbitMQ 的队列声明是幂等的，
+    同一份拓扑声明多次不报错（见
+    ``tests/integration/rabbitmq/test_maintenance_topology.py``）。
+    """
+    源码 = (
+        Path(__file__).resolve().parents[2] / "apps" / "agent_worker" / "main.py"
+    ).read_text(encoding="utf-8")
+
+    assert "declare_maintenance_topology(" in 源码
