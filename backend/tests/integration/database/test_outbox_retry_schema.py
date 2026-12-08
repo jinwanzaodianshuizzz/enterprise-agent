@@ -18,7 +18,6 @@ DDL 与 ORM 的**逐字、含顺序**一致性由既有的
 
 from __future__ import annotations
 
-import subprocess
 import uuid
 
 import psycopg
@@ -43,6 +42,11 @@ def _脚本路径() -> str:
     return str(VERSIONED_SQL_DIR / V0005)
 
 
+def _读脚本() -> str:
+    """读 V0005 脚本的全文。"""
+    return (VERSIONED_SQL_DIR / V0005).read_text(encoding="utf-8")
+
+
 # --------------------------------------------------------------------------------------
 # 1 · next_attempt_at 列
 # --------------------------------------------------------------------------------------
@@ -54,7 +58,8 @@ async def test_next_attempt_at列存在且可空(db_session: AsyncSession) -> No
     结果 = await db_session.execute(
         text(
             "SELECT is_nullable FROM information_schema.columns "
-            "WHERE table_schema = 'runtime' AND table_name = 'outbox_event' "
+            "WHERE table_schema = 'runtime' "
+            "AND table_name = 'outbox_event' "
             "AND column_name = 'next_attempt_at'"
         )
     )
@@ -68,9 +73,10 @@ async def test_next_attempt_at可写入(db_session: AsyncSession) -> None:
 
     await db_session.execute(
         text(
-            "INSERT INTO runtime.outbox_event "
-            "(id, tenant_id, aggregate_type, aggregate_id, event_type, routing_key, payload) "
-            "VALUES (:主键, :租户, 'task', :聚合, 'TASK_CREATED', 'task.created', '{}'::jsonb)"
+            "INSERT INTO runtime.outbox_event (id, tenant_id, aggregate_type, "
+            "aggregate_id, event_type, routing_key, payload) "
+            "VALUES (:主键, :租户, 'task', :聚合, 'TASK_CREATED', 'task.created', "
+            "'{}'::jsonb)"
         ),
         {"主键": uuid.uuid4(), "租户": 租户.id, "聚合": uuid.uuid4()},
     )
@@ -96,9 +102,10 @@ async def test_status接受RETRYING(db_session: AsyncSession) -> None:
 
     await db_session.execute(
         text(
-            "INSERT INTO runtime.outbox_event "
-            "(id, tenant_id, aggregate_type, aggregate_id, event_type, routing_key, payload, status) "
-            "VALUES (:主键, :租户, 'task', :聚合, 'TASK_CREATED', 'task.created', '{}'::jsonb, 'RETRYING')"
+            "INSERT INTO runtime.outbox_event (id, tenant_id, aggregate_type, "
+            "aggregate_id, event_type, routing_key, payload, status) "
+            "VALUES (:主键, :租户, 'task', :聚合, 'TASK_CREATED', 'task.created', "
+            "'{}'::jsonb, 'RETRYING')"
         ),
         {"主键": uuid.uuid4(), "租户": 租户.id, "聚合": uuid.uuid4()},
     )
@@ -113,9 +120,10 @@ async def test_status拒绝非法值(db_session: AsyncSession) -> None:
     with pytest.raises(IntegrityError):
         await db_session.execute(
             text(
-                "INSERT INTO runtime.outbox_event "
-                "(id, tenant_id, aggregate_type, aggregate_id, event_type, routing_key, payload, status) "
-                "VALUES (:主键, :租户, 'task', :聚合, 'TASK_CREATED', 'task.created', '{}'::jsonb, 'RETRY')"
+                "INSERT INTO runtime.outbox_event (id, tenant_id, aggregate_type, "
+                "aggregate_id, event_type, routing_key, payload, status) "
+                "VALUES (:主键, :租户, 'task', :聚合, 'TASK_CREATED', "
+                "'task.created', '{}'::jsonb, 'RETRY')"
             ),
             {"主键": uuid.uuid4(), "租户": 租户.id, "聚合": uuid.uuid4()},
         )
@@ -160,9 +168,10 @@ async def test_event_type接受恢复请求(db_session: AsyncSession) -> None:
 
     await db_session.execute(
         text(
-            "INSERT INTO runtime.outbox_event "
-            "(id, tenant_id, aggregate_type, aggregate_id, event_type, routing_key, payload) "
-            "VALUES (:主键, :租户, 'task', :聚合, 'TASK_RECOVERY_REQUESTED', 'task.recovery', '{}'::jsonb)"
+            "INSERT INTO runtime.outbox_event (id, tenant_id, aggregate_type, "
+            "aggregate_id, event_type, routing_key, payload) "
+            "VALUES (:主键, :租户, 'task', :聚合, 'TASK_RECOVERY_REQUESTED', "
+            "'task.recovery', '{}'::jsonb)"
         ),
         {"主键": uuid.uuid4(), "租户": 租户.id, "聚合": uuid.uuid4()},
     )
@@ -205,7 +214,7 @@ def test_V0005重复执行不报错(database_url: str) -> None:
     连接 = psycopg.connect(database_url, autocommit=True)
     try:
         for _ in range(2):
-            连接.execute(open(_脚本路径(), encoding="utf-8").read())
+            连接.execute(_读脚本())
     finally:
         连接.close()
 
@@ -218,14 +227,14 @@ def test_V0005被入口脚本引入() -> None:
 
 def test_V0005不触碰Checkpointer内部表() -> None:
     """本仓库 DDL **不得**出现 Checkpointer 的三张内部表名（守卫规则十）。"""
-    文本 = open(_脚本路径(), encoding="utf-8").read()
+    文本 = _读脚本()
     for 表名 in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
         assert 表名 not in 文本, f"V0005 出现了 Checkpointer 内部表名 {表名}"
 
 
 def test_V0005未修改其他表() -> None:
     """脚本只碰 ``runtime.outbox_event`` —— 不越界改别的表。"""
-    文本 = open(_脚本路径(), encoding="utf-8").read()
+    文本 = _读脚本()
     assert "ALTER TABLE runtime.outbox_event" in 文本
     for 禁改 in (
         "ALTER TABLE runtime.agent_task",

@@ -75,7 +75,10 @@ from enterprise_agent.infrastructure.resource_sets import (
     find_database_resource,
 )
 from enterprise_agent.runtime.message.manager import MessageManager
-from enterprise_agent.runtime.messaging.outbox_publisher import OutboxPublisher
+from enterprise_agent.runtime.messaging.outbox_publisher import (
+    OutboxPublisher,
+    OutboxRetryPolicy,
+)
 from enterprise_agent.runtime.ports.event_port import EventPort
 from enterprise_agent.runtime.ports.messaging_port import MessagePort
 from enterprise_agent.runtime.session.repository import SessionRepository
@@ -283,7 +286,16 @@ async def assemble_worker_components(
     if redis is not None and redis.configured:
         event_bus = RedisEventBus(redis.client)
 
-    publisher = OutboxPublisher(port=publish_port, write_scope=write_scope)
+    publisher = OutboxPublisher(
+        port=publish_port,
+        write_scope=write_scope,
+        # **退避策略从配置注入** —— Runtime 层不读配置（配置只在组合层解析）。
+        retry_policy=OutboxRetryPolicy(
+            base_seconds=settings.outbox_retry_base_seconds,
+            max_seconds=settings.outbox_retry_max_seconds,
+            max_attempts=settings.outbox_max_publish_attempts,
+        ),
+    )
     handler = TaskDispatchHandler(
         tasks=TaskRepository(),
         task_manager=runtime.task_manager,

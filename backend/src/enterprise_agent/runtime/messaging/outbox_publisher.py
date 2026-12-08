@@ -23,9 +23,10 @@
 ``commit`` / ``rollback``（与三个 Manager、Checkpoint Coordinator 同一纪律）。
 作用域由组合层用基础设施层的 ``transaction()`` 构造。
 
-**不做退避重试** —— ``FAILED`` 事件**不再被抢占**（只捞 ``PENDING``），
-重投需要人工或切片 D 的恢复扫描介入（规格 §8.3 / §16.1）。
-本切片**不引入**「下次重试时间」列。
+**退避重试**（Phase 2.0d · 切片 D · ADR-0045）—— 投递失败**不再永久丢失**：
+失败的事件落 ``RETRYING`` + 写入「下次可领取时刻」，到期后由投递器重新捞起；
+反复失败到上限才停在 ``FAILED`` 终态（保留 ``last_error`` 供人工排查）。
+退避是**指数退避 + 封顶**：``base × 2^(已失败次数 - 1)``，封顶到 ``max``。
 
 **本模块零 ``aio_pika`` import** —— 投递器只认 :class:`MessagePort`
 （``runtime/ports/messaging_port.py``）。
@@ -53,17 +54,19 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from enterprise_agent.infrastructure.redaction import redact_connection_urls_in_text
-from enterprise_agent.runtime.outbox.repository import OutboxRepository
+from enterprise_agent.runtime.outbox.repository import OutboxEventRecord, OutboxRepository
 from enterprise_agent.runtime.ports.messaging_port import MessagePort
 from enterprise_agent.runtime.scopes import SessionScope
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["OutboxPublisher", "PublishOutcome"]
+__all__ = ["OutboxPublisher", "OutboxRetryPolicy", "PublishOutcome"]
 
 
 @dataclass(frozen=True)
@@ -72,12 +75,60 @@ class PublishOutcome:
 
     :param claimed: 本批**抢占**到的事件数。
     :param published: 投递**成功**并已标记 ``PUBLISHED`` 的事件数。
-    :param failed: 投递**失败**并已标记 ``FAILED`` 的事件数。
+    :param failed: 投递**失败**的事件数（**含**落 ``RETRYING`` 的退避重投
+        与落 ``FAILED`` 终态的两种 —— 调用方要知道「这一批有几条没投出去」）。
+    :param retrying: 其中**落 ``RETRYING``**（退避重投）的条数。
+    :param exhausted: 其中**落 ``FAILED`` 终态**（已达重试上限）的条数。
     """
 
     claimed: int
     published: int
     failed: int
+    retrying: int = 0
+    exhausted: int = 0
+
+
+@dataclass(frozen=True)
+class OutboxRetryPolicy:
+    """Outbox 投递的**退避策略**（Phase 2.0d · ADR-0045）。
+
+    :param base_seconds: 退避基数（秒）—— 首次失败的退避时长。
+    :param max_seconds: 退避封顶（秒）—— 指数增长的**上限**。
+    :param max_attempts: 单条事件的最大投递次数 —— 达上限即停在 ``FAILED``。
+
+    **为什么由组合层构造并注入** —— 这三个值是**部署形态**
+    （配置项 ``EA_OUTBOX_*``），而投递器属 Runtime 层 —— Runtime 不读配置，
+    配置只在组合层被解析成值再注入（与 ``batch_size`` / ``poll_interval``
+    同一纪律）。
+    """
+
+    base_seconds: float
+    max_seconds: float
+    max_attempts: int
+
+    def __post_init__(self) -> None:
+        """校验参数 —— 非法策略在**构造期**就拒掉，不留到运行期。"""
+        if self.base_seconds <= 0:
+            raise ValueError("base_seconds 必须 > 0")
+        if self.max_seconds <= 0:
+            raise ValueError("max_seconds 必须 > 0")
+        if self.max_seconds < self.base_seconds:
+            raise ValueError("max_seconds 不得小于 base_seconds")
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts 必须 ≥ 1")
+
+    def backoff_seconds(self, *, failed_attempts: int) -> float:
+        """算本次失败的退避时长（秒）。
+
+        **指数退避 + 封顶** —— ``base × 2^(已失败次数 - 1)``，封顶到 ``max``。
+
+        :param failed_attempts: **含本次**在内的累计失败次数（≥ 1）。
+        :return: 退避时长（秒），已封顶。
+        """
+        if failed_attempts < 1:
+            raise ValueError("failed_attempts 必须 ≥ 1")
+        factor = float(2 ** (failed_attempts - 1))
+        return min(self.base_seconds * factor, self.max_seconds)
 
 
 class OutboxPublisher:
@@ -94,6 +145,8 @@ class OutboxPublisher:
     :param outbox: Outbox 仓储；``None`` 时自建。
     :param batch_size: 单批最多投递多少条。
     :param poll_interval: 轮询间隔（秒）—— 一批投完后等这么久再投下一批。
+    :param retry_policy: 退避策略 —— **必填**（不设默认值：
+        避免「配置默认值」在两个地方各写一份而漂移）。
     """
 
     def __init__(
@@ -101,6 +154,7 @@ class OutboxPublisher:
         *,
         port: MessagePort,
         write_scope: SessionScope,
+        retry_policy: OutboxRetryPolicy,
         outbox: OutboxRepository | None = None,
         batch_size: int = 100,
         poll_interval: float = 1.0,
@@ -116,6 +170,7 @@ class OutboxPublisher:
         self._outbox = outbox if outbox is not None else OutboxRepository()
         self._batch_size = batch_size
         self._poll_interval = poll_interval
+        self._retry_policy = retry_policy
 
     # -- 单批 ------------------------------------------------------------------
 
@@ -126,9 +181,9 @@ class OutboxPublisher:
         代价是事务时长等于投递耗时；收益是「已发布」与「已标记」同时生效，
         不会留下「标记了但没发」的丢消息窗口（规格 §8.2）。
 
-        **一条失败不拖垮整批** —— 单条投递失败即标记 ``FAILED``
-        （``publish_attempt + 1``）并继续处理下一条，**不重抛**。
-        批次级的真异常（数据库故障）照常向上抛。
+        **一条失败不拖垮整批** —— 单条投递失败即按上限分流标记
+        （``RETRYING`` 或 ``FAILED``，``publish_attempt + 1``）并继续处理下一条，
+        **不重抛**。批次级的真异常（数据库故障）照常向上抛。
 
         :return: 本批的投递结果。
         """
@@ -136,6 +191,8 @@ class OutboxPublisher:
             events = await self._outbox.claim_pending(session, limit=self._batch_size)
             published = 0
             failed = 0
+            retrying = 0
+            exhausted = 0
 
             for event in events:
                 try:
@@ -146,9 +203,10 @@ class OutboxPublisher:
                     )
                 except Exception as exc:  # 单条失败不拖垮整批 —— 刻意宽泛捕获
                     failed += 1
-                    await self._outbox.mark_failed(
-                        session, event.id, last_error=_error_summary(exc)
-                    )
+                    if await self._mark_failure(session, event, exc):
+                        retrying += 1
+                    else:
+                        exhausted += 1
                     logger.warning(
                         "Outbox 事件投递失败：event_id=%s routing_key=%s 错误=%s",
                         event.id,
@@ -162,15 +220,54 @@ class OutboxPublisher:
                     session, event.id, published_at=datetime.now(UTC)
                 )
                 if not marked:
-                    # **理论上不可能** —— 行锁在本事务内，状态仍是 ``PENDING``。
-                    # 万一发生（事件被删 / 状态被改），这条事件会**留在 ``PENDING``**
+                    # **理论上不可能** —— 行锁在本事务内，状态仍是 ``PENDING``
+                    # 或 ``RETRYING``。
+                    # 万一发生（事件被删 / 状态被改），这条事件会**留在原状态**
                     # 并被重新投递 —— 至少一次语义下这是可接受的，
                     # 但必须**留下痕迹**，不能悄悄过去。
                     logger.warning(
                         "Outbox 事件标记失败（发布已成功）：event_id=%s", event.id
                     )
 
-            return PublishOutcome(claimed=len(events), published=published, failed=failed)
+            return PublishOutcome(
+                claimed=len(events),
+                published=published,
+                failed=failed,
+                retrying=retrying,
+                exhausted=exhausted,
+            )
+
+    async def _mark_failure(
+        self, session: AsyncSession, event: OutboxEventRecord, exc: Exception
+    ) -> bool:
+        """标记一次投递失败 —— **按上限分流**。
+
+        **两条路径**（规格 §9.3）：
+
+        * **未达上限** ⇒ 落 ``RETRYING`` + 写入「下次可领取时刻」
+          （退避时长 = ``base × 2^(已失败次数 - 1)``，封顶到 ``max``）；
+        * **已达上限** ⇒ 落 ``FAILED`` **终态**，保留 ``last_error``，
+          **不再自动重投**。
+
+        **为什么上限在这里判、仓储只管写** —— 上限是**投递策略**（要配置），
+        而仓储是**数据访问**（不该知道配置）。两者的边界在此处。
+
+        :return: ``True`` = 落 ``RETRYING``（将重投）；``False`` = 落 ``FAILED`` 终态。
+        """
+        error = _error_summary(exc)
+        attempts = event.publish_attempt + 1
+        if attempts >= self._retry_policy.max_attempts:
+            await self._outbox.mark_failed(session, event.id, last_error=error)
+            return False
+
+        backoff = self._retry_policy.backoff_seconds(failed_attempts=attempts)
+        await self._outbox.mark_retry(
+            session,
+            event.id,
+            last_error=error,
+            next_attempt_at=datetime.now(UTC) + timedelta(seconds=backoff),
+        )
+        return True
 
     # -- 轮询 ------------------------------------------------------------------
 

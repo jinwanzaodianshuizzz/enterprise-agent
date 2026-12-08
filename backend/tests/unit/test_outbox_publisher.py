@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from enterprise_agent.runtime.messaging.outbox_publisher import (
     OutboxPublisher,
+    OutboxRetryPolicy,
     PublishOutcome,
 )
 from enterprise_agent.runtime.outbox.repository import OutboxEventRecord
@@ -79,6 +80,7 @@ class _假仓储:
         self.抢占次数 = 0
         self.已发布: list[tuple[uuid.UUID, datetime]] = []
         self.已失败: list[tuple[uuid.UUID, str]] = []
+        self.已重试: list[tuple[uuid.UUID, str, datetime]] = []
 
     async def claim_pending(
         self, session: AsyncSession, *, limit: int = 100
@@ -101,10 +103,22 @@ class _假仓储:
         self.已发布.append((event_id, published_at))
         return True
 
+    async def mark_retry(
+        self,
+        session: AsyncSession,
+        event_id: uuid.UUID,
+        *,
+        last_error: str,
+        next_attempt_at: datetime,
+    ) -> bool:
+        """记录一次「可重试的失败」标记。"""
+        self.已重试.append((event_id, last_error, next_attempt_at))
+        return True
+
     async def mark_failed(
         self, session: AsyncSession, event_id: uuid.UUID, *, last_error: str
     ) -> bool:
-        """记录一次「投递失败」标记。"""
+        """记录一次「已达上限的失败」标记。"""
         self.已失败.append((event_id, last_error))
         return True
 
@@ -134,7 +148,10 @@ class _固定作用域(AbstractAsyncContextManager[AsyncSession]):
 
 
 def _事件(
-    *, 标识: str = "标识", 载荷: dict[str, Any] | str = '{"占位": true}'
+    *,
+    标识: str = "标识",
+    载荷: dict[str, Any] | str = '{"占位": true}',
+    已投递次数: int = 0,
 ) -> OutboxEventRecord:
     """造一条 Outbox 事件记录。"""
     return OutboxEventRecord(
@@ -148,11 +165,16 @@ def _事件(
         idempotency_key=None,
         message_version=1,
         status="PENDING",
-        publish_attempt=0,
+        publish_attempt=已投递次数,
         last_error=None,
+        next_attempt_at=None,
         published_at=None,
         created_at=datetime.now(UTC),
     )
+
+
+#: 默认退避策略 —— base 2 秒 / 封顶 300 秒 / 最多投递 10 次。
+默认策略 = OutboxRetryPolicy(base_seconds=2.0, max_seconds=300.0, max_attempts=10)
 
 
 def _投递器(
@@ -160,6 +182,7 @@ def _投递器(
     端口: FakeMessagePort,
     仓储: _假仓储,
     会话: AsyncSession,
+    策略: OutboxRetryPolicy = 默认策略,
 ) -> OutboxPublisher:
     """造一个投递器（**假仓储 + 假端口 + 假作用域**）。"""
     return OutboxPublisher(
@@ -167,6 +190,7 @@ def _投递器(
         write_scope=_作用域(会话),
         outbox=cast(Any, 仓储),
         poll_interval=0.01,
+        retry_policy=策略,
     )
 
 
@@ -190,8 +214,12 @@ async def test_投递成功即标记已发布() -> None:
 
 
 @pytest.mark.asyncio
-async def test_投递失败标记失败且不重抛() -> None:
-    """投递失败 → 标记 ``FAILED``，**异常不穿出** ``publish_batch``。"""
+async def test_投递失败标记可重试且不重抛() -> None:
+    """投递失败 → 标记 ``RETRYING``，**异常不穿出** ``publish_batch``。
+
+    **Phase 2.0d 语义变更** —— 原来失败即落 ``FAILED``（终态，一次抖动
+    即永久丢失）；现在未达上限的失败落 ``RETRYING`` + 写入下次可领取时刻。
+    """
     事件 = _事件(标识="会失败")
     端口 = FakeMessagePort(fail_key="会失败")
     仓储 = _假仓储([事件])
@@ -199,11 +227,14 @@ async def test_投递失败标记失败且不重抛() -> None:
 
     结果 = await 投递器.publish_batch()
 
-    assert 结果 == PublishOutcome(claimed=1, published=0, failed=1)
+    assert 结果 == PublishOutcome(
+        claimed=1, published=0, failed=1, retrying=1, exhausted=0
+    )
     assert 仓储.已发布 == []
-    assert len(仓储.已失败) == 1
-    assert 仓储.已失败[0][0] == 事件.id
-    assert "模拟投递失败" in 仓储.已失败[0][1]
+    assert 仓储.已失败 == []
+    assert len(仓储.已重试) == 1
+    assert 仓储.已重试[0][0] == 事件.id
+    assert "模拟投递失败" in 仓储.已重试[0][1]
 
 
 @pytest.mark.asyncio
@@ -217,11 +248,13 @@ async def test_一条失败不拖垮整批() -> None:
 
     结果 = await 投递器.publish_batch()
 
-    assert 结果 == PublishOutcome(claimed=2, published=1, failed=1)
+    assert 结果 == PublishOutcome(
+        claimed=2, published=1, failed=1, retrying=1, exhausted=0
+    )
     assert len(端口.published) == 1
     assert 端口.published[0].routing_key == 成功事件.routing_key
     assert [标识 for 标识, _ in 仓储.已发布] == [成功事件.id]
-    assert [标识 for 标识, _ in 仓储.已失败] == [失败事件.id]
+    assert [标识 for 标识, _, _ in 仓储.已重试] == [失败事件.id]
 
 
 @pytest.mark.asyncio
@@ -274,6 +307,7 @@ def test_批次大小必须为正() -> None:
         OutboxPublisher(
             port=cast(MessagePort, FakeMessagePort()),
             write_scope=_作用域(cast(AsyncSession, object())),
+            retry_policy=默认策略,
             batch_size=0,
         )
 
@@ -284,8 +318,116 @@ def test_轮询间隔必须为正() -> None:
         OutboxPublisher(
             port=cast(MessagePort, FakeMessagePort()),
             write_scope=_作用域(cast(AsyncSession, object())),
+            retry_policy=默认策略,
             poll_interval=0,
         )
+
+
+# --------------------------------------------------------------------------------------
+# 退避策略（Phase 2.0d · ADR-0045）
+# --------------------------------------------------------------------------------------
+
+
+def test_退避时长指数增长() -> None:
+    """``base × 2^(已失败次数 - 1)`` —— 首次失败即 base，之后翻倍。"""
+    策略 = OutboxRetryPolicy(base_seconds=2.0, max_seconds=300.0, max_attempts=10)
+
+    assert 策略.backoff_seconds(failed_attempts=1) == 2.0
+    assert 策略.backoff_seconds(failed_attempts=2) == 4.0
+    assert 策略.backoff_seconds(failed_attempts=3) == 8.0
+    assert 策略.backoff_seconds(failed_attempts=4) == 16.0
+
+
+def test_退避时长封顶() -> None:
+    """指数增长**封顶**到 ``max`` —— 不无限增长。"""
+    策略 = OutboxRetryPolicy(base_seconds=2.0, max_seconds=10.0, max_attempts=100)
+
+    assert 策略.backoff_seconds(failed_attempts=6) == 10.0
+    assert 策略.backoff_seconds(failed_attempts=50) == 10.0
+
+
+def test_退避策略构造期校验() -> None:
+    """非法策略在**构造期**就拒掉 —— 不留到运行期。"""
+    with pytest.raises(ValueError):
+        OutboxRetryPolicy(base_seconds=0.0, max_seconds=10.0, max_attempts=1)
+    with pytest.raises(ValueError):
+        OutboxRetryPolicy(base_seconds=1.0, max_seconds=0.0, max_attempts=1)
+    with pytest.raises(ValueError):
+        OutboxRetryPolicy(base_seconds=10.0, max_seconds=1.0, max_attempts=1)
+    with pytest.raises(ValueError):
+        OutboxRetryPolicy(base_seconds=1.0, max_seconds=10.0, max_attempts=0)
+
+
+def test_退避次数不得小于一() -> None:
+    """``failed_attempts`` 必须 ≥ 1 —— 「已失败 0 次」不是退避场景。"""
+    策略 = OutboxRetryPolicy(base_seconds=2.0, max_seconds=300.0, max_attempts=10)
+
+    with pytest.raises(ValueError):
+        策略.backoff_seconds(failed_attempts=0)
+
+
+@pytest.mark.asyncio
+async def test_投递失败未达上限即落重试() -> None:
+    """失败且未达上限 ⇒ 标 ``RETRYING`` + 写入下次可领取时刻。
+
+    **不落 ``FAILED``** —— 一次 MQ 抖动不该永久丢掉一个事件。
+    """
+    事件 = _事件(标识="会失败")
+    端口 = FakeMessagePort(fail_key="会失败")
+    仓储 = _假仓储([事件])
+    投递器 = _投递器(端口=端口, 仓储=仓储, 会话=_假会话)
+
+    结果 = await 投递器.publish_batch()
+
+    assert 结果.failed == 1
+    assert 结果.retrying == 1
+    assert 结果.exhausted == 0
+    assert 仓储.已失败 == []
+    assert len(仓储.已重试) == 1
+    标识, 错误, 下次时刻 = 仓储.已重试[0]
+    assert 标识 == 事件.id
+    assert "模拟投递失败" in 错误
+    # 首次失败的退避 = base = 2 秒
+    assert 下次时刻 > datetime.now(UTC)
+    assert (下次时刻 - datetime.now(UTC)).total_seconds() <= 2.0
+
+
+@pytest.mark.asyncio
+async def test_投递失败达上限即落终态() -> None:
+    """失败且已达上限 ⇒ 标 ``FAILED`` 终态，**不再**标 ``RETRYING``。"""
+    事件 = _事件(标识="会失败", 已投递次数=9)  # 本次是第 10 次 ⇒ 达上限
+    端口 = FakeMessagePort(fail_key="会失败")
+    仓储 = _假仓储([事件])
+    投递器 = _投递器(
+        端口=端口,
+        仓储=仓储,
+        会话=_假会话,
+        策略=OutboxRetryPolicy(base_seconds=2.0, max_seconds=300.0, max_attempts=10),
+    )
+
+    结果 = await 投递器.publish_batch()
+
+    assert 结果.failed == 1
+    assert 结果.retrying == 0
+    assert 结果.exhausted == 1
+    assert len(仓储.已失败) == 1
+    assert 仓储.已失败[0][0] == 事件.id
+    assert 仓储.已重试 == []
+
+
+@pytest.mark.asyncio
+async def test_重试次数越多退避越久() -> None:
+    """退避随**累计失败次数**增长 —— 第二次失败的退避 = 2 × base。"""
+    事件 = _事件(标识="会失败", 已投递次数=1)  # 本次是第 2 次失败
+    端口 = FakeMessagePort(fail_key="会失败")
+    仓储 = _假仓储([事件])
+    投递器 = _投递器(端口=端口, 仓储=仓储, 会话=_假会话)
+
+    await 投递器.publish_batch()
+
+    _, _, 下次时刻 = 仓储.已重试[0]
+    间隔 = (下次时刻 - datetime.now(UTC)).total_seconds()
+    assert 3.5 <= 间隔 <= 4.0  # base 2 秒 × 2^1
 
 
 # --------------------------------------------------------------------------------------
@@ -383,6 +525,7 @@ async def test_抢到事件时不在批次之间等待() -> None:
         write_scope=_作用域(_假会话),
         outbox=cast(Any, 仓储),
         poll_interval=10.0,
+        retry_policy=默认策略,
     )
 
     await asyncio.wait_for(
@@ -404,6 +547,7 @@ async def test_没抢到事件时按间隔等待() -> None:
         write_scope=_作用域(_假会话),
         outbox=cast(Any, 仓储),
         poll_interval=0.05,
+        retry_policy=默认策略,
     )
 
     async def _稍后停止() -> None:

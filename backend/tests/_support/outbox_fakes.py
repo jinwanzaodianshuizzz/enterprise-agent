@@ -56,6 +56,7 @@ class FakeOutboxRepository:
             status="PENDING",
             publish_attempt=0,
             last_error=None,
+            next_attempt_at=None,
             published_at=None,
             created_at=datetime.now(UTC),
         )

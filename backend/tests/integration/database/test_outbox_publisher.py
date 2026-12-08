@@ -28,7 +28,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import enterprise_agent.application.orm_registry  # noqa: F401 —— 登记全部业务表
 from enterprise_agent.infrastructure.database.session import transaction
-from enterprise_agent.runtime.messaging.outbox_publisher import OutboxPublisher
+from enterprise_agent.runtime.messaging.outbox_publisher import (
+    OutboxPublisher,
+    OutboxRetryPolicy,
+)
 from enterprise_agent.runtime.outbox.models import OutboxEvent, OutboxStatus
 from enterprise_agent.runtime.outbox.repository import OutboxRepository
 from enterprise_agent.runtime.ports.messaging_port import MessagePort
@@ -49,6 +52,11 @@ def _作用域(
 ) -> Any:
     """造一个**真实事务**的会话作用域 —— 事务边界由基础设施层划定。"""
     return lambda: transaction(工厂)
+
+
+def _策略() -> OutboxRetryPolicy:
+    """退避策略 —— base 2 秒 / 封顶 300 秒 / 最多投递 10 次。"""
+    return OutboxRetryPolicy(base_seconds=2.0, max_seconds=300.0, max_attempts=10)
 
 
 async def _种事件(
@@ -99,6 +107,7 @@ async def test_投递成功标记已发布且发布时间非空(
     投递器 = OutboxPublisher(
         port=cast(MessagePort, 端口),
         write_scope=_作用域(standalone_session_factory),
+        retry_policy=_策略(),
     )
 
     结果 = await 投递器.publish_batch()
@@ -114,26 +123,33 @@ async def test_投递成功标记已发布且发布时间非空(
 
 
 @pytest.mark.asyncio
-async def test_投递失败标记失败且发布次数加一(
+async def test_投递失败标记可重试且发布次数加一(
     standalone_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """投递失败 → ``FAILED`` + ``publish_attempt + 1``。"""
+    """投递失败 → ``RETRYING`` + ``publish_attempt + 1``（Phase 2.0d 语义变更）。
+
+    **原来失败即落 ``FAILED``（终态）** —— 一次 MQ 抖动就永久丢掉一个事件；
+    现在未达上限的失败落 ``RETRYING`` + 写入下次可领取时刻。
+    """
     租户id = await _种事件(standalone_session_factory, 条数=1)
     端口 = FakeMessagePort(fail_key="task.created")
     投递器 = OutboxPublisher(
         port=cast(MessagePort, 端口),
         write_scope=_作用域(standalone_session_factory),
+        retry_policy=_策略(),
     )
 
     结果 = await 投递器.publish_batch()
 
     assert 结果.published == 0
     assert 结果.failed == 1
+    assert 结果.retrying == 1
 
     事件们 = await _查状态(standalone_session_factory, 租户id=租户id)
-    assert 事件们[0].status == OutboxStatus.FAILED.value
+    assert 事件们[0].status == OutboxStatus.RETRYING.value
     assert 事件们[0].publish_attempt == 1
     assert 事件们[0].published_at is None
+    assert 事件们[0].next_attempt_at is not None
     assert 事件们[0].last_error is not None
     assert "模拟投递失败" in 事件们[0].last_error
 
@@ -142,12 +158,17 @@ async def test_投递失败标记失败且发布次数加一(
 async def test_失败事件不再被抢占(
     standalone_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """``FAILED`` 事件**不再被抢占** —— 重投属切片 D（规格 §8.3）。"""
+    """失败的事件**当轮不再被抢占** —— 退避未到期（Phase 2.0d）。
+
+    退避到期后会被重新捞起 —— 那一条由
+    ``test_outbox_retry.py::test_到期后被重新领取并可重投成功`` 承担。
+    """
     await _种事件(standalone_session_factory, 条数=1)
     端口 = FakeMessagePort(fail_key="task.created")
     投递器 = OutboxPublisher(
         port=cast(MessagePort, 端口),
         write_scope=_作用域(standalone_session_factory),
+        retry_policy=_策略(),
     )
 
     await 投递器.publish_batch()
@@ -221,11 +242,13 @@ async def test_两个投递器并发抢占各取各的无重复投递(
         port=cast(MessagePort, 端口甲),
         write_scope=_作用域(standalone_session_factory),
         batch_size=2,
+        retry_policy=_策略(),
     )
     投递器乙 = OutboxPublisher(
         port=cast(MessagePort, 端口乙),
         write_scope=_作用域(standalone_session_factory),
         batch_size=2,
+        retry_policy=_策略(),
     )
 
     结果甲, 结果乙 = await asyncio.wait_for(
@@ -263,6 +286,7 @@ async def test_并发抢占后没有遗留的待投递事件(
         port=cast(MessagePort, 端口),
         write_scope=_作用域(standalone_session_factory),
         batch_size=2,
+        retry_policy=_策略(),
     )
 
     # 每批 2 条 —— 6 条事件要 **3 批**才取完。
